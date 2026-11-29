@@ -104,6 +104,55 @@ export default function App() {
     throw new Error('De verwerking duurde langer dan 8 minuten. Probeer het met een kleiner document of per hoofdstuk.');
   };
 
+  const stripUntouchedDemoCover = (
+    cover: ReportData['cover'],
+    researchText: string,
+  ): ReportData['cover'] => {
+    if (researchText.trim() === DEMO_RAW_RESEARCH.trim()) {
+      return cover;
+    }
+    return {
+      ...cover,
+      title: cover.title === DEMO_REPORT_DATA.cover.title ? '' : cover.title,
+      chapterLabel:
+        cover.chapterLabel === DEMO_REPORT_DATA.cover.chapterLabel ? '' : cover.chapterLabel,
+      subtitle: cover.subtitle === DEMO_REPORT_DATA.cover.subtitle ? '' : cover.subtitle,
+      dossierCode:
+        cover.dossierCode === DEMO_REPORT_DATA.cover.dossierCode ? '' : cover.dossierCode,
+    };
+  };
+
+  const resetDemoDefaultsOnCustomInput = () => {
+    if (partyManifesto.trim() === DEMO_PARTY_MANIFESTO.trim()) {
+      setPartyManifesto('');
+    }
+    setReport((prev) => ({
+      ...prev,
+      cover: {
+        ...prev.cover,
+        title: prev.cover.title === DEMO_REPORT_DATA.cover.title ? '' : prev.cover.title,
+        chapterLabel:
+          prev.cover.chapterLabel === DEMO_REPORT_DATA.cover.chapterLabel
+            ? ''
+            : prev.cover.chapterLabel,
+        subtitle:
+          prev.cover.subtitle === DEMO_REPORT_DATA.cover.subtitle ? '' : prev.cover.subtitle,
+        dossierCode:
+          prev.cover.dossierCode === DEMO_REPORT_DATA.cover.dossierCode
+            ? ''
+            : prev.cover.dossierCode,
+      },
+    }));
+  };
+
+  const handleRawResearchChange = (nextValue: string) => {
+    const wasDemo = rawResearch.trim() === DEMO_RAW_RESEARCH.trim();
+    if (wasDemo && nextValue.trim() && nextValue.trim() !== DEMO_RAW_RESEARCH.trim()) {
+      resetDemoDefaultsOnCustomInput();
+    }
+    setRawResearch(nextValue);
+  };
+
   const handleGenerateReport = async () => {
     setErrorMessage(null);
     setStatusMessage(null);
@@ -115,9 +164,16 @@ export default function App() {
       return;
     }
 
+    const fallbackCover = stripUntouchedDemoCover(report.cover, rawResearch);
+    const effectiveManifesto =
+      rawResearch.trim() !== DEMO_RAW_RESEARCH.trim() &&
+      partyManifesto.trim() === DEMO_PARTY_MANIFESTO.trim()
+        ? ''
+        : partyManifesto;
+
     if (pipelineMode === 'local') {
-      const localReport = parseMarkdownLocally(rawResearch, partyManifesto, report.cover);
-      const normalized = normalizeReportData(localReport, report.cover);
+      const localReport = parseMarkdownLocally(rawResearch, effectiveManifesto, fallbackCover);
+      const normalized = normalizeReportData(localReport, fallbackCover);
       setReport(normalized);
       const meterCount = normalized.items.filter(
         (item) => item.showConsensusMeter && item.consensusPercentage !== null,
@@ -135,8 +191,8 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           rawResearch,
-          partyManifesto,
-          metadata: report.cover,
+          partyManifesto: effectiveManifesto,
+          metadata: fallbackCover,
           pipelineMode,
         }),
       });
@@ -190,7 +246,7 @@ export default function App() {
         return;
       }
 
-      const normalized = normalizeReportData(finalPayload.report, report.cover);
+      const normalized = normalizeReportData(finalPayload.report, fallbackCover);
       setReport(normalized);
       const meterCount = normalized.items.filter(
         (item) => item.showConsensusMeter && item.consensusPercentage !== null,
@@ -280,6 +336,7 @@ export default function App() {
         (progress) => setStatusMessage(progress),
       );
 
+      resetDemoDefaultsOnCustomInput();
       setRawResearch((prev) =>
         mergeExtractedMarkdownIntoResearch(prev, payload.markdown || '', DEMO_RAW_RESEARCH, file.name),
       );
@@ -340,6 +397,10 @@ export default function App() {
   const handleClearInputs = () => {
     setRawResearch('');
     setPartyManifesto('');
+    setReport((prev) => ({
+      ...prev,
+      cover: stripUntouchedDemoCover(prev.cover, ''),
+    }));
     setErrorMessage(null);
     setStatusMessage(null);
   };
@@ -362,7 +423,7 @@ export default function App() {
             report={report}
             onChangeReport={setReport}
             rawResearch={rawResearch}
-            onChangeRawResearch={setRawResearch}
+            onChangeRawResearch={handleRawResearchChange}
             partyManifesto={partyManifesto}
             onChangePartyManifesto={setPartyManifesto}
             pipelineMode={pipelineMode}

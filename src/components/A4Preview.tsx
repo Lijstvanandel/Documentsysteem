@@ -1,14 +1,37 @@
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import type { ReportData } from '../types/report';
+import { parseInlineFormattingSegments } from '../utils/editorialPipeline';
 import {
   buildTableOfContents,
-  getConsensusDisplay,
+  computeSectionPageStarts,
+  getMeterBadgeHeader,
   isNumericCell,
 } from '../utils/reportHelpers';
 
 interface A4PreviewProps {
   report: ReportData;
   zoom: number;
+}
+
+function InlineFormattedText({ text }: { text: string }) {
+  const segments = parseInlineFormattingSegments(text);
+  return (
+    <>
+      {segments.map((seg, idx) =>
+        seg.type === 'bold' ? (
+          <strong key={idx} className="font-bold">
+            {seg.value}
+          </strong>
+        ) : seg.type === 'italic' ? (
+          <em key={idx} className="italic">
+            {seg.value}
+          </em>
+        ) : (
+          <span key={idx}>{seg.value}</span>
+        ),
+      )}
+    </>
+  );
 }
 
 function RunningHeader({
@@ -49,11 +72,74 @@ function RunningFooter({
 
 export function A4Preview({ report, zoom }: A4PreviewProps) {
   const [pagePerItem, setPagePerItem] = useState<boolean>(true);
+  const pagesContainerRef = useRef<HTMLDivElement | null>(null);
+  const [pageLayout, setPageLayout] = useState<{ starts: number[]; totalPages: number } | null>(null);
 
   const toc = buildTableOfContents(report);
-  const conclusionPageNumber = pagePerItem ? 4 + report.items.length : 5;
-  const bibliographyPageNumber = conclusionPageNumber + 1;
-  const totalPages = bibliographyPageNumber;
+  const fallbackConclusionPage = pagePerItem ? 4 + report.items.length : 5;
+  const fallbackTotalPages = fallbackConclusionPage + 1;
+
+  useLayoutEffect(() => {
+    const container = pagesContainerRef.current;
+    if (!container) return;
+
+    const measurePages = () => {
+      const sheets = Array.from(container.querySelectorAll<HTMLElement>('.a4-sheet'));
+      if (sheets.length === 0) return;
+
+      const minHeightCss = parseFloat(getComputedStyle(sheets[0]).minHeight);
+      const singleSheetPx =
+        Number.isFinite(minHeightCss) && minHeightCss > 200
+          ? minHeightCss
+          : Math.max(sheets[0].offsetHeight, 900);
+      const overflowPagePx = singleSheetPx * (253 / 297);
+      const heights = sheets.map((el) => el.scrollHeight);
+      const nextLayout = computeSectionPageStarts(heights, singleSheetPx, overflowPagePx);
+
+      setPageLayout((prev) => {
+        if (
+          prev &&
+          prev.totalPages === nextLayout.totalPages &&
+          prev.starts.length === nextLayout.starts.length &&
+          prev.starts.every((val, idx) => val === nextLayout.starts[idx])
+        ) {
+          return prev;
+        }
+        return nextLayout;
+      });
+    };
+
+    measurePages();
+    const rafId = requestAnimationFrame(measurePages);
+
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(measurePages);
+      observer.observe(container);
+      container.querySelectorAll<HTMLElement>('.a4-sheet').forEach((sheet) => {
+        observer?.observe(sheet);
+      });
+    }
+
+    return () => {
+      cancelAnimationFrame(rafId);
+      observer?.disconnect();
+    };
+  }, [report, pagePerItem]);
+
+  const totalPages = pageLayout?.totalPages ?? fallbackTotalPages;
+  const introPageNumber = pageLayout?.starts[1] ?? 2;
+  const tocPageNumber = pageLayout?.starts[2] ?? 3;
+  const getItemPageNumber = (idx: number) =>
+    pagePerItem
+      ? (pageLayout?.starts[3 + idx] ?? 4 + idx)
+      : (pageLayout?.starts[3] ?? 4);
+  const conclusionPageNumber = pagePerItem
+    ? (pageLayout?.starts[3 + report.items.length] ?? fallbackConclusionPage)
+    : (pageLayout?.starts[4] ?? 5);
+  const bibliographyPageNumber = pagePerItem
+    ? (pageLayout?.starts[4 + report.items.length] ?? fallbackTotalPages)
+    : (pageLayout?.starts[5] ?? 6);
 
   const scrollToSection = (anchorId: string) => {
     const el = document.getElementById(anchorId);
@@ -94,6 +180,7 @@ export function A4Preview({ report, zoom }: A4PreviewProps) {
       <div className="p-4 sm:p-8 print:p-0">
         <div className="print-scale-wrapper mx-auto w-fit">
           <div
+            ref={pagesContainerRef}
             data-testid="a4-pages-container"
             className="print-scale-inner flex flex-col gap-7"
             style={{ zoom }}
@@ -123,7 +210,7 @@ export function A4Preview({ report, zoom }: A4PreviewProps) {
               {/* Cover Hero Typography */}
               <div className="my-auto py-10 space-y-6">
                 <div className="inline-block border-b-2 border-[#EAB308] pb-1 text-sm font-bold tracking-wide text-[#A16207]">
-                  {report.cover.chapterLabel || 'Hoofdstuk'}
+                  {report.cover.chapterLabel || 'Dossier'}
                 </div>
 
                 <h1 className="chapter-header-title text-[36px] leading-[1.12] font-extrabold tracking-tight text-[#143627] text-balance max-w-[92%]">
@@ -210,7 +297,9 @@ export function A4Preview({ report, zoom }: A4PreviewProps) {
                     </div>
                     <ul className="list-disc pl-4 space-y-1.5 text-[12.5px] leading-snug text-slate-800 marker:text-[#EAB308]">
                       {report.introduction.prioritiesBox.map((point, idx) => (
-                        <li key={idx}>{point}</li>
+                        <li key={idx}>
+                          <InlineFormattedText text={point} />
+                        </li>
                       ))}
                     </ul>
                   </div>
@@ -220,7 +309,7 @@ export function A4Preview({ report, zoom }: A4PreviewProps) {
                   {report.introduction.paragraphs.length > 0 ? (
                     report.introduction.paragraphs.map((paragraph, idx) => (
                       <p key={idx} className={idx === 0 ? 'text-[11pt] leading-[1.45] text-slate-900' : ''}>
-                        {paragraph}
+                        <InlineFormattedText text={paragraph} />
                       </p>
                     ))
                   ) : (
@@ -233,12 +322,12 @@ export function A4Preview({ report, zoom }: A4PreviewProps) {
 
               <RunningFooter
                 dossierCode={report.cover.dossierCode}
-                pageNumber={2}
+                pageNumber={introPageNumber}
                 totalPages={totalPages}
               />
             </section>
 
-            {/* PAGINA 3: INHOUDSOPGAVE */}
+            {/* INHOUDSOPGAVE */}
             <section
               id="inhoudsopgave"
               aria-label="Inhoudsopgave"
@@ -257,13 +346,12 @@ export function A4Preview({ report, zoom }: A4PreviewProps) {
                 <nav aria-label="Rapport inhoudsopgave">
                   <ol className="divide-y divide-[#EEF3F0]">
                     {toc.map((entry, idx) => {
-                      const pageNum = pagePerItem
-                        ? entry.pageHint
-                        : entry.kind === 'conclusion'
+                      const pageNum =
+                        entry.kind === 'conclusion'
                           ? conclusionPageNumber
                           : entry.kind === 'bibliography'
                             ? bibliographyPageNumber
-                            : 4;
+                            : getItemPageNumber(idx);
                       return (
                         <li key={entry.anchorId} className="py-2.5">
                           <a
@@ -305,7 +393,7 @@ export function A4Preview({ report, zoom }: A4PreviewProps) {
 
               <RunningFooter
                 dossierCode={report.cover.dossierCode}
-                pageNumber={3}
+                pageNumber={tocPageNumber}
                 totalPages={totalPages}
               />
             </section>
@@ -323,7 +411,7 @@ export function A4Preview({ report, zoom }: A4PreviewProps) {
                   <StandpuntContent item={item} />
                   <RunningFooter
                     dossierCode={report.cover.dossierCode}
-                    pageNumber={4 + idx}
+                    pageNumber={getItemPageNumber(idx)}
                     totalPages={totalPages}
                   />
                 </section>
@@ -347,7 +435,7 @@ export function A4Preview({ report, zoom }: A4PreviewProps) {
                 </div>
                 <RunningFooter
                   dossierCode={report.cover.dossierCode}
-                  pageNumber={4}
+                  pageNumber={getItemPageNumber(0)}
                   totalPages={totalPages}
                 />
               </section>
@@ -374,7 +462,9 @@ export function A4Preview({ report, zoom }: A4PreviewProps) {
                 <div className="dossier-prose max-w-[132mm]">
                   {report.conclusion.paragraphs.length > 0 ? (
                     report.conclusion.paragraphs.map((paragraph, idx) => (
-                      <p key={idx}>{paragraph}</p>
+                      <p key={idx}>
+                        <InlineFormattedText text={paragraph} />
+                      </p>
                     ))
                   ) : (
                     <p className="italic text-slate-400">Nog geen conclusie ingevuld.</p>
@@ -417,10 +507,10 @@ export function A4Preview({ report, zoom }: A4PreviewProps) {
                 </div>
 
                 {report.bibliography.length > 0 ? (
-                  <ol className="list-decimal pl-5 space-y-3 text-[12px] leading-[1.6] text-slate-800">
+                  <ol className="list-decimal pl-5 space-y-2.5 text-[11.5px] leading-[1.55] text-slate-800 [overflow-wrap:anywhere]">
                     {report.bibliography.map((entry, idx) => (
                       <li key={idx} className="pl-1">
-                        {entry}
+                        <InlineFormattedText text={entry} />
                       </li>
                     ))}
                   </ol>
@@ -455,14 +545,16 @@ function ConcreteActionCard({
         Concreet resultaat / Raadswerk · {action.proposedInstrument}
       </div>
       <h3 className="text-sm font-extrabold text-[#143627]">{action.headline}</h3>
-      <p className="text-[12px] leading-relaxed text-slate-800">{action.summary}</p>
+      <p className="text-[12px] leading-relaxed tracking-[0.005em] text-slate-800">
+        <InlineFormattedText text={action.summary} />
+      </p>
     </div>
   );
 }
 
 function StandpuntContent({ item }: { item: ReportData['items'][number] }) {
   const showMeter = item.showConsensusMeter && item.consensusPercentage !== null;
-  const consensus = getConsensusDisplay(item.consensusPercentage);
+  const meterHeader = getMeterBadgeHeader(item.consensusPercentage, item.consensusContext);
   const barWidth =
     item.consensusPercentage !== null
       ? Math.min(100, Math.max(0, item.consensusPercentage))
@@ -488,11 +580,13 @@ function StandpuntContent({ item }: { item: ReportData['items'][number] }) {
           <div className="text-[11px] font-bold text-[#A16207] mb-1 not-italic">
             Standpunt Verkiezingsprogramma Onafhankelijk Steenwijkerland
           </div>
-          <p className="italic">{item.partyManifestoQuote}</p>
+          <p className="italic">
+            <InlineFormattedText text={item.partyManifestoQuote} />
+          </p>
         </blockquote>
       )}
 
-      {/* Conditionele datagebonden Consensus-meter: ALLEEN getoond indien expliciet aangezet & harde ratio aanwezig */}
+      {/* Conditionele datagebonden Consensus- of Kerncijfer-meter */}
       {showMeter && (
         <div
           data-testid={`consensus-meter-${item.number}`}
@@ -500,11 +594,11 @@ function StandpuntContent({ item }: { item: ReportData['items'][number] }) {
         >
           <div className="flex items-center justify-between gap-3">
             <div className="text-xs font-bold text-[#143627]">
-              Datagebonden raadsverhouding ·{' '}
-              <span className="font-semibold text-slate-600">{consensus.label}</span>
+              {meterHeader.title} ·{' '}
+              <span className="font-semibold text-slate-600">{meterHeader.badge}</span>
             </div>
             <div className="text-sm font-extrabold font-mono text-[#143627] tabular-nums">
-              {consensus.percentageText}
+              {meterHeader.percentageText}
             </div>
           </div>
 
@@ -513,7 +607,7 @@ function StandpuntContent({ item }: { item: ReportData['items'][number] }) {
             aria-valuenow={item.consensusPercentage ?? 0}
             aria-valuemin={0}
             aria-valuemax={100}
-            aria-label={`Consensuspercentage voor ${item.title}: ${consensus.percentageText}`}
+            aria-label={`Kerncijfer voor ${item.title}: ${meterHeader.percentageText}`}
             className="h-2.5 w-full bg-slate-200 rounded-full overflow-hidden"
           >
             <div
@@ -524,7 +618,7 @@ function StandpuntContent({ item }: { item: ReportData['items'][number] }) {
 
           {item.consensusContext && (
             <p className="text-[11.5px] text-slate-600 leading-snug">
-              {item.consensusContext}
+              <InlineFormattedText text={item.consensusContext} />
             </p>
           )}
         </div>
@@ -547,14 +641,18 @@ function StandpuntContent({ item }: { item: ReportData['items'][number] }) {
                       ? 'Begrip'
                       : 'Bronverwijzing'}
                 </div>
-                <p className={note.kind === 'quote' ? 'italic' : ''}>{note.text}</p>
+                <p className={note.kind === 'quote' ? 'italic' : ''}>
+                  <InlineFormattedText text={note.text} />
+                </p>
               </aside>
             ))}
 
           {item.proseParagraphs.length > 0 && (
             <div className="dossier-prose">
               {item.proseParagraphs.map((paragraph, pIdx) => (
-                <p key={pIdx}>{paragraph}</p>
+                <p key={pIdx}>
+                  <InlineFormattedText text={paragraph} />
+                </p>
               ))}
             </div>
           )}
@@ -569,10 +667,12 @@ function StandpuntContent({ item }: { item: ReportData['items'][number] }) {
                   <li key={bIdx}>
                     {bullet.boldLead && (
                       <strong className="font-bold text-[#143627]">
-                        {bullet.boldLead}{' '}
+                        <InlineFormattedText text={bullet.boldLead} />{' '}
                       </strong>
                     )}
-                    <span>{bullet.text}</span>
+                    <span>
+                      <InlineFormattedText text={bullet.text} />
+                    </span>
                   </li>
                 ))}
               </ul>
@@ -583,10 +683,13 @@ function StandpuntContent({ item }: { item: ReportData['items'][number] }) {
 
       {/* Volle zetspiegel (172mm) voor rustig Tufte/Few tabelontwerp */}
       {item.tables.map((table, tIdx) => (
-        <figure key={tIdx} className="avoid-break space-y-1.5 pt-1 clear-both">
+        <figure
+          key={tIdx}
+          className={`${table.rows.length <= 3 ? 'avoid-break' : ''} space-y-1.5 pt-1 clear-both`}
+        >
           {table.caption && (
             <figcaption className="text-[11.5px] font-bold text-[#143627]">
-              {table.caption}
+              <InlineFormattedText text={table.caption} />
             </figcaption>
           )}
           <table className="tufte-table">
@@ -596,7 +699,7 @@ function StandpuntContent({ item }: { item: ReportData['items'][number] }) {
                   const colIsNum = table.rows.some((r) => isNumericCell(r[hIdx] ?? ''));
                   return (
                     <th key={hIdx} className={colIsNum ? 'num' : ''}>
-                      {header}
+                      <InlineFormattedText text={header} />
                     </th>
                   );
                 })}
@@ -607,7 +710,7 @@ function StandpuntContent({ item }: { item: ReportData['items'][number] }) {
                 <tr key={rIdx}>
                   {row.map((cell, cIdx) => (
                     <td key={cIdx} className={isNumericCell(cell) ? 'num' : ''}>
-                      {cell}
+                      <InlineFormattedText text={cell} />
                     </td>
                   ))}
                 </tr>
@@ -616,7 +719,7 @@ function StandpuntContent({ item }: { item: ReportData['items'][number] }) {
           </table>
           {table.unitAndSource && (
             <div className="text-[10.5px] text-slate-500 pt-0.5">
-              {table.unitAndSource}
+              <InlineFormattedText text={table.unitAndSource} />
             </div>
           )}
         </figure>
@@ -633,12 +736,12 @@ function StandpuntContent({ item }: { item: ReportData['items'][number] }) {
               <div key={qIdx} className={qIdx > 0 ? 'pt-2.5' : ''}>
                 {eq.quote && (
                   <p className="dossier-prose text-[11.5px] italic text-slate-800">
-                    &ldquo;{eq.quote}&rdquo;
+                    &ldquo;<InlineFormattedText text={eq.quote} />&rdquo;
                   </p>
                 )}
                 {eq.apaCitation && (
-                  <p className="text-[11px] text-slate-600 mt-1 font-medium">
-                    {eq.apaCitation}
+                  <p className="text-[11px] text-slate-600 mt-1 font-medium [overflow-wrap:anywhere]">
+                    <InlineFormattedText text={eq.apaCitation} />
                   </p>
                 )}
               </div>
@@ -656,3 +759,4 @@ function StandpuntContent({ item }: { item: ReportData['items'][number] }) {
     </article>
   );
 }
+

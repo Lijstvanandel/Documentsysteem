@@ -8,7 +8,10 @@ import type {
   ReportMetadata,
   ReportTable,
 } from '../types/report.ts';
-import { normalizeReportTypography } from './editorialPipeline.ts';
+import {
+  extractBibliographyFromMarkdown,
+  normalizeReportTypography,
+} from './editorialPipeline.ts';
 
 function parsePartyManifestoMap(partyManifesto: string): Map<string, string> {
   const map = new Map<string, string>();
@@ -436,6 +439,11 @@ export function parseMarkdownLocally(
         return `${item.number} ${item.title}: ${firstSentence}`;
       })
       .slice(0, 3);
+  }
+
+  const fallbackBib = extractBibliographyFromMarkdown(rawMarkdown);
+  if (fallbackBib.length > bibliography.length) {
+    bibliography = fallbackBib;
   }
 
   const rawReport: ReportData = {

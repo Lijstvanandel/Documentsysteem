@@ -4,6 +4,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
 import {
+  extractBibliographyFromMarkdown,
   normalizeReportTypography,
   verifyReportIntegrity,
 } from './src/utils/editorialPipeline.ts';
@@ -23,7 +24,7 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 const GEMINI_MODEL = 'gemini-2.5-flash';
-const PASS2_BATCH_SIZE = 4;
+const PASS2_BATCH_SIZE = 2;
 
 function hasValidGeminiApiKey(apiKey?: string): apiKey is string {
   if (!apiKey) return false;
@@ -94,11 +95,13 @@ OPDRACHT: Zet het aangeleverde ruwe Deep Research-rapport (en eventuele verkiezi
 
 HARDE BEPERKINGEN (ZERO-HALLUCINATION & COMPACTE JSON):
 1. Verwijder, verander, rond af of herformuleer GEEN enkel getal, bedrag, percentage, jaartal of meeteenheid.
-2. Bewaar elk letterlijk citaat (tussen aanhalingstekens) karakter-voor-karakter ongewijzigd als apart citaat-object met QuoteID (Q001, Q002...).
+2. Bewaar UITSLUITEND echte letterlijke citaten van minimaal 6 woorden met een traceerbare spreker of bron uit de brontekst karakter-voor-karakter als apart citaat-object met QuoteID (Q001, Q002...). Extraheer NOOIT losse kernwoorden of korte frasen van 1 tot 5 woorden (zoals "mienskip" of "Den Haag") als citaat, en verzin NOOIT een "(z.d.)"-bronvermelding.
 3. lockedFacts: noteer uitsluitend compacte atomaire feitenregels (max. 1 korte zin per feit) met exacte cijfers/jaartallen/bedragen en APA-sleutel (F001, F002...); herhaal GEEN volledige alinea's in lockedFacts.
-4. Zet alle ruwe Markdown-tabellen om naar gestructureerde header- en rij-arrays in tables[] zonder cellen samen te voegen of in te korten. Laat Markdown-tabelregels weg uit rawText zodat tabellen niet dubbel worden opgeslagen.
+4. Zet alle ruwe Markdown-tabellen om naar gestructureerde header- en rij-arrays in tables[] met ALLE kolommen en ALLE rijen intact, zonder cellen samen te voegen of in te korten. Laat Markdown-tabelregels weg uit rawText zodat tabellen niet dubbel worden opgeslagen.
 5. Voeg GEEN interpretatie of politiek commentaar toe.
-6. exactRatioPercentage: vul UITSLUITEND een getal (0-100) in als de brontekst expliciet een berekende raadszetel-, stem- of begrotingsverhouding vermeldt voor dat punt; laat dit strikt null als er geen exacte cijfermatige ratio in de brontekst staat!`;
+6. exactRatioPercentage: vul UITSLUITEND een getal (0-100) in als de brontekst expliciet een berekend aandeel of verhouding vermeldt voor dat punt (vermeld in ratioContext duidelijk of het gaat om een raadszetelverhouding of een publiekspeiling/onderzoekspercentage); laat dit strikt null als er geen exacte cijfermatige ratio in de brontekst staat.
+7. partyManifestoQuote: neem uitsluitend tekst uit TEKSTVAK 2 over wanneer dat partijstandpunt inhoudelijk over exact hetzelfde onderwerp gaat als deze sectie. Is TEKSTVAK 2 leeg of gaat het over een ander beleidsterrein, laat partyManifestoQuote strikt leeg "".
+8. bibliography: neem alle genummerde bronvermeldingen en volledige URL's uit het bronblok (zoals Geciteerd werk / Literatuurlijst / Bronnen) onverkort over; kort de lijst NOOIT in en verzin NOOIT ontbrekende geraadpleegd-datums of nieuwe bronnen.`;
 
 const PASS1_SCHEMA = {
   type: Type.OBJECT,
@@ -205,21 +208,21 @@ const PASS2_SYSTEM_INSTRUCTION = `Je bent eindredacteur voor beleidspublicaties 
 
 STIJL- EN RITMEREGELS (DE-AI-FICATIE):
 1. BURSTINESS & CADANS: Wissel korte, stootkrachtige zinnen (5-9 woorden) bewust af met gelaagde analytische zinnen (20-28 woorden). Voorkom alinea's waarin 3+ opeenvolgende zinnen dezelfde lengte of zinsopening hebben.
-2. VERBODEN AI-WOORDENLIJST (BLACKLIST): Gebruik NOOIT: bovendien, daarnaast, tevens, enerzijds, anderzijds, in een tijd waarin, het veranderende landschap, fundamenteel, exhaustief, onmiskenbaar, ten diepste, cruciaal, essentieel, diepgaand, de sleutel tot succes, een stap in de goede richting, het is belangrijk om te begrijpen dat, de vraag is niet óf maar hóe.
-3. GEEN ANGELSACHSISME OF SYMMETRIE: Vermijd "onderzoekers suggereren..." en afsluitende deelzin-staarten ("...wat bijdraagt aan"). Schrijf actief Nederlands. Vervang repetitieve bullet-lijsten met vetgedrukte kopjes door lopend proza (proseParagraphs) volgens de drietrap: These -> Bewijs -> Bestuurlijke afweging. Behoud hedges waar het onderzoek onzekerheden kent.
+2. VERBODEN AI-WOORDENLIJST (BLACKLIST): Gebruik in GEEN ENKEL veld (ook niet in conclusion of concreteAction) woorden als: bovendien, daarnaast, tevens, enerzijds, anderzijds, in een tijd waarin, het veranderende landschap, fundamenteel, exhaustief, onmiskenbaar, ten diepste, cruciaal, essentieel, diepgaand, de sleutel tot succes, een stap in de goede richting, het is belangrijk om te begrijpen dat, de vraag is niet óf maar hóe.
+3. GEEN ANGELSACHSISME OF SYMMETRIE: Vermijd "onderzoekers suggereren..." en afsluitende deelzin-staarten ("...wat bijdraagt aan"). Schrijf actief en grammaticaal zuiver Nederlands (bijv. "het publiek draagvlak" of "publiek draagvlak", nooit "publieke draagvlak"). Vervang repetitieve bullet-lijsten door lopend proza (proseParagraphs) volgens de drietrap: These -> Bewijs -> Bestuurlijke afweging. Behoud hedges waar het onderzoek onzekerheden kent.
 4. LAYER-CAKE & PRIORITEITEN: Open elke titel met de 2 belangrijkste informatiedragende woorden. Vul prioritiesBox in introduction met exact 3 beknopte beleidskernen die starten met kernwoord of bedrag.
 
 ARCHETYPEN & CONSENSUSMETER-REGELS:
 1. Kies per sectie het passende archetype voor visueel ritme:
-   - "A4_DATA_EVIDENCE" zodra een tabel 3+ kolommen telt of meerdere kerncijfers groepeert; geef de tabel een actieve, concluderende titel met kerncijfer en een unitAndSource-regel.
-   - "A3_ANALYSIS_MARGIN" voor verdiepende analyse met 1-2 beknopte marginNotes (max. 25 woorden: "quote", "apa" of "begrip"). Wijs nooit meer dan 2 opeenvolgende secties zonder anker toe aan A3.
+   - "A4_DATA_EVIDENCE" zodra een tabel 3+ kolommen telt of meerdere kerncijfers groepeert; geef de tabel een actieve, concluderende titel met kerncijfer en een unitAndSource-regel. Behoud ALLE rijen en ALLE kolommen uit Pass 1 volledig en zonder weglatingen!
+   - "A3_ANALYSIS_MARGIN" voor verdiepende analyse met maximaal 2 beknopte marginNotes (max. 25 woorden: "quote", "apa" of "begrip" met inhoudelijke duiding). Herhaal nooit losse termen uit lopende tekst in zowel marginNotes als evidenceQuotes. Wijs nooit meer dan 2 opeenvolgende secties zonder anker toe aan A3.
    - "A5_DECISION_ACTION" als een sectie direct uitmondt in raadswerk, en vul concreteAction aan het einde van conclusie (en relevante actiesecties) met een concreet raadsinstrument (Motie / Amendement / Schriftelijke vragen).
-2. showConsensusMeter: zet dit UITSLUITEND op true als Pass 1 voor die sectie een expliciet exactRatioPercentage (getal 0-100) uit de brontekst heeft vastgesteld. Bij null of ontbrekende ratio MOET showConsensusMeter false zijn en consensusPercentage null! Gebruik nooit de consensusmeter op elke pagina als kunstmatige invulling.
+2. showConsensusMeter: zet dit UITSLUITEND op true als Pass 1 voor die sectie een expliciet exactRatioPercentage (getal 0-100) uit de brontekst heeft vastgesteld. Vermeld in consensusContext expliciet de aard van het cijfer (bijv. "20 van 24 raadszetels" of "57% van de ondervraagde Nederlanders in Ipsos I&O-peiling"). Bij null of ontbrekende ratio MOET showConsensusMeter false zijn en consensusPercentage null!
 
 STRIKTE FEITEN- EN BRONINTEGRITEIT:
 - Vul in lockedFactIdsUsed, lockedQuotesPreserved en lockedApaKeysUsed UITSLUITEND korte ID's/sleutels in (zoals "F001", "Q001", "APA-1"), GEEN volledige geciteerde teksten herhalen!
 - Elk getal, percentage, bedrag en jaartal uit Pass 1 MOET ongewijzigd behouden blijven.
-- Elke geciteerde uitspraak uit lockedQuotes blijft karakter-voor-karakter gelijk in evidenceQuotes.
+- Elke geciteerde uitspraak uit lockedQuotes (min. 6 woorden) blijft karakter-voor-karakter gelijk in evidenceQuotes; plaats NOOIT losse termen van 1-5 woorden of verzonnen "(z.d.)"-verwijzingen in evidenceQuotes.
 - partyManifestoQuote blijft leeg ("") als het in Pass 1 leeg was.`;
 
 const PASS2_ITEM_SCHEMA = {
@@ -396,12 +399,14 @@ async function callGeminiJson<T>({
   contents,
   schema,
   label,
+  rejectOnMaxTokens = false,
 }: {
   ai: GoogleGenAI;
   systemInstruction: string;
   contents: string;
   schema: Record<string, unknown>;
   label: string;
+  rejectOnMaxTokens?: boolean;
 }): Promise<{ data: T; finishReason?: string; repaired: boolean }> {
   const response = await ai.models.generateContent({
     model: GEMINI_MODEL,
@@ -423,6 +428,9 @@ async function callGeminiJson<T>({
   }
 
   if (finishReason === 'MAX_TOKENS') {
+    if (rejectOnMaxTokens) {
+      throw new Error(`${label} afgebroken door MAX_TOKENS; opsplitsen vereist.`);
+    }
     console.warn(`[${label}] Output bereikte MAX_TOKENS (${text.length} tekens); JSON-herstel wordt uitgevoerd.`);
   }
 
@@ -741,8 +749,8 @@ async function executeParseReport(
   onProgress?.('Pass 1: bronfeiten, citaten en tabellen verliesvrij extraheren...');
   let pass1Data: Pass1Result;
   const chunks =
-    params.rawResearch.length > 24000
-      ? splitMarkdownIntoChunks(params.rawResearch, 16000)
+    params.rawResearch.length > 14000
+      ? splitMarkdownIntoChunks(params.rawResearch, 10500)
       : [params.rawResearch];
 
   if (chunks.length === 1) {
@@ -753,14 +761,15 @@ async function executeParseReport(
         contents: buildPass1Prompt(chunks[0]),
         schema: PASS1_SCHEMA,
         label: 'Pass 1 (extractie)',
+        rejectOnMaxTokens: true,
       });
       pass1Data = single.data;
     } catch (firstErr) {
-      const fallbackChunks = splitMarkdownIntoChunks(params.rawResearch, 14000);
+      const fallbackChunks = splitMarkdownIntoChunks(params.rawResearch, 9000);
       if (fallbackChunks.length <= 1) {
         throw firstErr;
       }
-      console.warn('Pass 1 enkelvoudige extractie mislukt; schakel over naar opgesplitste extractie.');
+      console.warn('Pass 1 enkelvoudige extractie onvolledig; schakel over naar opgesplitste extractie.');
       const results: Pass1Result[] = [];
       for (let i = 0; i < fallbackChunks.length; i++) {
         onProgress?.(`Pass 1: brondeel ${i + 1} van ${fallbackChunks.length} extraheren...`);
@@ -793,6 +802,21 @@ async function executeParseReport(
     }
     pass1Data = mergePass1Chunks(results);
   }
+
+  // Deterministische bronherstel-stap: behoud alle genummerde bronnen/URL's uit het brondossier
+  const deterministicBib = extractBibliographyFromMarkdown(params.rawResearch);
+  const pass1Bib = (Array.isArray(pass1Data.bibliography) ? pass1Data.bibliography : [])
+    .map((entry) => String(entry ?? '').trim())
+    .filter(Boolean);
+  const reconciledPass1Bib =
+    deterministicBib.length > 0 && deterministicBib.length >= pass1Bib.length * 0.85
+      ? deterministicBib.length >= pass1Bib.length
+        ? deterministicBib
+        : pass1Bib
+      : pass1Bib.length > 0
+        ? pass1Bib
+        : deterministicBib;
+  pass1Data.bibliography = reconciledPass1Bib;
 
   let finalReportRaw: unknown;
 
@@ -838,15 +862,64 @@ async function executeParseReport(
       }
     }
 
+    // Bescherm tabellen deterministisch tegen afkapping of kolommenverlies in Pass 2
+    const pass1ByNumber = new Map<string, Pass1Section>(
+      allSections.map((sec) => [String(sec.number ?? '').trim(), sec]),
+    );
+    const reconciledItems = enrichedItems.map((rawItem, idx) => {
+      if (!rawItem || typeof rawItem !== 'object') return rawItem;
+      const itemObj = rawItem as Record<string, unknown>;
+      const itemNum = String(itemObj.number ?? '').trim();
+      const p1Match = pass1ByNumber.get(itemNum) ?? allSections[idx];
+      if (!p1Match || !Array.isArray(p1Match.tables) || p1Match.tables.length === 0) {
+        return rawItem;
+      }
+
+      const p2Tables = Array.isArray(itemObj.tables)
+        ? (itemObj.tables as Array<Record<string, unknown>>)
+        : [];
+      const mergedTables = p1Match.tables.map((p1Table, tIdx) => {
+        const p2Table = p2Tables[tIdx];
+        if (!p2Table || typeof p2Table !== 'object') {
+          return p1Table;
+        }
+        const p2Headers = Array.isArray(p2Table.headers) ? p2Table.headers : [];
+        const p2Rows = Array.isArray(p2Table.rows) ? p2Table.rows : [];
+        const lostStructure =
+          p2Headers.length < p1Table.headers.length || p2Rows.length < p1Table.rows.length;
+        if (!lostStructure) {
+          return p2Table;
+        }
+        return {
+          caption:
+            typeof p2Table.caption === 'string' && p2Table.caption.trim()
+              ? p2Table.caption
+              : p1Table.caption,
+          headers: p1Table.headers,
+          rows: p1Table.rows,
+          unitAndSource:
+            typeof p2Table.unitAndSource === 'string' && p2Table.unitAndSource.trim()
+              ? p2Table.unitAndSource
+              : p1Table.unitAndSource,
+        };
+      });
+
+      return {
+        ...itemObj,
+        tables: mergedTables,
+      };
+    });
+
+    const pass2Bib = (Array.isArray(pass2First.data.bibliography) ? pass2First.data.bibliography : [])
+      .map((entry) => String(entry ?? '').trim())
+      .filter(Boolean);
+
     finalReportRaw = {
       cover: pass2First.data.cover,
       introduction: pass2First.data.introduction,
-      items: enrichedItems,
+      items: reconciledItems,
       conclusion: pass2First.data.conclusion,
-      bibliography:
-        Array.isArray(pass1Data.bibliography) && pass1Data.bibliography.length > 0
-          ? pass1Data.bibliography
-          : pass2First.data.bibliography,
+      bibliography: reconciledPass1Bib.length > 0 ? reconciledPass1Bib : pass2Bib,
     };
   }
 

@@ -2,9 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   checkBurstiness,
+  extractBibliographyFromMarkdown,
   extractNumbersAndYears,
   findBlacklistMatches,
   normalizeTypography,
+  parseInlineFormattingSegments,
   verifyReportIntegrity,
 } from './editorialPipeline';
 import { normalizeReportData } from './reportHelpers';
@@ -53,3 +55,39 @@ test('extractNumbersAndYears and verifyReportIntegrity catch missing source numb
   assert.ok(result.missingNumbers.includes('83%'));
   assert.ok(result.missingNumbers.includes('24'));
 });
+
+test('parseInlineFormattingSegments parses *italic* and **bold** without breaking math or URLs', () => {
+  const segs = parseInlineFormattingSegments(
+    'Het boek *Sint Nikolaas en zijn knecht* en **kerncijfer** met 2*3*4 en https://example.com/*a*.',
+  );
+  assert.deepEqual(segs, [
+    { type: 'text', value: 'Het boek ' },
+    { type: 'italic', value: 'Sint Nikolaas en zijn knecht' },
+    { type: 'text', value: ' en ' },
+    { type: 'bold', value: 'kerncijfer' },
+    { type: 'text', value: ' met 2*3*4 en https://example.com/*a*.' },
+  ]);
+});
+
+test('extractBibliographyFromMarkdown preserves all numbered sources and joins wrapped URLs', () => {
+  const markdown = `# Onderzoek
+Inleiding met verwijzing naar Literatuurlijst later.
+
+## 1. Analyse
+Tekst.
+
+Geciteerd werk
+1. Ipsos I&O. (2024). Draagvlakonderzoek Sinterklaasintocht, geraadpleegd op
+https://www.ipsos.com/nl-nl/onderzoek/
+sinterklaas-2024
+Pagina 20 van 22
+2. Binnenlands Bestuur. (2023). Gemeenteraad en intocht. https://www.binnenlandsbestuur.nl/artikel
+3. Schenkman, J. (1850). *Sint Nikolaas en zijn knecht*. Amsterdam.`;
+
+  const refs = extractBibliographyFromMarkdown(markdown);
+  assert.equal(refs.length, 3);
+  assert.ok(refs[0].includes('https://www.ipsos.com/nl-nl/onderzoek/sinterklaas-2024'));
+  assert.ok(refs[1].includes('https://www.binnenlandsbestuur.nl/artikel'));
+  assert.ok(refs[2].includes('*Sint Nikolaas en zijn knecht*'));
+});
+

@@ -261,3 +261,177 @@ export function normalizeReportTypography(report: ReportData): ReportData {
     bibliography: report.bibliography,
   };
 }
+
+export interface InlineFormatSegment {
+  type: 'text' | 'bold' | 'italic';
+  value: string;
+}
+
+/**
+ * Splits text containing Markdown **bold** and *italic* markers into structured
+ * inline segments while ignoring URLs and arithmetic expressions like 2*3*4.
+ */
+export function parseInlineFormattingSegments(input: string): InlineFormatSegment[] {
+  if (!input) return [];
+
+  const urlRanges: Array<{ start: number; end: number }> = [];
+  const urlRegex = /https?:\/\/[^\s<>"')\]]+/gi;
+  let urlMatch: RegExpExecArray | null;
+  while ((urlMatch = urlRegex.exec(input)) !== null) {
+    urlRanges.push({ start: urlMatch.index, end: urlMatch.index + urlMatch[0].length });
+  }
+
+  const isInsideUrl = (start: number, end: number) =>
+    urlRanges.some((range) => start < range.end && end > range.start);
+
+  const tokenRegex =
+    /\*\*([^\s*](?:(?!(?:\*\*))[^\n])*?[^\s*]|[^\s*])\*\*|(?<![\p{L}\p{N}*])\*([^\s*](?:[^*\n]*?[^\s*])?)\*(?![\p{L}\p{N}*])/gu;
+
+  const segments: InlineFormatSegment[] = [];
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = tokenRegex.exec(input)) !== null) {
+    const matchStart = match.index;
+    const matchEnd = match.index + match[0].length;
+    if (isInsideUrl(matchStart, matchEnd)) {
+      continue;
+    }
+
+    if (matchStart > cursor) {
+      segments.push({ type: 'text', value: input.slice(cursor, matchStart) });
+    }
+
+    if (match[1] !== undefined) {
+      segments.push({ type: 'bold', value: match[1] });
+    } else if (match[2] !== undefined) {
+      segments.push({ type: 'italic', value: match[2] });
+    }
+
+    cursor = matchEnd;
+  }
+
+  if (cursor < input.length) {
+    segments.push({ type: 'text', value: input.slice(cursor) });
+  }
+
+  if (segments.length === 0) {
+    return [{ type: 'text', value: input }];
+  }
+  return segments;
+}
+
+function joinWrappedCitationLines(existing: string, continuation: string): string {
+  const prev = existing.trimEnd();
+  const next = continuation.trim();
+  if (!prev) return next;
+  if (!next) return prev;
+
+  const prevTokens = prev.split(/\s+/);
+  const lastPrevToken = prevTokens[prevTokens.length - 1] ?? '';
+  const prevEndsInUrlChunk =
+    /^https?:\/\//i.test(lastPrevToken) && /[\/\-_=&?%]$/.test(lastPrevToken);
+  const nextLooksLikeUrlContinuation =
+    !/^https?:\/\//i.test(next) && !/\s/.test(next) && /^[a-z0-9._~:/?#[\]@!$&'()*+,;=%-]+$/i.test(next);
+
+  if (prevEndsInUrlChunk && nextLooksLikeUrlContinuation) {
+    return `${prev}${next}`;
+  }
+  return `${prev} ${next}`;
+}
+
+/**
+ * Deterministically extracts all numbered/bulleted references from the bibliography section
+ * (e.g., "## Geciteerd werk", "## Literatuurlijst", or standalone "Geciteerd werk")
+ * so multi-page PDF/Deep-Research URLs are never lost or hallucinated by LLM truncation.
+ */
+export function extractBibliographyFromMarkdown(rawMarkdown: string): string[] {
+  if (!rawMarkdown) return [];
+  const lines = rawMarkdown.replace(/\r\n/g, '\n').split('\n');
+
+  const headingRegex =
+    /^(?:#{1,4}\s*)?(?:\d+\.?\s*)?(?:geciteerd\s+werk|literatuurlijst|bronnen(?:lijst)?|bronvermelding|referenties)(?:\s*\([^)]*\))?:?\s*$/i;
+  const nextTopHeadingRegex = /^#{1,3}\s+\S/;
+  const listStartRegex = /^(?:\[(\d{1,4})\]|(\d{1,4})[.)]|[-*•])\s+(.+)$/;
+
+  const candidateHeadingIndices: number[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (headingRegex.test(lines[i].trim())) {
+      candidateHeadingIndices.push(i);
+    }
+  }
+
+  let selectedStartIdx = -1;
+  for (let c = candidateHeadingIndices.length - 1; c >= 0; c--) {
+    const idx = candidateHeadingIndices[c];
+    let lookaheadListHits = 0;
+    for (let j = idx + 1; j < Math.min(lines.length, idx + 40); j++) {
+      const t = lines[j].trim();
+      if (!t) continue;
+      if (nextTopHeadingRegex.test(t) && !headingRegex.test(t)) break;
+      if (listStartRegex.test(t) || /https?:\/\//i.test(t)) {
+        lookaheadListHits++;
+      }
+    }
+    if (lookaheadListHits > 0) {
+      selectedStartIdx = idx;
+      break;
+    }
+  }
+
+  if (selectedStartIdx === -1) return [];
+
+  const entries: string[] = [];
+  let currentEntry = '';
+
+  for (let i = selectedStartIdx + 1; i < lines.length; i++) {
+    const trimmed = lines[i].trim();
+
+    if (!trimmed) {
+      if (currentEntry) {
+        entries.push(currentEntry.trim());
+        currentEntry = '';
+      }
+      continue;
+    }
+
+    if (nextTopHeadingRegex.test(trimmed) && !headingRegex.test(trimmed)) {
+      break;
+    }
+
+    // Ignore stray PDF page markers like "19" or "Pagina 19 van 22"
+    if (/^(?:pagina\s+\d+(?:\s+van\s+\d+)?|\d{1,3})$/i.test(trimmed)) {
+      continue;
+    }
+
+    const startMatch = trimmed.match(listStartRegex);
+    if (startMatch) {
+      if (currentEntry) {
+        entries.push(currentEntry.trim());
+      }
+      currentEntry = startMatch[3].trim();
+      continue;
+    }
+
+    if (currentEntry) {
+      currentEntry = joinWrappedCitationLines(currentEntry, trimmed);
+    } else {
+      currentEntry = trimmed;
+    }
+  }
+
+  if (currentEntry) {
+    entries.push(currentEntry.trim());
+  }
+
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const entry of entries) {
+    const cleaned = entry.replace(/\s{2,}/g, ' ').trim();
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    unique.push(cleaned);
+  }
+  return unique;
+}
+

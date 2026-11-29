@@ -10,6 +10,7 @@ import type {
   ReportTable,
   TocEntry,
 } from '../types/report';
+import { parseInlineFormattingSegments } from './editorialPipeline';
 
 export const DEFAULT_METADATA: ReportMetadata = {
   title: 'Consensusanalyse 2022–2026',
@@ -37,6 +38,17 @@ export function escapeHtml(input: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+export function renderFormattedHtml(input: string): string {
+  return parseInlineFormattingSegments(input)
+    .map((seg) => {
+      const escaped = escapeHtml(seg.value);
+      if (seg.type === 'bold') return `<strong>${escaped}</strong>`;
+      if (seg.type === 'italic') return `<em>${escaped}</em>`;
+      return escaped;
+    })
+    .join('');
 }
 
 function asString(value: unknown, fallback = ''): string {
@@ -80,9 +92,17 @@ function normalizeMarginNotes(value: unknown): MarginNote[] {
       const rawKind = asString(obj.kind);
       const kind: MarginNote['kind'] =
         rawKind === 'quote' || rawKind === 'apa' || rawKind === 'begrip' ? rawKind : 'apa';
+      const wordCount = text.split(/\s+/).filter(Boolean).length;
+      if (kind === 'begrip' && !text.includes(':') && wordCount < 3) {
+        return null;
+      }
+      if (kind === 'quote' && wordCount < 4) {
+        return null;
+      }
       return { kind, text };
     })
-    .filter((entry): entry is MarginNote => entry !== null);
+    .filter((entry): entry is MarginNote => entry !== null)
+    .slice(0, 2);
 }
 
 function normalizeTables(value: unknown): ReportTable[] {
@@ -113,9 +133,16 @@ function normalizeEvidenceQuotes(value: unknown): EvidenceQuote[] {
     .map((q) => {
       if (!q || typeof q !== 'object') return null;
       const obj = q as Record<string, unknown>;
-      const quote = asString(obj.quote);
-      const apaCitation = asString(obj.apaCitation);
+      const quote = asString(obj.quote).trim();
+      const apaCitation = asString(obj.apaCitation).trim();
       if (!quote && !apaCitation) return null;
+      const quoteWords = quote.split(/\s+/).filter(Boolean).length;
+      const isSyntheticUndated =
+        /\bz\.d\.?\b/i.test(apaCitation) ||
+        /\b(?:onbekende?\s+bron|auteur\s+onbekend|diverse\s+bronnen)\b/i.test(apaCitation);
+      if (quote && quoteWords < 5 && isSyntheticUndated) {
+        return null;
+      }
       return { quote, apaCitation };
     })
     .filter((entry): entry is EvidenceQuote => entry !== null);
@@ -301,6 +328,68 @@ export function getConsensusDisplay(percentage: number | null): ConsensusDisplay
   };
 }
 
+export interface MeterBadgeHeader {
+  title: string;
+  badge: string;
+  percentageText: string;
+  tone: ConsensusDisplay['tone'];
+}
+
+const COUNCIL_RATIO_REGEX =
+  /\b(?:raad|raadszetel|raadszetels|zetel|zetels|motie|moties|amendement|fractie|fracties|stemmen|raadsmeerderheid|gemeenteraad)\b/i;
+
+export function getMeterBadgeHeader(
+  percentage: number | null,
+  context = '',
+): MeterBadgeHeader {
+  const consensus = getConsensusDisplay(percentage);
+  if (COUNCIL_RATIO_REGEX.test(context)) {
+    return {
+      title: 'Datagebonden raadsverhouding',
+      badge: consensus.label,
+      percentageText: consensus.percentageText,
+      tone: consensus.tone,
+    };
+  }
+  return {
+    title: 'Datagebonden kerncijfer',
+    badge: percentage !== null ? 'Peiling / Aandeel' : 'Geen verhouding',
+    percentageText: consensus.percentageText,
+    tone: consensus.tone,
+  };
+}
+
+export function computeSectionPageStarts(
+  sheetHeightsPx: number[],
+  singleSheetHeightPx: number,
+  overflowPageHeightPx: number,
+): { starts: number[]; totalPages: number } {
+  if (sheetHeightsPx.length === 0) {
+    return { starts: [], totalPages: 0 };
+  }
+
+  const starts: number[] = [];
+  let cursor = 1;
+  const baseHeight = Math.max(1, singleSheetHeightPx);
+  const perExtraPage = Math.max(200, overflowPageHeightPx);
+
+  for (let i = 0; i < sheetHeightsPx.length; i++) {
+    starts.push(cursor);
+    if (i === 0) {
+      cursor += 1;
+      continue;
+    }
+    const overflow = Math.max(0, sheetHeightsPx[i] - (baseHeight + 14));
+    const span = overflow === 0 ? 1 : 1 + Math.ceil(overflow / perExtraPage);
+    cursor += span;
+  }
+
+  return {
+    starts,
+    totalPages: cursor - 1,
+  };
+}
+
 export function buildTableOfContents(report: ReportData): TocEntry[] {
   const entries: TocEntry[] = report.items.map((item, idx) => ({
     numberLabel: item.number,
@@ -346,7 +435,7 @@ export function generateStandaloneWebHtml(report: ReportData): string {
   const itemsHtml = report.items
     .map((item, idx) => {
       const showMeter = item.showConsensusMeter && item.consensusPercentage !== null;
-      const consensus = getConsensusDisplay(item.consensusPercentage);
+      const meterHeader = getMeterBadgeHeader(item.consensusPercentage, item.consensusContext);
       const barWidth =
         item.consensusPercentage !== null
           ? Math.min(100, Math.max(0, item.consensusPercentage))
@@ -355,27 +444,27 @@ export function generateStandaloneWebHtml(report: ReportData): string {
       const manifestoHtml = item.partyManifestoQuote.trim()
         ? `<blockquote class="os-manifesto">
       <div class="os-manifesto-label">Standpunt Onafhankelijk Steenwijkerland</div>
-      <p>${escapeHtml(item.partyManifestoQuote)}</p>
+      <p>${renderFormattedHtml(item.partyManifestoQuote)}</p>
     </blockquote>`
         : '';
 
       const meterHtml = showMeter
         ? `<div class="os-consensus">
       <div class="os-consensus-top">
-        <span class="os-consensus-title">Datagebonden raadsverhouding · ${escapeHtml(consensus.label)}</span>
-        <span class="os-consensus-pct">${escapeHtml(consensus.percentageText)}</span>
+        <span class="os-consensus-title">${escapeHtml(meterHeader.title)} · ${escapeHtml(meterHeader.badge)}</span>
+        <span class="os-consensus-pct">${escapeHtml(meterHeader.percentageText)}</span>
       </div>
       <div class="os-bar-track">
         <div class="os-bar-fill" style="width: ${barWidth}%;"></div>
       </div>
-      ${item.consensusContext ? `<p class="os-consensus-context">${escapeHtml(item.consensusContext)}</p>` : ''}
+      ${item.consensusContext ? `<p class="os-consensus-context">${renderFormattedHtml(item.consensusContext)}</p>` : ''}
     </div>`
         : '';
 
       const proseHtml =
         item.proseParagraphs.length > 0
           ? `<div class="os-prose">
-      ${item.proseParagraphs.map((p) => `<p>${escapeHtml(p)}</p>`).join('\n      ')}
+      ${item.proseParagraphs.map((p) => `<p>${renderFormattedHtml(p)}</p>`).join('\n      ')}
     </div>`
           : '';
 
@@ -387,7 +476,7 @@ export function generateStandaloneWebHtml(report: ReportData): string {
         ${item.analysisBullets
           .map(
             (b) =>
-              `<li>${b.boldLead ? `<strong>${escapeHtml(b.boldLead)}</strong> ` : ''}${escapeHtml(b.text)}</li>`,
+              `<li>${b.boldLead ? `<strong>${renderFormattedHtml(b.boldLead)}</strong> ` : ''}${renderFormattedHtml(b.text)}</li>`,
           )
           .join('\n        ')}
       </ul>
@@ -403,7 +492,7 @@ export function generateStandaloneWebHtml(report: ReportData): string {
         <span class="os-note-kind">${
           note.kind === 'quote' ? 'Citaat' : note.kind === 'begrip' ? 'Kernbegrip' : 'Bron'
         }</span>
-        <p>${escapeHtml(note.text)}</p>
+        <p>${renderFormattedHtml(note.text)}</p>
       </div>`,
         )
         .join('\n      ')}
@@ -413,13 +502,13 @@ export function generateStandaloneWebHtml(report: ReportData): string {
       const tablesHtml = item.tables
         .map(
           (table) => `<figure class="os-table-wrap">
-      ${table.caption ? `<figcaption class="os-table-title">${escapeHtml(table.caption)}</figcaption>` : ''}
+      ${table.caption ? `<figcaption class="os-table-title">${renderFormattedHtml(table.caption)}</figcaption>` : ''}
       <table class="os-tufte-table">
         <thead>
           <tr>${table.headers
             .map(
               (h, hIdx) =>
-                `<th${table.rows.some((r) => isNumericCell(r[hIdx] ?? '')) ? ' class="num"' : ''}>${escapeHtml(h)}</th>`,
+                `<th${table.rows.some((r) => isNumericCell(r[hIdx] ?? '')) ? ' class="num"' : ''}>${renderFormattedHtml(h)}</th>`,
             )
             .join('')}</tr>
         </thead>
@@ -428,13 +517,13 @@ export function generateStandaloneWebHtml(report: ReportData): string {
             .map(
               (row) =>
                 `<tr>${row
-                  .map((cell) => `<td${isNumericCell(cell) ? ' class="num"' : ''}>${escapeHtml(cell)}</td>`)
+                  .map((cell) => `<td${isNumericCell(cell) ? ' class="num"' : ''}>${renderFormattedHtml(cell)}</td>`)
                   .join('')}</tr>`,
             )
             .join('\n          ')}
         </tbody>
       </table>
-      ${table.unitAndSource ? `<div class="os-table-source">${escapeHtml(table.unitAndSource)}</div>` : ''}
+      ${table.unitAndSource ? `<div class="os-table-source">${renderFormattedHtml(table.unitAndSource)}</div>` : ''}
     </figure>`,
         )
         .join('\n    ');
@@ -446,8 +535,8 @@ export function generateStandaloneWebHtml(report: ReportData): string {
       ${item.evidenceQuotes
         .map(
           (eq) => `<div class="os-quote-item">
-        ${eq.quote ? `<p class="os-quote-text">&ldquo;${escapeHtml(eq.quote)}&rdquo;</p>` : ''}
-        ${eq.apaCitation ? `<p class="os-apa">${escapeHtml(eq.apaCitation)}</p>` : ''}
+        ${eq.quote ? `<p class="os-quote-text">&ldquo;${renderFormattedHtml(eq.quote)}&rdquo;</p>` : ''}
+        ${eq.apaCitation ? `<p class="os-apa">${renderFormattedHtml(eq.apaCitation)}</p>` : ''}
       </div>`,
         )
         .join('\n      ')}
@@ -458,7 +547,7 @@ export function generateStandaloneWebHtml(report: ReportData): string {
         ? `<div class="os-action-box">
       <div class="os-box-kicker">Concreet resultaat / Raadswerk · ${escapeHtml(item.concreteAction.proposedInstrument)}</div>
       <h4>${escapeHtml(item.concreteAction.headline)}</h4>
-      <p>${escapeHtml(item.concreteAction.summary)}</p>
+      <p>${renderFormattedHtml(item.concreteAction.summary)}</p>
     </div>`
         : '';
 
@@ -487,14 +576,14 @@ export function generateStandaloneWebHtml(report: ReportData): string {
     ? `<div class="os-action-box">
       <div class="os-box-kicker">Concreet resultaat / Raadswerk · ${escapeHtml(report.conclusion.concreteAction.proposedInstrument)}</div>
       <h4>${escapeHtml(report.conclusion.concreteAction.headline)}</h4>
-      <p>${escapeHtml(report.conclusion.concreteAction.summary)}</p>
+      <p>${renderFormattedHtml(report.conclusion.concreteAction.summary)}</p>
     </div>`
     : '';
 
   const bibliographyHtml =
     report.bibliography.length > 0
       ? `<ol class="os-bib-list">
-      ${report.bibliography.map((ref) => `<li>${escapeHtml(ref)}</li>`).join('\n      ')}
+      ${report.bibliography.map((ref) => `<li>${renderFormattedHtml(ref)}</li>`).join('\n      ')}
     </ol>`
       : '<p class="os-muted">Geen literatuurverwijzingen opgegeven.</p>';
 
@@ -775,7 +864,7 @@ export function generateStandaloneWebHtml(report: ReportData): string {
       ${report.introduction.subtitle ? `<p class="os-subtitle">${escapeHtml(report.introduction.subtitle)}</p>` : ''}
       ${prioritiesHtml}
       <div class="os-prose">
-        ${report.introduction.paragraphs.map((p) => `<p>${escapeHtml(p)}</p>`).join('\n        ')}
+        ${report.introduction.paragraphs.map((p) => `<p>${renderFormattedHtml(p)}</p>`).join('\n        ')}
       </div>
     </section>
 
@@ -791,7 +880,7 @@ export function generateStandaloneWebHtml(report: ReportData): string {
     <section id="conclusie" class="os-conclusion">
       <h2>${escapeHtml(report.conclusion.title)}</h2>
       <div class="os-prose">
-        ${report.conclusion.paragraphs.map((p) => `<p>${escapeHtml(p)}</p>`).join('\n        ')}
+        ${report.conclusion.paragraphs.map((p) => `<p>${renderFormattedHtml(p)}</p>`).join('\n        ')}
       </div>
       ${conclusionActionHtml}
     </section>

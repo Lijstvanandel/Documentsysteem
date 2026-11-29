@@ -92,9 +92,19 @@
   width: 100%;
   border-collapse: collapse;
   font-family: var(--font-sans);
-  font-size: 8.75pt;
+  font-size: 8.25pt;
   line-height: 1.38;
   font-variant-numeric: lining-nums tabular-nums;
+  table-layout: auto;
+}
+
+.tufte-table thead {
+  display: table-header-group;
+}
+
+.tufte-table tr {
+  break-inside: avoid;
+  page-break-inside: avoid;
 }
 
 .tufte-table thead th {
@@ -103,14 +113,16 @@
   color: var(--os-green);
   border-top: 1.5pt solid var(--os-green);
   border-bottom: 1pt solid var(--os-green);
-  padding: 2.2mm 2.5mm;
+  padding: 2mm 2mm;
+  overflow-wrap: break-word;
 }
 
 .tufte-table td {
-  padding: 2mm 2.5mm;
+  padding: 1.8mm 2mm;
   border-bottom: 0.5pt solid var(--os-border);
   vertical-align: top;
   color: var(--os-ink);
+  overflow-wrap: break-word;
 }
 
 .tufte-table th.num,
