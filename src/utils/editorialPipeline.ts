@@ -340,13 +340,17 @@ function joinWrappedCitationLines(existing: string, continuation: string): strin
   return `${prev} ${next}`;
 }
 
-/**
- * Deterministically extracts all numbered/bulleted references from the bibliography section
- * (e.g., "## Geciteerd werk", "## Literatuurlijst", or standalone "Geciteerd werk")
- * so multi-page PDF/Deep-Research URLs are never lost or hallucinated by LLM truncation.
- */
-export function extractBibliographyFromMarkdown(rawMarkdown: string): string[] {
-  if (!rawMarkdown) return [];
+interface BibliographyBlock {
+  entries: string[];
+  startLineIdx: number;
+  endLineIdx: number; // inclusive
+}
+
+function locateBibliographyBlock(rawMarkdown: string): {
+  lines: string[];
+  block: BibliographyBlock | null;
+} {
+  if (!rawMarkdown) return { lines: [], block: null };
   const lines = rawMarkdown.replace(/\r\n/g, '\n').split('\n');
 
   const headingRegex =
@@ -379,10 +383,13 @@ export function extractBibliographyFromMarkdown(rawMarkdown: string): string[] {
     }
   }
 
-  if (selectedStartIdx === -1) return [];
+  if (selectedStartIdx === -1) {
+    return { lines, block: null };
+  }
 
   const entries: string[] = [];
   let currentEntry = '';
+  let endLineIdx = lines.length - 1;
 
   for (let i = selectedStartIdx + 1; i < lines.length; i++) {
     const trimmed = lines[i].trim();
@@ -396,6 +403,7 @@ export function extractBibliographyFromMarkdown(rawMarkdown: string): string[] {
     }
 
     if (nextTopHeadingRegex.test(trimmed) && !headingRegex.test(trimmed)) {
+      endLineIdx = i - 1;
       break;
     }
 
@@ -432,6 +440,120 @@ export function extractBibliographyFromMarkdown(rawMarkdown: string): string[] {
     seen.add(cleaned);
     unique.push(cleaned);
   }
-  return unique;
+
+  return {
+    lines,
+    block:
+      unique.length > 0
+        ? {
+            entries: unique,
+            startLineIdx: selectedStartIdx,
+            endLineIdx,
+          }
+        : null,
+  };
 }
 
+/**
+ * Deterministically extracts all numbered/bulleted references from the bibliography section
+ * (e.g., "## Geciteerd werk", "## Literatuurlijst", or standalone "Geciteerd werk")
+ * so multi-page PDF/Deep-Research URLs are never lost or hallucinated by LLM truncation.
+ */
+export function extractBibliographyFromMarkdown(rawMarkdown: string): string[] {
+  return locateBibliographyBlock(rawMarkdown).block?.entries ?? [];
+}
+
+/**
+ * Strips the deterministically extracted bibliography block from raw Markdown before sending
+ * body text to LLM Pass 1/Pass 2 so multi-page URL lists (e.g. 150+ citations) do not bloat
+ * LLM chunk counts or token output budgets.
+ */
+export function stripBibliographyForLlmPass(rawMarkdown: string): {
+  bodyMarkdown: string;
+  extractedBibliography: string[];
+} {
+  const { lines, block } = locateBibliographyBlock(rawMarkdown);
+  if (!block || block.entries.length === 0) {
+    return { bodyMarkdown: rawMarkdown, extractedBibliography: [] };
+  }
+
+  const before = lines.slice(0, block.startLineIdx);
+  const after = lines.slice(block.endLineIdx + 1);
+  const placeholder = `<!-- Literatuurlijst (${block.entries.length} bronnen) deterministisch behouden -->`;
+
+  const bodyMarkdown = [...before, placeholder, ...after]
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  return {
+    bodyMarkdown,
+    extractedBibliography: block.entries,
+  };
+}
+
+/**
+ * Executes async tasks with bounded parallelism while preserving the exact input ordering.
+ */
+export async function runWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const limit = Math.max(1, Math.min(Math.floor(concurrency), items.length));
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+
+  async function runWorker(): Promise<void> {
+    while (true) {
+      const currentIdx = nextIndex;
+      nextIndex += 1;
+      if (currentIdx >= items.length) return;
+      results[currentIdx] = await worker(items[currentIdx], currentIdx);
+    }
+  }
+
+  await Promise.all(Array.from({ length: limit }, () => runWorker()));
+  return results;
+}
+
+/**
+ * Bounds an async operation (e.g., a Gemini API call) with a wall-clock timeout and AbortSignal
+ * so a single stalled network request can never consume the entire job budget.
+ */
+export async function withTimeout<T>(
+  operation: Promise<T> | ((signal: AbortSignal) => Promise<T>),
+  timeoutMs: number,
+  timeoutMessage: string,
+): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+
+  const taskPromise =
+    typeof operation === 'function' ? operation(controller.signal) : operation;
+  // Prevent unhandled rejection if operation rejects after timeout already triggered
+  taskPromise.catch(() => {});
+
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      reject(new Error(timeoutMessage));
+      controller.abort();
+    }, timeoutMs);
+  });
+
+  try {
+    return await Promise.race([taskPromise, timeoutPromise]);
+  } catch (err) {
+    if (timedOut) {
+      throw new Error(timeoutMessage);
+    }
+    throw err;
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}

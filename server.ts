@@ -3,13 +3,19 @@ import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
+import { PDFDocument } from 'pdf-lib';
 import {
   extractBibliographyFromMarkdown,
   normalizeReportTypography,
+  runWithConcurrency,
+  stripBibliographyForLlmPass,
   verifyReportIntegrity,
+  withTimeout,
 } from './src/utils/editorialPipeline.ts';
 import { parseGeminiJson } from './src/utils/jsonRepair.ts';
 import {
+  computePdfPageRanges,
+  stitchExtractedPdfChunks,
   SUPPORTED_IMPORT_MIME_TYPES,
   stripOuterMarkdownFence,
 } from './src/utils/pdfExtraction.ts';
@@ -24,7 +30,10 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 const GEMINI_MODEL = 'gemini-2.5-flash';
-const PASS2_BATCH_SIZE = 2;
+const PASS2_BATCH_SIZE = 3;
+const PDF_PAGES_PER_BATCH = 8;
+const LLM_CONCURRENCY = 3;
+const GEMINI_CALL_TIMEOUT_MS = 120_000;
 
 function hasValidGeminiApiKey(apiKey?: string): apiKey is string {
   if (!apiKey) return false;
@@ -408,18 +417,24 @@ async function callGeminiJson<T>({
   label: string;
   rejectOnMaxTokens?: boolean;
 }): Promise<{ data: T; finishReason?: string; repaired: boolean }> {
-  const response = await ai.models.generateContent({
-    model: GEMINI_MODEL,
-    contents,
-    config: {
-      systemInstruction,
-      responseMimeType: 'application/json',
-      responseSchema: schema,
-      temperature: 0.1,
-      maxOutputTokens: 65536,
-      thinkingConfig: { thinkingBudget: 0 },
-    },
-  });
+  const response = await withTimeout(
+    (abortSignal) =>
+      ai.models.generateContent({
+        model: GEMINI_MODEL,
+        contents,
+        config: {
+          systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema: schema,
+          temperature: 0.1,
+          maxOutputTokens: 65536,
+          thinkingConfig: { thinkingBudget: 0 },
+          abortSignal,
+        },
+      }),
+    GEMINI_CALL_TIMEOUT_MS,
+    `${label} duurde langer dan ${Math.round(GEMINI_CALL_TIMEOUT_MS / 1000)} seconden (time-out).`,
+  );
 
   const finishReason = response.candidates?.[0]?.finishReason;
   const text = response.text?.trim();
@@ -631,9 +646,173 @@ function mapGeminiHttpError(
       error: 'API-quotum bereikt (429). Wacht even en probeer het opnieuw.',
     };
   }
+  if (
+    /time-out|timeout|timed out|abort/i.test(message)
+  ) {
+    return {
+      statusCode: 504,
+      error: `Time-out bij ${contextLabel}: ${message}`,
+    };
+  }
   return {
     statusCode: 500,
     error: `Fout bij ${contextLabel}: ${message}`,
+  };
+}
+
+async function extractBinaryChunkWithGemini({
+  ai,
+  mimeType,
+  cleanBase64,
+  promptText,
+  label,
+}: {
+  ai: GoogleGenAI;
+  mimeType: string;
+  cleanBase64: string;
+  promptText: string;
+  label: string;
+}): Promise<{ markdown: string; truncated: boolean }> {
+  const response = await withTimeout(
+    (abortSignal) =>
+      ai.models.generateContent({
+        model: GEMINI_MODEL,
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType,
+                data: cleanBase64,
+              },
+            },
+            {
+              text: promptText,
+            },
+          ],
+        },
+        config: {
+          systemInstruction: PDF_EXTRACTION_INSTRUCTION,
+          temperature: 0.1,
+          maxOutputTokens: 65536,
+          thinkingConfig: { thinkingBudget: 0 },
+          abortSignal,
+        },
+      }),
+    GEMINI_CALL_TIMEOUT_MS,
+    `${label} duurde langer dan ${Math.round(GEMINI_CALL_TIMEOUT_MS / 1000)} seconden (time-out).`,
+  );
+
+  const rawMarkdown = response.text?.trim();
+  if (!rawMarkdown) {
+    throw new Error(
+      `Gemini kon geen inhoud uit ${label} extraheren. Controleer of het bestand leesbaar is.`,
+    );
+  }
+
+  const markdown = stripOuterMarkdownFence(rawMarkdown);
+  const finishReason = response.candidates?.[0]?.finishReason;
+  return {
+    markdown,
+    truncated: finishReason === 'MAX_TOKENS',
+  };
+}
+
+async function buildSubPdfBase64(
+  srcDoc: PDFDocument,
+  startPage: number,
+  endPage: number,
+): Promise<string> {
+  const subDoc = await PDFDocument.create();
+  const pageIndices: number[] = [];
+  for (let p = startPage; p <= endPage; p++) {
+    pageIndices.push(p - 1);
+  }
+  const copiedPages = await subDoc.copyPages(srcDoc, pageIndices);
+  for (const page of copiedPages) {
+    subDoc.addPage(page);
+  }
+  const bytes = await subDoc.save();
+  return Buffer.from(bytes).toString('base64');
+}
+
+async function extractPdfRangeWithBisectFallback({
+  ai,
+  srcDoc,
+  fileName,
+  totalPages,
+  startPage,
+  endPage,
+}: {
+  ai: GoogleGenAI;
+  srcDoc: PDFDocument;
+  fileName: string;
+  totalPages: number;
+  startPage: number;
+  endPage: number;
+}): Promise<{ markdown: string; truncated: boolean }> {
+  const rangeLabel =
+    totalPages > 1 ? `pagina ${startPage}–${endPage} van ${totalPages}` : `"${fileName}"`;
+  const promptText =
+    totalPages > 1
+      ? `Dit is paginabereik ${startPage} t/m ${endPage} van in totaal ${totalPages} pagina's uit "${fileName}". Extraheer UITSLUITEND de volledige tekst, alle meer-koloms tabellen, grafieken/infographics én eventuele geciteerde bronnen van deze pagina's naar schoon Markdown. Gebruik exact paginanummers ${startPage}–${endPage} bij '[Visuele statistiek/infographic uit pagina X]'. Herhaal géén hoofdtitel of tekst van andere pagina's.`
+      : `Extraheer de volledige tekst, alle meer-koloms tabellen, én alle visuele statistieken/grafieken/infographics/tijdlijnen uit "${fileName}" naar schoon Markdown. Zorg dat géén enkel getal, eurobedrag, percentage, eenheid of datum verloren gaat.`;
+
+  try {
+    const chunkBase64 =
+      startPage === 1 && endPage === totalPages
+        ? Buffer.from(await srcDoc.save()).toString('base64')
+        : await buildSubPdfBase64(srcDoc, startPage, endPage);
+
+    const single = await extractBinaryChunkWithGemini({
+      ai,
+      mimeType: 'application/pdf',
+      cleanBase64: chunkBase64,
+      promptText,
+      label: rangeLabel,
+    });
+
+    if (!single.truncated || endPage <= startPage) {
+      return single;
+    }
+
+    console.warn(
+      `[PDF extract] ${rangeLabel} bereikte MAX_TOKENS; bereik wordt automatisch in tweeën gesplitst.`,
+    );
+  } catch (err) {
+    if (endPage <= startPage) {
+      throw err;
+    }
+    console.warn(
+      `[PDF extract] ${rangeLabel} mislukte (${err instanceof Error ? err.message : 'fout'}); bereik wordt opgesplitst.`,
+    );
+  }
+
+  const mid = Math.floor((startPage + endPage) / 2);
+  const [left, right] = await Promise.all([
+    extractPdfRangeWithBisectFallback({
+      ai,
+      srcDoc,
+      fileName,
+      totalPages,
+      startPage,
+      endPage: mid,
+    }),
+    extractPdfRangeWithBisectFallback({
+      ai,
+      srcDoc,
+      fileName,
+      totalPages,
+      startPage: mid + 1,
+      endPage,
+    }),
+  ]);
+
+  return {
+    markdown: stitchExtractedPdfChunks([
+      { startPage, endPage: mid, markdown: left.markdown },
+      { startPage: mid + 1, endPage, markdown: right.markdown },
+    ]),
+    truncated: left.truncated || right.truncated,
   };
 }
 
@@ -646,54 +825,92 @@ async function executePdfExtract(
   },
   onProgress?: (progress: string) => void,
 ): Promise<{ markdown: string; truncated: boolean }> {
-  onProgress?.(`Gemini leest tekst, tabellen en visuele statistieken uit "${params.fileName}"...`);
+  onProgress?.(`"${params.fileName}" wordt voorbereid voor visuele en tekstuele uitlezing...`);
 
   const ai = new GoogleGenAI({
     apiKey: params.apiKey,
     httpOptions: {
+      timeout: GEMINI_CALL_TIMEOUT_MS,
       headers: {
         'User-Agent': 'aistudio-build',
       },
     },
   });
 
-  const response = await ai.models.generateContent({
-    model: GEMINI_MODEL,
-    contents: {
-      parts: [
-        {
-          inlineData: {
-            mimeType: params.mimeType,
-            data: params.cleanBase64,
-          },
-        },
-        {
-          text: `Extraheer de volledige tekst, alle meer-koloms tabellen, én alle visuele statistieken/grafieken/infographics/tijdlijnen uit "${params.fileName}" naar schoon Markdown. Zorg dat géén enkel getal, eurobedrag, percentage, eenheid of datum verloren gaat.`,
-        },
-      ],
-    },
-    config: {
-      systemInstruction: PDF_EXTRACTION_INSTRUCTION,
-      temperature: 0.1,
-      maxOutputTokens: 65536,
-      thinkingConfig: { thinkingBudget: 0 },
-    },
-  });
+  if (params.mimeType === 'application/pdf') {
+    let srcDoc: PDFDocument | null = null;
+    try {
+      srcDoc = await PDFDocument.load(Buffer.from(params.cleanBase64, 'base64'), {
+        ignoreEncryption: true,
+      });
+    } catch (loadErr) {
+      console.warn('pdf-lib kon PDF niet vooraf inspecteren; valt terug op directe extractie:', loadErr);
+    }
 
-  const rawMarkdown = response.text?.trim();
-  if (!rawMarkdown) {
-    throw new Error(
-      'Gemini kon geen inhoud uit het bestand extraheren. Controleer of het bestand leesbaar is.',
-    );
+    if (srcDoc) {
+      const totalPages = srcDoc.getPageCount();
+      if (totalPages > PDF_PAGES_PER_BATCH) {
+        const ranges = computePdfPageRanges(totalPages, PDF_PAGES_PER_BATCH);
+        let completedRanges = 0;
+        onProgress?.(
+          `PDF telt ${totalPages} pagina's — opgesplitst in ${ranges.length} delen voor snelle parallelle uitlezing...`,
+        );
+
+        const extractedChunks = await runWithConcurrency(
+          ranges,
+          LLM_CONCURRENCY,
+          async (range) => {
+            const part = await extractPdfRangeWithBisectFallback({
+              ai,
+              srcDoc,
+              fileName: params.fileName,
+              totalPages,
+              startPage: range.startPage,
+              endPage: range.endPage,
+            });
+            completedRanges += 1;
+            onProgress?.(
+              `PDF uitlezen: ${completedRanges} van ${ranges.length} delen verwerkt (t/m pagina ${range.endPage} van ${totalPages})...`,
+            );
+            return {
+              startPage: range.startPage,
+              endPage: range.endPage,
+              markdown: part.markdown,
+              truncated: part.truncated,
+            };
+          },
+        );
+
+        return {
+          markdown: stitchExtractedPdfChunks(extractedChunks),
+          truncated: extractedChunks.some((c) => c.truncated),
+        };
+      }
+
+      if (totalPages >= 2) {
+        onProgress?.(
+          `Gemini leest ${totalPages} pagina's (tekst, tabellen en visuele statistieken) uit "${params.fileName}"...`,
+        );
+        return extractPdfRangeWithBisectFallback({
+          ai,
+          srcDoc,
+          fileName: params.fileName,
+          totalPages,
+          startPage: 1,
+          endPage: totalPages,
+        });
+      }
+    }
   }
 
-  const markdown = stripOuterMarkdownFence(rawMarkdown);
-  const finishReason = response.candidates?.[0]?.finishReason;
-
-  return {
-    markdown,
-    truncated: finishReason === 'MAX_TOKENS',
-  };
+  onProgress?.(`Gemini leest tekst, tabellen en visuele statistieken uit "${params.fileName}"...`);
+  return extractBinaryChunkWithGemini({
+    ai,
+    mimeType: params.mimeType,
+    cleanBase64: params.cleanBase64,
+    promptText: `Extraheer de volledige tekst, alle meer-koloms tabellen, én alle visuele statistieken/grafieken/infographics/tijdlijnen uit "${params.fileName}" naar schoon Markdown. Zorg dat géén enkel getal, eurobedrag, percentage, eenheid of datum verloren gaat.`,
+    label: `PDF-extractie "${params.fileName}"`,
+  });
 }
 
 async function executeParseReport(
@@ -727,17 +944,25 @@ async function executeParseReport(
   const ai = new GoogleGenAI({
     apiKey: params.apiKey,
     httpOptions: {
+      timeout: GEMINI_CALL_TIMEOUT_MS,
       headers: {
         'User-Agent': 'aistudio-build',
       },
     },
   });
 
+  // Strip deterministische bronnenlijst vooraf zodat 150+ URL's geen Pass 1/2 tokens verspillen
+  const { bodyMarkdown, extractedBibliography } = stripBibliographyForLlmPass(params.rawResearch);
+  const bibHandledExternally = extractedBibliography.length > 0;
+
   const buildPass1Prompt = (markdownChunk: string, chunkInfo?: string) =>
     [
       '### METADATA VOOR OMSLAG (behoud deze waarden tenzij leeg):',
       JSON.stringify(params.metadata, null, 2),
       chunkInfo ? `\n### DEELSELECTIE: ${chunkInfo}` : '',
+      bibHandledExternally
+        ? `\n### BRONNENLIJST: ${extractedBibliography.length} bronvermeldingen zijn al deterministisch veiliggesteld; laat bibliography in deze tussenstap leeg [].`
+        : '',
       '',
       '### TEKSTVAK 1 — RUWE GEMINI DEEP RESEARCH OUTPUT (MARKDOWN):',
       markdownChunk,
@@ -746,65 +971,108 @@ async function executeParseReport(
       params.partyManifesto || '(Niet aangeleverd — laat partyManifestoQuote strikt leeg "")',
     ].join('\n');
 
-  onProgress?.('Pass 1: bronfeiten, citaten en tabellen verliesvrij extraheren...');
-  let pass1Data: Pass1Result;
-  const chunks =
-    params.rawResearch.length > 14000
-      ? splitMarkdownIntoChunks(params.rawResearch, 10500)
-      : [params.rawResearch];
-
-  if (chunks.length === 1) {
+  const runPass1ChunkWithSplit = async (
+    markdownChunk: string,
+    label: string,
+    chunkInfo?: string,
+  ): Promise<Pass1Result[]> => {
     try {
       const single = await callGeminiJson<Pass1Result>({
         ai,
         systemInstruction: PASS1_SYSTEM_INSTRUCTION,
-        contents: buildPass1Prompt(chunks[0]),
+        contents: buildPass1Prompt(markdownChunk, chunkInfo),
         schema: PASS1_SCHEMA,
-        label: 'Pass 1 (extractie)',
-        rejectOnMaxTokens: true,
+        label,
+        rejectOnMaxTokens: markdownChunk.length > 6500,
       });
-      pass1Data = single.data;
+      return [single.data];
+    } catch (err) {
+      if (markdownChunk.length <= 6500) {
+        throw err;
+      }
+      const subChunks = splitMarkdownIntoChunks(
+        markdownChunk,
+        Math.max(4500, Math.floor(markdownChunk.length / 2)),
+      );
+      if (subChunks.length <= 1) {
+        throw err;
+      }
+      console.warn(`[${label}] opgesplitst in ${subChunks.length} subdelen na fout/MAX_TOKENS.`);
+      const nested = await runWithConcurrency(subChunks, LLM_CONCURRENCY, async (sub, idx) => {
+        const res = await callGeminiJson<Pass1Result>({
+          ai,
+          systemInstruction: PASS1_SYSTEM_INSTRUCTION,
+          contents: buildPass1Prompt(sub, `${chunkInfo ?? label} (${idx + 1}/${subChunks.length})`),
+          schema: PASS1_SCHEMA,
+          label: `${label}.${idx + 1}`,
+        });
+        return res.data;
+      });
+      return nested;
+    }
+  };
+
+  onProgress?.('Pass 1: bronfeiten, citaten en tabellen verliesvrij extraheren...');
+  let pass1Data: Pass1Result;
+  const chunks =
+    bodyMarkdown.length > 15000
+      ? splitMarkdownIntoChunks(bodyMarkdown, 13000)
+      : [bodyMarkdown];
+
+  if (chunks.length === 1) {
+    try {
+      const singleParts = await runPass1ChunkWithSplit(chunks[0], 'Pass 1 (extractie)');
+      pass1Data = singleParts.length === 1 ? singleParts[0] : mergePass1Chunks(singleParts);
     } catch (firstErr) {
-      const fallbackChunks = splitMarkdownIntoChunks(params.rawResearch, 9000);
+      const fallbackChunks = splitMarkdownIntoChunks(bodyMarkdown, 9000);
       if (fallbackChunks.length <= 1) {
         throw firstErr;
       }
-      console.warn('Pass 1 enkelvoudige extractie onvolledig; schakel over naar opgesplitste extractie.');
-      const results: Pass1Result[] = [];
-      for (let i = 0; i < fallbackChunks.length; i++) {
-        onProgress?.(`Pass 1: brondeel ${i + 1} van ${fallbackChunks.length} extraheren...`);
-        const resChunk = await callGeminiJson<Pass1Result>({
-          ai,
-          systemInstruction: PASS1_SYSTEM_INSTRUCTION,
-          contents: buildPass1Prompt(
-            fallbackChunks[i],
-            `Deel ${i + 1} van ${fallbackChunks.length}`,
-          ),
-          schema: PASS1_SCHEMA,
-          label: `Pass 1 deel ${i + 1}`,
-        });
-        results.push(resChunk.data);
-      }
+      console.warn('Pass 1 enkelvoudige extractie onvolledig; schakel over naar parallelle opsplitsing.');
+      let completedFallback = 0;
+      const results = await runWithConcurrency(
+        fallbackChunks,
+        LLM_CONCURRENCY,
+        async (chunk, i) => {
+          const resChunk = await callGeminiJson<Pass1Result>({
+            ai,
+            systemInstruction: PASS1_SYSTEM_INSTRUCTION,
+            contents: buildPass1Prompt(chunk, `Deel ${i + 1} van ${fallbackChunks.length}`),
+            schema: PASS1_SCHEMA,
+            label: `Pass 1 deel ${i + 1}`,
+          });
+          completedFallback += 1;
+          onProgress?.(`Pass 1: ${completedFallback} van ${fallbackChunks.length} brondelen verwerkt...`);
+          return resChunk.data;
+        },
+      );
       pass1Data = mergePass1Chunks(results);
     }
   } else {
-    const results: Pass1Result[] = [];
-    for (let i = 0; i < chunks.length; i++) {
-      onProgress?.(`Pass 1: brondeel ${i + 1} van ${chunks.length} extraheren...`);
-      const resChunk = await callGeminiJson<Pass1Result>({
-        ai,
-        systemInstruction: PASS1_SYSTEM_INSTRUCTION,
-        contents: buildPass1Prompt(chunks[i], `Deel ${i + 1} van ${chunks.length}`),
-        schema: PASS1_SCHEMA,
-        label: `Pass 1 deel ${i + 1}`,
-      });
-      results.push(resChunk.data);
-    }
-    pass1Data = mergePass1Chunks(results);
+    let completedPass1 = 0;
+    onProgress?.(`Pass 1: ${chunks.length} brondelen parallel extraheren...`);
+    const chunkNestedResults = await runWithConcurrency(
+      chunks,
+      LLM_CONCURRENCY,
+      async (chunk, i) => {
+        const resParts = await runPass1ChunkWithSplit(
+          chunk,
+          `Pass 1 deel ${i + 1}`,
+          `Deel ${i + 1} van ${chunks.length}`,
+        );
+        completedPass1 += 1;
+        onProgress?.(`Pass 1: ${completedPass1} van ${chunks.length} brondelen verwerkt...`);
+        return resParts;
+      },
+    );
+    pass1Data = mergePass1Chunks(chunkNestedResults.flat());
   }
 
   // Deterministische bronherstel-stap: behoud alle genummerde bronnen/URL's uit het brondossier
-  const deterministicBib = extractBibliographyFromMarkdown(params.rawResearch);
+  const deterministicBib =
+    extractedBibliography.length > 0
+      ? extractedBibliography
+      : extractBibliographyFromMarkdown(params.rawResearch);
   const pass1Bib = (Array.isArray(pass1Data.bibliography) ? pass1Data.bibliography : [])
     .map((entry) => String(entry ?? '').trim())
     .filter(Boolean);
@@ -826,6 +1094,9 @@ async function executeParseReport(
     onProgress?.('Pass 2: redactionele de-AI-ficatie en pagina-archetypen opbouwen...');
     const allSections = Array.isArray(pass1Data.sections) ? pass1Data.sections : [];
     const firstBatch = allSections.slice(0, PASS2_BATCH_SIZE);
+    // Geef geen 150+ bibliografie-URL's mee in Pass 2 als ze al deterministisch zijn vastgelegd
+    const pass1ForPass2: Pass1Result =
+      reconciledPass1Bib.length > 0 ? { ...pass1Data, bibliography: [] } : pass1Data;
 
     const pass2First = await callGeminiJson<{
       cover: unknown;
@@ -836,7 +1107,7 @@ async function executeParseReport(
     }>({
       ai,
       systemInstruction: PASS2_SYSTEM_INSTRUCTION,
-      contents: buildPass2BatchInput(pass1Data, firstBatch, true),
+      contents: buildPass2BatchInput(pass1ForPass2, firstBatch, true),
       schema: PASS2_SCHEMA,
       label: 'Pass 2 (redactionele verrijking)',
     });
@@ -845,20 +1116,65 @@ async function executeParseReport(
       ? [...pass2First.data.items]
       : [];
 
+    const remainingSlices: Pass1Section[][] = [];
     for (let offset = PASS2_BATCH_SIZE; offset < allSections.length; offset += PASS2_BATCH_SIZE) {
-      const batchSlice = allSections.slice(offset, offset + PASS2_BATCH_SIZE);
+      remainingSlices.push(allSections.slice(offset, offset + PASS2_BATCH_SIZE));
+    }
+
+    if (remainingSlices.length > 0) {
+      let completedSections = firstBatch.length;
       onProgress?.(
-        `Pass 2: standpunten ${offset + 1}–${offset + batchSlice.length} van ${allSections.length} redigeren...`,
+        `Pass 2: overige ${allSections.length - firstBatch.length} standpunten parallel redigeren (${completedSections}/${allSections.length} klaar)...`,
       );
-      const batchRes = await callGeminiJson<{ items: unknown[] }>({
-        ai,
-        systemInstruction: PASS2_SYSTEM_INSTRUCTION,
-        contents: buildPass2BatchInput(pass1Data, batchSlice, false),
-        schema: PASS2_SECTION_BATCH_SCHEMA,
-        label: `Pass 2 secties ${offset + 1}–${offset + batchSlice.length}`,
-      });
-      if (Array.isArray(batchRes.data.items)) {
-        enrichedItems.push(...batchRes.data.items);
+
+      const batchResults = await runWithConcurrency(
+        remainingSlices,
+        LLM_CONCURRENCY,
+        async (batchSlice, bIdx) => {
+          const batchLabel = `Pass 2 batch ${bIdx + 1}/${remainingSlices.length}`;
+          try {
+            const batchRes = await callGeminiJson<{ items: unknown[] }>({
+              ai,
+              systemInstruction: PASS2_SYSTEM_INSTRUCTION,
+              contents: buildPass2BatchInput(pass1ForPass2, batchSlice, false),
+              schema: PASS2_SECTION_BATCH_SCHEMA,
+              label: batchLabel,
+              rejectOnMaxTokens: batchSlice.length > 1,
+            });
+            completedSections += batchSlice.length;
+            onProgress?.(
+              `Pass 2: ${Math.min(completedSections, allSections.length)} van ${allSections.length} standpunten geredigeerd...`,
+            );
+            return Array.isArray(batchRes.data.items) ? batchRes.data.items : [];
+          } catch (batchErr) {
+            if (batchSlice.length <= 1) {
+              throw batchErr;
+            }
+            console.warn(`[${batchLabel}] batch mislukt; verwerkt secties afzonderlijk.`);
+            const singleItems: unknown[] = [];
+            for (const singleSection of batchSlice) {
+              const singleRes = await callGeminiJson<{ items: unknown[] }>({
+                ai,
+                systemInstruction: PASS2_SYSTEM_INSTRUCTION,
+                contents: buildPass2BatchInput(pass1ForPass2, [singleSection], false),
+                schema: PASS2_SECTION_BATCH_SCHEMA,
+                label: `Pass 2 sectie ${singleSection.number}`,
+              });
+              if (Array.isArray(singleRes.data.items)) {
+                singleItems.push(...singleRes.data.items);
+              }
+              completedSections += 1;
+              onProgress?.(
+                `Pass 2: ${Math.min(completedSections, allSections.length)} van ${allSections.length} standpunten geredigeerd...`,
+              );
+            }
+            return singleItems;
+          }
+        },
+      );
+
+      for (const batchItems of batchResults) {
+        enrichedItems.push(...batchItems);
       }
     }
 

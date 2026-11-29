@@ -7,7 +7,10 @@ import {
   findBlacklistMatches,
   normalizeTypography,
   parseInlineFormattingSegments,
+  runWithConcurrency,
+  stripBibliographyForLlmPass,
   verifyReportIntegrity,
+  withTimeout,
 } from './editorialPipeline';
 import { normalizeReportData } from './reportHelpers';
 
@@ -89,5 +92,51 @@ Pagina 20 van 22
   assert.ok(refs[0].includes('https://www.ipsos.com/nl-nl/onderzoek/sinterklaas-2024'));
   assert.ok(refs[1].includes('https://www.binnenlandsbestuur.nl/artikel'));
   assert.ok(refs[2].includes('*Sint Nikolaas en zijn knecht*'));
+});
+
+test('stripBibliographyForLlmPass removes trailing reference wall while preserving extracted entries', () => {
+  const entries = Array.from({ length: 150 }, (_, i) => `${i + 1}. Bron ${i + 1} https://example.org/${i + 1}`);
+  const markdown = `# Rapport\n\n## 1. Kern\nBelangrijke tekst.\n\n## Geciteerd werk\n${entries.join('\n')}`;
+  const { bodyMarkdown, extractedBibliography } = stripBibliographyForLlmPass(markdown);
+
+  assert.equal(extractedBibliography.length, 150);
+  assert.ok(!bodyMarkdown.includes('https://example.org/150'));
+  assert.ok(bodyMarkdown.includes('Belangrijke tekst.'));
+  assert.ok(bodyMarkdown.includes('150 bronnen'));
+});
+
+test('runWithConcurrency limits active workers and preserves item ordering', async () => {
+  let active = 0;
+  let peak = 0;
+  const delays = [40, 10, 30, 5, 25];
+
+  const output = await runWithConcurrency(delays, 2, async (ms, idx) => {
+    active += 1;
+    peak = Math.max(peak, active);
+    await new Promise((r) => setTimeout(r, ms));
+    active -= 1;
+    return `item-${idx}`;
+  });
+
+  assert.ok(peak <= 2);
+  assert.deepEqual(output, ['item-0', 'item-1', 'item-2', 'item-3', 'item-4']);
+});
+
+test('withTimeout rejects stalled operations cleanly and passes fast ones', async () => {
+  const fast = await withTimeout(async () => 'ok', 200, 'Te laat');
+  assert.equal(fast, 'ok');
+
+  await assert.rejects(
+    () =>
+      withTimeout(
+        (signal) =>
+          new Promise((_, reject) => {
+            signal.addEventListener('abort', () => reject(new Error('Aborted')));
+          }),
+        20,
+        'Time-out bereikt',
+      ),
+    /Time-out bereikt/,
+  );
 });
 

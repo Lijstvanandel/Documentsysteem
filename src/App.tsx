@@ -43,7 +43,7 @@ export default function App() {
     jobId: string,
     onProgress?: (progress: string) => void,
   ): Promise<T> => {
-    const deadline = Date.now() + 8 * 60 * 1000;
+    const deadline = Date.now() + 15 * 60 * 1000;
     let consecutivePollFailures = 0;
 
     while (Date.now() < deadline) {
@@ -101,7 +101,7 @@ export default function App() {
       }
     }
 
-    throw new Error('De verwerking duurde langer dan 8 minuten. Probeer het met een kleiner document of per hoofdstuk.');
+    throw new Error('De verwerking duurde langer dan 15 minuten. Probeer het met een kleiner document of per hoofdstuk.');
   };
 
   const stripUntouchedDemoCover = (

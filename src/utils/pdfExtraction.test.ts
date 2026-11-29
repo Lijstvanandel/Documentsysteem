@@ -1,8 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { PDFDocument } from 'pdf-lib';
 import {
+  computePdfPageRanges,
   mergeExtractedMarkdownIntoResearch,
   resolveImportMimeType,
+  stitchExtractedPdfChunks,
   stripOuterMarkdownFence,
 } from './pdfExtraction.ts';
 
@@ -43,3 +48,67 @@ test('mergeExtractedMarkdownIntoResearch replaces empty or demo text and appends
   assert.ok(combined.includes('<!-- Bronbijlage: lobby.pdf -->'));
   assert.ok(combined.includes('| A | € 8.050 |'));
 });
+
+test('computePdfPageRanges splits 45-page PDF into clean 8-page inclusive batches', () => {
+  assert.deepEqual(computePdfPageRanges(0, 8), []);
+  assert.deepEqual(computePdfPageRanges(45, 8), [
+    { startPage: 1, endPage: 8 },
+    { startPage: 9, endPage: 16 },
+    { startPage: 17, endPage: 24 },
+    { startPage: 25, endPage: 32 },
+    { startPage: 33, endPage: 40 },
+    { startPage: 41, endPage: 45 },
+  ]);
+});
+
+test('stitchExtractedPdfChunks sorts chunks, deduplicates cover H1 and merges multi-chunk bibliography headers', () => {
+  const stitched = stitchExtractedPdfChunks([
+    {
+      startPage: 41,
+      endPage: 45,
+      markdown: '## Literatuurlijst\n4. Bron vier https://example.org/4\n5. Bron vijf https://example.org/5',
+    },
+    {
+      startPage: 1,
+      endPage: 8,
+      markdown: '# Intercitystatus Steenwijk\n\n## 1. Analyse\nTekst deel 1.',
+    },
+    {
+      startPage: 33,
+      endPage: 40,
+      markdown: '# Intercitystatus Steenwijk\n\n## 4. Slotafweging\nSlot.\n\n## Literatuurlijst\n1. Bron een\n2. Bron twee\n3. Bron drie',
+    },
+  ]);
+
+  assert.equal(stitched.match(/^# Intercitystatus Steenwijk$/gm)?.length, 1);
+  assert.equal(stitched.match(/^## Literatuurlijst$/gm)?.length, 1);
+  assert.ok(stitched.includes('1. Bron een'));
+  assert.ok(stitched.includes('5. Bron vijf https://example.org/5'));
+});
+
+test('pdf-lib splits the attached 45-page Intercitystatus PDF cleanly into 6 sub-PDF batches', async () => {
+  const pdfPath = path.resolve(
+    process.cwd(),
+    'public/assets/aistudio/Intercitystatus_Steenwijk_en_Gemeentelijke_Instrumenten_423e9517.pdf',
+  );
+  const pdfBytes = await fs.readFile(pdfPath);
+  const srcDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
+  const totalPages = srcDoc.getPageCount();
+  assert.equal(totalPages, 45);
+
+  const ranges = computePdfPageRanges(totalPages, 8);
+  assert.equal(ranges.length, 6);
+
+  // Verify the first and last chunks copy cleanly into standalone valid sub-PDFs
+  for (const range of [ranges[0], ranges[ranges.length - 1]]) {
+    const subDoc = await PDFDocument.create();
+    const indices: number[] = [];
+    for (let p = range.startPage; p <= range.endPage; p++) indices.push(p - 1);
+    const copied = await subDoc.copyPages(srcDoc, indices);
+    for (const page of copied) subDoc.addPage(page);
+    const saved = await subDoc.save();
+    const reloaded = await PDFDocument.load(saved);
+    assert.equal(reloaded.getPageCount(), range.endPage - range.startPage + 1);
+  }
+});
+
