@@ -1,0 +1,807 @@
+import type {
+  AnalysisBullet,
+  ConcreteAction,
+  EvidenceQuote,
+  MarginNote,
+  PageArchetype,
+  ReportData,
+  ReportItem,
+  ReportMetadata,
+  ReportTable,
+  TocEntry,
+} from '../types/report';
+
+export const DEFAULT_METADATA: ReportMetadata = {
+  title: 'Consensusanalyse 2022–2026',
+  chapterLabel: 'Hoofdstuk 10',
+  subtitle: 'Woningbouw, Vitaal Platteland & Bestuurlijke Transparantie in Steenwijkerland',
+  author: 'Sammy van Andel',
+  locationDate: 'Oldemarkt, 29 november 2026',
+  website: 'Onafhankelijksteenwijkerland.nl',
+  dossierCode: 'OS-2026-H10',
+  colofon:
+    'Samengesteld en inhoudelijk geverifieerd door de fractie Onafhankelijk Steenwijkerland; onderzoeksondersteuning met AI-bronsynthese onder menselijke eindverantwoordelijkheid.',
+};
+
+const VALID_ARCHETYPES: ReadonlySet<PageArchetype> = new Set([
+  'A2_OPENING',
+  'A3_ANALYSIS_MARGIN',
+  'A4_DATA_EVIDENCE',
+  'A5_DECISION_ACTION',
+]);
+
+export function escapeHtml(input: string): string {
+  return input
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function asString(value: unknown, fallback = ''): string {
+  return typeof value === 'string' ? value : fallback;
+}
+
+function asStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0);
+}
+
+function normalizeArchetype(value: unknown, fallback: PageArchetype = 'A3_ANALYSIS_MARGIN'): PageArchetype {
+  if (typeof value === 'string' && VALID_ARCHETYPES.has(value as PageArchetype)) {
+    return value as PageArchetype;
+  }
+  return fallback;
+}
+
+function normalizeBullets(value: unknown): AnalysisBullet[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .map((bullet) => {
+      if (!bullet || typeof bullet !== 'object') return null;
+      const obj = bullet as Record<string, unknown>;
+      const boldLead = asString(obj.boldLead);
+      const text = asString(obj.text);
+      if (!boldLead && !text) return null;
+      return { boldLead, text };
+    })
+    .filter((entry): entry is AnalysisBullet => entry !== null);
+}
+
+function normalizeMarginNotes(value: unknown): MarginNote[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .map((note): MarginNote | null => {
+      if (!note || typeof note !== 'object') return null;
+      const obj = note as Record<string, unknown>;
+      const text = asString(obj.text).trim();
+      if (!text) return null;
+      const rawKind = asString(obj.kind);
+      const kind: MarginNote['kind'] =
+        rawKind === 'quote' || rawKind === 'apa' || rawKind === 'begrip' ? rawKind : 'apa';
+      return { kind, text };
+    })
+    .filter((entry): entry is MarginNote => entry !== null);
+}
+
+function normalizeTables(value: unknown): ReportTable[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .map((table): ReportTable | null => {
+      if (!table || typeof table !== 'object') return null;
+      const obj = table as Record<string, unknown>;
+      const headers = Array.isArray(obj.headers)
+        ? obj.headers.map((h) => (typeof h === 'string' ? h : String(h ?? '')))
+        : [];
+      const rows = Array.isArray(obj.rows)
+        ? obj.rows
+            .filter((r): r is unknown[] => Array.isArray(r))
+            .map((row) => row.map((cell) => (typeof cell === 'string' ? cell : String(cell ?? ''))))
+        : [];
+      const caption = asString(obj.caption);
+      const unitAndSource = asString(obj.unitAndSource).trim() || undefined;
+      if (headers.length === 0 && rows.length === 0) return null;
+      return { caption, headers, rows, unitAndSource };
+    })
+    .filter((entry): entry is ReportTable => entry !== null);
+}
+
+function normalizeEvidenceQuotes(value: unknown): EvidenceQuote[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .map((q) => {
+      if (!q || typeof q !== 'object') return null;
+      const obj = q as Record<string, unknown>;
+      const quote = asString(obj.quote);
+      const apaCitation = asString(obj.apaCitation);
+      if (!quote && !apaCitation) return null;
+      return { quote, apaCitation };
+    })
+    .filter((entry): entry is EvidenceQuote => entry !== null);
+}
+
+function normalizeConcreteAction(value: unknown): ConcreteAction | null {
+  if (!value || typeof value !== 'object') return null;
+  const obj = value as Record<string, unknown>;
+  const headline = asString(obj.headline).trim();
+  const proposedInstrument = asString(obj.proposedInstrument).trim();
+  const summary = asString(obj.summary).trim();
+  if (!headline && !proposedInstrument && !summary) return null;
+  return { headline, proposedInstrument, summary };
+}
+
+export function normalizeConsensusPercentage(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed || /onbekend/i.test(trimmed)) return null;
+    const parsed = Number(trimmed.replace('%', '').replace(',', '.'));
+    if (!Number.isFinite(parsed)) return null;
+    return Math.min(100, Math.max(0, Math.round(parsed)));
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return Math.min(100, Math.max(0, Math.round(value)));
+  }
+  return null;
+}
+
+export function isNumericCell(cell: string): boolean {
+  const trimmed = cell.trim();
+  if (!trimmed) return false;
+  return /^[€+\-▲▼]?\s*\d[\d.,/\s%-]*(?:zetels?|%|miljoen|mln)?$/i.test(trimmed);
+}
+
+export function normalizeReportData(
+  raw: unknown,
+  fallbackMetadata: Partial<ReportMetadata> = {},
+): ReportData {
+  const source = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const rawCover =
+    source.cover && typeof source.cover === 'object'
+      ? (source.cover as Record<string, unknown>)
+      : {};
+  const rawIntro =
+    source.introduction && typeof source.introduction === 'object'
+      ? (source.introduction as Record<string, unknown>)
+      : {};
+  const rawConclusion =
+    source.conclusion && typeof source.conclusion === 'object'
+      ? (source.conclusion as Record<string, unknown>)
+      : {};
+
+  const cover: ReportMetadata = {
+    title:
+      fallbackMetadata.title?.trim() ||
+      asString(rawCover.title).trim() ||
+      DEFAULT_METADATA.title,
+    chapterLabel:
+      fallbackMetadata.chapterLabel?.trim() ||
+      asString(rawCover.chapterLabel).trim() ||
+      DEFAULT_METADATA.chapterLabel,
+    subtitle:
+      fallbackMetadata.subtitle?.trim() ||
+      asString(rawCover.subtitle).trim() ||
+      DEFAULT_METADATA.subtitle,
+    author:
+      fallbackMetadata.author?.trim() ||
+      asString(rawCover.author).trim() ||
+      DEFAULT_METADATA.author,
+    locationDate:
+      fallbackMetadata.locationDate?.trim() ||
+      asString(rawCover.locationDate).trim() ||
+      DEFAULT_METADATA.locationDate,
+    website:
+      fallbackMetadata.website?.trim() ||
+      asString(rawCover.website).trim() ||
+      DEFAULT_METADATA.website,
+    dossierCode:
+      fallbackMetadata.dossierCode?.trim() ||
+      asString(rawCover.dossierCode).trim() ||
+      DEFAULT_METADATA.dossierCode,
+    colofon:
+      fallbackMetadata.colofon?.trim() ||
+      asString(rawCover.colofon).trim() ||
+      DEFAULT_METADATA.colofon,
+  };
+
+  const items: ReportItem[] = Array.isArray(source.items)
+    ? source.items
+        .map((item, idx): ReportItem | null => {
+          if (!item || typeof item !== 'object') return null;
+          const obj = item as Record<string, unknown>;
+          const number = asString(obj.number).trim() || String(idx + 1);
+          const title = asString(obj.title).trim() || `Standpunt ${number}`;
+          const consensusPercentage = normalizeConsensusPercentage(obj.consensusPercentage);
+          const tables = normalizeTables(obj.tables);
+          const concreteAction = normalizeConcreteAction(obj.concreteAction);
+
+          const defaultArchetype: PageArchetype =
+            tables.some((t) => t.headers.length >= 3)
+              ? 'A4_DATA_EVIDENCE'
+              : concreteAction
+                ? 'A5_DECISION_ACTION'
+                : 'A3_ANALYSIS_MARGIN';
+
+          const explicitShow =
+            typeof obj.showConsensusMeter === 'boolean'
+              ? obj.showConsensusMeter
+              : consensusPercentage !== null;
+
+          return {
+            number,
+            title,
+            archetype: normalizeArchetype(obj.archetype, defaultArchetype),
+            partyManifestoQuote: asString(obj.partyManifestoQuote),
+            showConsensusMeter: consensusPercentage !== null && explicitShow,
+            consensusPercentage,
+            consensusContext: asString(obj.consensusContext),
+            proseParagraphs: asStringArray(obj.proseParagraphs),
+            analysisBullets: normalizeBullets(obj.analysisBullets),
+            marginNotes: normalizeMarginNotes(obj.marginNotes),
+            tables,
+            evidenceQuotes: normalizeEvidenceQuotes(obj.evidenceQuotes),
+            concreteAction,
+          };
+        })
+        .filter((entry): entry is ReportItem => entry !== null)
+    : [];
+
+  return {
+    cover,
+    introduction: {
+      title: asString(rawIntro.title).trim() || 'Inleiding',
+      subtitle: asString(rawIntro.subtitle),
+      prioritiesBox: asStringArray(rawIntro.prioritiesBox).slice(0, 3),
+      paragraphs: asStringArray(rawIntro.paragraphs),
+    },
+    items,
+    conclusion: {
+      title: asString(rawConclusion.title).trim() || 'Conclusie',
+      paragraphs: asStringArray(rawConclusion.paragraphs),
+      concreteAction: normalizeConcreteAction(rawConclusion.concreteAction),
+    },
+    bibliography: asStringArray(source.bibliography),
+  };
+}
+
+export interface ConsensusDisplay {
+  label: string;
+  percentageText: string;
+  tone: 'high' | 'medium' | 'low' | 'unknown';
+}
+
+export function getConsensusDisplay(percentage: number | null): ConsensusDisplay {
+  if (percentage === null || !Number.isFinite(percentage)) {
+    return {
+      label: 'Consensus onbekend',
+      percentageText: 'Onbekend',
+      tone: 'unknown',
+    };
+  }
+  const clamped = Math.min(100, Math.max(0, Math.round(percentage)));
+  if (clamped >= 70) {
+    return {
+      label: 'Brede raadsconsensus',
+      percentageText: `${clamped}%`,
+      tone: 'high',
+    };
+  }
+  if (clamped >= 40) {
+    return {
+      label: 'Verdeelde consensus',
+      percentageText: `${clamped}%`,
+      tone: 'medium',
+    };
+  }
+  return {
+    label: 'Geringe consensus',
+    percentageText: `${clamped}%`,
+    tone: 'low',
+  };
+}
+
+export function buildTableOfContents(report: ReportData): TocEntry[] {
+  const entries: TocEntry[] = report.items.map((item, idx) => ({
+    numberLabel: item.number,
+    title: item.title,
+    anchorId: `standpunt-${idx + 1}`,
+    kind: 'item',
+    pageHint: 4 + idx,
+  }));
+
+  const conclusionPage = 4 + report.items.length;
+  entries.push({
+    numberLabel: '—',
+    title: report.conclusion.title || 'Conclusie',
+    anchorId: 'conclusie',
+    kind: 'conclusion',
+    pageHint: conclusionPage,
+  });
+
+  entries.push({
+    numberLabel: '—',
+    title: 'Literatuurlijst',
+    anchorId: 'literatuurlijst',
+    kind: 'bibliography',
+    pageHint: conclusionPage + 1,
+  });
+
+  return entries;
+}
+
+export function generateStandaloneWebHtml(report: ReportData): string {
+  const toc = buildTableOfContents(report);
+
+  const prioritiesHtml =
+    report.introduction.prioritiesBox.length > 0
+      ? `<div class="os-priorities">
+      <div class="os-box-kicker">Kernprioriteiten</div>
+      <ul>
+        ${report.introduction.prioritiesBox.map((p) => `<li>${escapeHtml(p)}</li>`).join('\n        ')}
+      </ul>
+    </div>`
+      : '';
+
+  const itemsHtml = report.items
+    .map((item, idx) => {
+      const showMeter = item.showConsensusMeter && item.consensusPercentage !== null;
+      const consensus = getConsensusDisplay(item.consensusPercentage);
+      const barWidth =
+        item.consensusPercentage !== null
+          ? Math.min(100, Math.max(0, item.consensusPercentage))
+          : 0;
+
+      const manifestoHtml = item.partyManifestoQuote.trim()
+        ? `<blockquote class="os-manifesto">
+      <div class="os-manifesto-label">Standpunt Onafhankelijk Steenwijkerland</div>
+      <p>${escapeHtml(item.partyManifestoQuote)}</p>
+    </blockquote>`
+        : '';
+
+      const meterHtml = showMeter
+        ? `<div class="os-consensus">
+      <div class="os-consensus-top">
+        <span class="os-consensus-title">Datagebonden raadsverhouding · ${escapeHtml(consensus.label)}</span>
+        <span class="os-consensus-pct">${escapeHtml(consensus.percentageText)}</span>
+      </div>
+      <div class="os-bar-track">
+        <div class="os-bar-fill" style="width: ${barWidth}%;"></div>
+      </div>
+      ${item.consensusContext ? `<p class="os-consensus-context">${escapeHtml(item.consensusContext)}</p>` : ''}
+    </div>`
+        : '';
+
+      const proseHtml =
+        item.proseParagraphs.length > 0
+          ? `<div class="os-prose">
+      ${item.proseParagraphs.map((p) => `<p>${escapeHtml(p)}</p>`).join('\n      ')}
+    </div>`
+          : '';
+
+      const bulletsHtml =
+        item.analysisBullets.length > 0
+          ? `<div class="os-subsection">
+      <h3>Onderbouwing</h3>
+      <ul class="os-bullets">
+        ${item.analysisBullets
+          .map(
+            (b) =>
+              `<li>${b.boldLead ? `<strong>${escapeHtml(b.boldLead)}</strong> ` : ''}${escapeHtml(b.text)}</li>`,
+          )
+          .join('\n        ')}
+      </ul>
+    </div>`
+          : '';
+
+      const marginHtml =
+        item.marginNotes.length > 0
+          ? `<aside class="os-margin-notes" aria-label="Marge-annotaties">
+      ${item.marginNotes
+        .map(
+          (note) => `<div class="os-margin-note os-note-${escapeHtml(note.kind)}">
+        <span class="os-note-kind">${
+          note.kind === 'quote' ? 'Citaat' : note.kind === 'begrip' ? 'Kernbegrip' : 'Bron'
+        }</span>
+        <p>${escapeHtml(note.text)}</p>
+      </div>`,
+        )
+        .join('\n      ')}
+    </aside>`
+          : '';
+
+      const tablesHtml = item.tables
+        .map(
+          (table) => `<figure class="os-table-wrap">
+      ${table.caption ? `<figcaption class="os-table-title">${escapeHtml(table.caption)}</figcaption>` : ''}
+      <table class="os-tufte-table">
+        <thead>
+          <tr>${table.headers
+            .map(
+              (h, hIdx) =>
+                `<th${table.rows.some((r) => isNumericCell(r[hIdx] ?? '')) ? ' class="num"' : ''}>${escapeHtml(h)}</th>`,
+            )
+            .join('')}</tr>
+        </thead>
+        <tbody>
+          ${table.rows
+            .map(
+              (row) =>
+                `<tr>${row
+                  .map((cell) => `<td${isNumericCell(cell) ? ' class="num"' : ''}>${escapeHtml(cell)}</td>`)
+                  .join('')}</tr>`,
+            )
+            .join('\n          ')}
+        </tbody>
+      </table>
+      ${table.unitAndSource ? `<div class="os-table-source">${escapeHtml(table.unitAndSource)}</div>` : ''}
+    </figure>`,
+        )
+        .join('\n    ');
+
+      const evidenceHtml =
+        item.evidenceQuotes.length > 0
+          ? `<div class="os-evidence">
+      <h3>Bewijsvoering &amp; APA-verwijzing</h3>
+      ${item.evidenceQuotes
+        .map(
+          (eq) => `<div class="os-quote-item">
+        ${eq.quote ? `<p class="os-quote-text">&ldquo;${escapeHtml(eq.quote)}&rdquo;</p>` : ''}
+        ${eq.apaCitation ? `<p class="os-apa">${escapeHtml(eq.apaCitation)}</p>` : ''}
+      </div>`,
+        )
+        .join('\n      ')}
+    </div>`
+          : '';
+
+      const actionHtml = item.concreteAction
+        ? `<div class="os-action-box">
+      <div class="os-box-kicker">Concreet resultaat / Raadswerk · ${escapeHtml(item.concreteAction.proposedInstrument)}</div>
+      <h4>${escapeHtml(item.concreteAction.headline)}</h4>
+      <p>${escapeHtml(item.concreteAction.summary)}</p>
+    </div>`
+        : '';
+
+      return `<section id="standpunt-${idx + 1}" class="os-section">
+    <div class="os-section-header">
+      <span class="os-num">${escapeHtml(item.number)}</span>
+      <h2>${escapeHtml(item.title)}</h2>
+    </div>
+    ${manifestoHtml}
+    ${meterHtml}
+    <div class="${item.marginNotes.length > 0 ? 'os-asym-grid' : ''}">
+      <div class="os-main-col">
+        ${proseHtml}
+        ${bulletsHtml}
+      </div>
+      ${marginHtml}
+    </div>
+    ${tablesHtml}
+    ${evidenceHtml}
+    ${actionHtml}
+  </section>`;
+    })
+    .join('\n\n  ');
+
+  const conclusionActionHtml = report.conclusion.concreteAction
+    ? `<div class="os-action-box">
+      <div class="os-box-kicker">Concreet resultaat / Raadswerk · ${escapeHtml(report.conclusion.concreteAction.proposedInstrument)}</div>
+      <h4>${escapeHtml(report.conclusion.concreteAction.headline)}</h4>
+      <p>${escapeHtml(report.conclusion.concreteAction.summary)}</p>
+    </div>`
+    : '';
+
+  const bibliographyHtml =
+    report.bibliography.length > 0
+      ? `<ol class="os-bib-list">
+      ${report.bibliography.map((ref) => `<li>${escapeHtml(ref)}</li>`).join('\n      ')}
+    </ol>`
+      : '<p class="os-muted">Geen literatuurverwijzingen opgegeven.</p>';
+
+  return `<!DOCTYPE html>
+<html lang="nl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${escapeHtml(report.cover.title)} — ${escapeHtml(report.cover.website)}</title>
+  <style>
+    :root {
+      --os-green: #143627;
+      --os-gold: #EAB308;
+      --os-tint: #F2F6F4;
+      --os-slate: #F8FAFC;
+      --os-ink: #1E293B;
+      --os-muted: #475569;
+      --os-border: #E2E8F0;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 2.5rem 1.25rem;
+      font-family: 'Source Serif 4', Georgia, serif;
+      font-size: 18px;
+      line-height: 1.55;
+      color: var(--os-ink);
+      background: #FAFAF9;
+    }
+    .os-article {
+      max-width: 1020px;
+      margin: 0 auto;
+      background: #FFFFFF;
+      padding: clamp(1.5rem, 4vw, 3.5rem);
+      border: 1px solid var(--os-border);
+    }
+    h1, h2, h3, h4, .os-brand, .os-meta, .os-toc, .os-priorities, .os-action-box, .os-consensus, .os-tufte-table, .os-margin-notes, .os-colofon {
+      font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+    .os-hero {
+      border-bottom: 2px solid var(--os-green);
+      padding-bottom: 1.75rem;
+      margin-bottom: 2.5rem;
+    }
+    .os-brand {
+      font-size: 0.85rem;
+      font-weight: 700;
+      color: var(--os-green);
+      margin-bottom: 0.75rem;
+    }
+    .os-chapter {
+      display: inline-block;
+      font-size: 0.85rem;
+      font-weight: 700;
+      color: #A16207;
+      border-bottom: 2px solid var(--os-gold);
+      padding-bottom: 0.15rem;
+      margin-bottom: 0.75rem;
+    }
+    h1 {
+      margin: 0 0 0.75rem;
+      font-size: clamp(1.85rem, 3.5vw, 2.4rem);
+      line-height: 1.15;
+      letter-spacing: -0.02em;
+      color: var(--os-green);
+    }
+    .os-subtitle {
+      font-size: 1.05rem;
+      color: var(--os-muted);
+      margin: 0 0 1.25rem;
+    }
+    .os-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem 1.5rem;
+      font-size: 0.85rem;
+      color: var(--os-muted);
+      border-top: 1px solid var(--os-border);
+      padding-top: 1rem;
+    }
+    .os-priorities {
+      background: var(--os-tint);
+      border-left: 3.5pt solid var(--os-green);
+      padding: 1.25rem 1.5rem;
+      margin: 1.5rem 0 2rem;
+    }
+    .os-priorities ul {
+      margin: 0.5rem 0 0;
+      padding-left: 1.2rem;
+      display: grid;
+      gap: 0.45rem;
+      font-size: 0.95rem;
+    }
+    .os-box-kicker {
+      font-size: 0.75rem;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: #A16207;
+    }
+    .os-toc {
+      background: var(--os-slate);
+      border: 1px solid var(--os-border);
+      padding: 1.5rem;
+      margin-bottom: 2.5rem;
+    }
+    .os-toc h2 { margin: 0 0 1rem; font-size: 1.2rem; color: var(--os-green); }
+    .os-toc ol { margin: 0; padding-left: 1.25rem; display: grid; gap: 0.45rem; font-size: 0.95rem; }
+    .os-toc a { color: var(--os-green); text-decoration: none; font-weight: 600; }
+    .os-toc a:hover { text-decoration: underline; }
+    .os-intro, .os-section, .os-conclusion, .os-bib { margin-bottom: 3rem; }
+    .os-prose { max-width: 66ch; }
+    .os-asym-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 66ch) minmax(200px, 1fr);
+      gap: 2rem;
+      align-items: start;
+    }
+    @media (max-width: 820px) {
+      .os-asym-grid { grid-template-columns: 1fr; }
+    }
+    .os-margin-notes {
+      display: grid;
+      gap: 1rem;
+    }
+    .os-margin-note {
+      border-left: 2px solid var(--os-border);
+      padding-left: 0.85rem;
+      font-size: 0.85rem;
+      line-height: 1.45;
+      color: var(--os-muted);
+    }
+    .os-note-quote {
+      border-left-color: var(--os-gold);
+      color: var(--os-green);
+      font-style: italic;
+    }
+    .os-note-kind {
+      display: block;
+      font-style: normal;
+      font-size: 0.7rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: #A16207;
+      margin-bottom: 0.2rem;
+    }
+    .os-margin-note p { margin: 0; }
+    .os-section-header {
+      display: flex;
+      align-items: baseline;
+      gap: 0.75rem;
+      border-bottom: 1.5px solid var(--os-green);
+      padding-bottom: 0.5rem;
+      margin-bottom: 1.25rem;
+    }
+    .os-num {
+      font-family: 'Plus Jakarta Sans', sans-serif;
+      font-weight: 800;
+      color: #A16207;
+      font-variant-numeric: tabular-nums;
+      font-size: 1.2rem;
+    }
+    h2 { margin: 0; font-size: 1.4rem; color: var(--os-green); line-height: 1.25; }
+    h3 { font-size: 1rem; color: var(--os-green); margin: 1.5rem 0 0.75rem; }
+    .os-manifesto {
+      margin: 0 0 1.25rem;
+      padding: 1rem 1.25rem;
+      background: var(--os-tint);
+      border-left: 4px solid var(--os-gold);
+      font-style: italic;
+    }
+    .os-manifesto-label {
+      font-family: 'Plus Jakarta Sans', sans-serif;
+      font-style: normal;
+      font-size: 0.78rem;
+      font-weight: 700;
+      color: #A16207;
+      margin-bottom: 0.35rem;
+    }
+    .os-manifesto p { margin: 0; }
+    .os-consensus {
+      background: var(--os-slate);
+      border: 1px solid var(--os-border);
+      padding: 1rem 1.25rem;
+      margin-bottom: 1.5rem;
+      max-width: 66ch;
+    }
+    .os-consensus-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 0.88rem;
+      font-weight: 600;
+      margin-bottom: 0.5rem;
+    }
+    .os-consensus-pct { color: var(--os-green); font-variant-numeric: tabular-nums; }
+    .os-bar-track { height: 9px; background: #E2E8F0; border-radius: 999px; overflow: hidden; }
+    .os-bar-fill { height: 100%; background: linear-gradient(90deg, var(--os-green), var(--os-gold)); }
+    .os-consensus-context { margin: 0.5rem 0 0; font-size: 0.85rem; color: var(--os-muted); }
+    .os-bullets { padding-left: 1.25rem; display: grid; gap: 0.65rem; max-width: 66ch; }
+    .os-table-wrap { margin: 1.75rem 0; overflow-x: auto; }
+    .os-table-title { font-family: 'Plus Jakarta Sans', sans-serif; font-size: 0.92rem; font-weight: 700; color: var(--os-green); margin-bottom: 0.5rem; }
+    .os-tufte-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.88rem;
+      font-variant-numeric: lining-nums tabular-nums;
+    }
+    .os-tufte-table thead th {
+      text-align: left;
+      padding: 0.6rem 0.75rem;
+      font-weight: 700;
+      color: var(--os-green);
+      border-top: 2px solid var(--os-green);
+      border-bottom: 1.5px solid var(--os-green);
+    }
+    .os-tufte-table td {
+      padding: 0.55rem 0.75rem;
+      border-bottom: 1px solid var(--os-border);
+    }
+    .os-tufte-table th.num, .os-tufte-table td.num { text-align: right; white-space: nowrap; }
+    .os-tufte-table tbody tr:nth-child(even) { background: var(--os-slate); }
+    .os-table-source {
+      font-family: 'Plus Jakarta Sans', sans-serif;
+      font-size: 0.78rem;
+      color: var(--os-muted);
+      margin-top: 0.45rem;
+    }
+    .os-evidence {
+      background: var(--os-tint);
+      border: 1px solid var(--os-border);
+      padding: 1rem 1.25rem;
+      margin-top: 1.25rem;
+      max-width: 66ch;
+    }
+    .os-evidence h3 { margin-top: 0; }
+    .os-quote-item { padding-top: 0.65rem; border-top: 1px solid var(--os-border); margin-top: 0.65rem; }
+    .os-quote-item:first-of-type { border-top: none; padding-top: 0; margin-top: 0; }
+    .os-quote-text { margin: 0 0 0.3rem; font-style: italic; }
+    .os-apa { margin: 0; font-size: 0.82rem; color: var(--os-muted); font-family: 'Plus Jakarta Sans', sans-serif; }
+    .os-action-box {
+      background: #FEFCE8;
+      border-left: 4px solid var(--os-gold);
+      padding: 1.15rem 1.35rem;
+      margin-top: 1.5rem;
+      max-width: 66ch;
+    }
+    .os-action-box h4 { margin: 0.35rem 0; font-size: 1rem; color: var(--os-green); }
+    .os-action-box p { margin: 0; font-size: 0.92rem; color: var(--os-ink); }
+    .os-bib-list { padding-left: 1.35rem; display: grid; gap: 0.6rem; font-size: 0.9rem; max-width: 66ch; }
+    .os-colofon {
+      margin-top: 2.5rem;
+      padding-top: 1.25rem;
+      border-top: 1px solid var(--os-border);
+      font-size: 0.82rem;
+      color: var(--os-muted);
+    }
+    .os-muted { color: var(--os-muted); }
+  </style>
+</head>
+<body>
+  <article class="os-article">
+    <header class="os-hero">
+      <div class="os-brand">Onafhankelijk Steenwijkerland | Gemeente Steenwijkerland · ${escapeHtml(report.cover.dossierCode)}</div>
+      <div class="os-chapter">${escapeHtml(report.cover.chapterLabel)}</div>
+      <h1>${escapeHtml(report.cover.title)}</h1>
+      <p class="os-subtitle">${escapeHtml(report.cover.subtitle)}</p>
+      <div class="os-meta">
+        <span><strong>Auteur:</strong> ${escapeHtml(report.cover.author)}</span>
+        <span><strong>Plaats &amp; Datum:</strong> ${escapeHtml(report.cover.locationDate)}</span>
+        <span><strong>Publicatie:</strong> ${escapeHtml(report.cover.website)}</span>
+      </div>
+    </header>
+
+    <section class="os-intro">
+      <h2>${escapeHtml(report.introduction.title)}</h2>
+      ${report.introduction.subtitle ? `<p class="os-subtitle">${escapeHtml(report.introduction.subtitle)}</p>` : ''}
+      ${prioritiesHtml}
+      <div class="os-prose">
+        ${report.introduction.paragraphs.map((p) => `<p>${escapeHtml(p)}</p>`).join('\n        ')}
+      </div>
+    </section>
+
+    <nav class="os-toc" aria-label="Inhoudsopgave">
+      <h2>Inhoudsopgave</h2>
+      <ol>
+        ${toc.map((entry) => `<li><a href="#${escapeHtml(entry.anchorId)}">${entry.kind === 'item' ? `${escapeHtml(entry.numberLabel)}. ` : ''}${escapeHtml(entry.title)}</a></li>`).join('\n        ')}
+      </ol>
+    </nav>
+
+    ${itemsHtml}
+
+    <section id="conclusie" class="os-conclusion">
+      <h2>${escapeHtml(report.conclusion.title)}</h2>
+      <div class="os-prose">
+        ${report.conclusion.paragraphs.map((p) => `<p>${escapeHtml(p)}</p>`).join('\n        ')}
+      </div>
+      ${conclusionActionHtml}
+    </section>
+
+    <section id="literatuurlijst" class="os-bib">
+      <h2>Literatuurlijst</h2>
+      ${bibliographyHtml}
+      <div class="os-colofon">${escapeHtml(report.cover.colofon)}</div>
+    </section>
+  </article>
+</body>
+</html>`;
+}

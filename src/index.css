@@ -1,0 +1,258 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --os-green: #143627;
+    --os-green-dark: #0e281d;
+    --os-gold: #eab308;
+    --os-gold-deep: #a16207;
+    --os-tint: #f2f6f4;
+    --os-slate: #f8fafc;
+    --os-border: #e2e8f0;
+    --os-ink: #1a202c;
+    --os-muted: #475569;
+    --font-serif: 'Source Serif 4', Georgia, serif;
+    --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    --col-gutter: 8mm;
+    --col-margin: 50mm;
+  }
+
+  html,
+  body {
+    font-family: var(--font-sans);
+    color: var(--os-ink);
+    background-color: var(--os-tint);
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+}
+
+.a4-sheet {
+  width: 210mm;
+  min-height: 297mm;
+  padding: 20mm 18mm 20mm 20mm;
+  background-color: #ffffff;
+  box-shadow: 0 10px 30px -10px rgba(20, 54, 39, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06);
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  position: relative;
+}
+
+.dossier-prose {
+  font-family: var(--font-serif);
+  font-size: 10pt;
+  line-height: 1.48;
+  color: var(--os-ink);
+  text-rendering: optimizeLegibility;
+  font-kerning: normal;
+  hyphens: auto;
+}
+
+.dossier-prose p {
+  margin-bottom: 3mm;
+  orphans: 3;
+  widows: 3;
+}
+
+/* Print-safe asymmetrical layout: 114mm main column + 8mm gutter + 50mm right margin column */
+.asym-flow {
+  position: relative;
+  padding-right: calc(var(--col-margin) + var(--col-gutter));
+}
+
+.asym-margin-note {
+  float: right;
+  clear: right;
+  width: var(--col-margin);
+  margin-right: calc(-1 * (var(--col-margin) + var(--col-gutter)));
+  margin-bottom: 3.5mm;
+  padding-left: 3.5mm;
+  border-left: 1.5pt solid #d9e2dd;
+  font-family: var(--font-sans);
+  font-size: 8.5pt;
+  line-height: 1.38;
+  letter-spacing: 0.005em;
+  color: var(--os-muted);
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.asym-margin-note.note-quote {
+  border-left-color: var(--os-gold);
+  color: var(--os-green);
+}
+
+/* Tufte / Few calm table design: hairline horizontals, zero vertical borders, right-aligned tabular numbers */
+.tufte-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--font-sans);
+  font-size: 8.75pt;
+  line-height: 1.38;
+  font-variant-numeric: lining-nums tabular-nums;
+}
+
+.tufte-table thead th {
+  text-align: left;
+  font-weight: 700;
+  color: var(--os-green);
+  border-top: 1.5pt solid var(--os-green);
+  border-bottom: 1pt solid var(--os-green);
+  padding: 2.2mm 2.5mm;
+}
+
+.tufte-table td {
+  padding: 2mm 2.5mm;
+  border-bottom: 0.5pt solid var(--os-border);
+  vertical-align: top;
+  color: var(--os-ink);
+}
+
+.tufte-table th.num,
+.tufte-table td.num {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.tufte-table tbody tr:nth-child(even) {
+  background-color: #f8fafc;
+}
+
+.avoid-break {
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 22mm 18mm 22mm 20mm;
+    @top-left {
+      content: "ONAFHANKELIJK STEENWIJKERLAND · GEMEENTE STEENWIJKERLAND";
+      font-family: 'Plus Jakarta Sans', sans-serif;
+      font-size: 7.5pt;
+      font-weight: 600;
+      letter-spacing: 0.07em;
+      color: #64748b;
+      border-bottom: 0.5pt solid #e2e8f0;
+      padding-bottom: 3mm;
+      margin-bottom: 4mm;
+    }
+    @top-right {
+      content: string(chapter-title);
+      font-family: 'Plus Jakarta Sans', sans-serif;
+      font-size: 7.5pt;
+      font-weight: 500;
+      color: #475569;
+      border-bottom: 0.5pt solid #e2e8f0;
+      padding-bottom: 3mm;
+      margin-bottom: 4mm;
+    }
+    @bottom-left {
+      content: string(dossier-code);
+      font-family: 'Plus Jakarta Sans', sans-serif;
+      font-size: 7.5pt;
+      color: #64748b;
+    }
+    @bottom-right {
+      content: "Pagina " counter(page) " van " counter(pages);
+      font-family: 'Plus Jakarta Sans', sans-serif;
+      font-size: 7.5pt;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      color: #143627;
+    }
+  }
+
+  @page :first {
+    margin-top: 18mm;
+    @top-left {
+      content: none;
+      border: none;
+    }
+    @top-right {
+      content: none;
+      border: none;
+    }
+    @bottom-left {
+      content: none;
+    }
+    @bottom-right {
+      content: none;
+    }
+  }
+
+  .dossier-meta-code {
+    string-set: dossier-code content(text);
+  }
+
+  .chapter-header-title {
+    string-set: chapter-title content(text);
+  }
+
+  html,
+  body,
+  #root {
+    background: #ffffff !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    height: auto !important;
+    overflow: visible !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  .print-reset-layout {
+    display: block !important;
+    height: auto !important;
+    overflow: visible !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    background: #ffffff !important;
+  }
+
+  .print-scale-wrapper {
+    width: 100% !important;
+    height: auto !important;
+    margin: 0 !important;
+  }
+
+  .print-scale-inner {
+    width: 100% !important;
+    transform: none !important;
+    zoom: 1 !important;
+    gap: 0 !important;
+    display: block !important;
+  }
+
+  .a4-sheet {
+    width: 100% !important;
+    min-height: auto !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    box-shadow: none !important;
+    border: none !important;
+    display: block !important;
+  }
+
+  .a4-cover {
+    min-height: 254mm !important;
+    display: flex !important;
+    flex-direction: column !important;
+    justify-content: space-between !important;
+  }
+
+  .print-page-break {
+    break-before: page !important;
+    page-break-before: always !important;
+  }
+
+  .screen-running-chrome {
+    display: none !important;
+  }
+}

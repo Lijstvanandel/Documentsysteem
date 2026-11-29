@@ -1,0 +1,6 @@
+{
+  "name": "Onafhankelijk Steenwijkerland — Onderzoeks- & Rapportage Studio",
+  "description": "Studio voor het omzetten van Gemini Deep Research-teksten naar drukklare A4-rapporten in de huisstijl van Onafhankelijk Steenwijkerland.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
