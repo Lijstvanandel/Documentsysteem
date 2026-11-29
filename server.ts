@@ -13,6 +13,7 @@ import {
   stripOuterMarkdownFence,
 } from './src/utils/pdfExtraction.ts';
 import { parseMarkdownLocally } from './src/utils/localMarkdownParser.ts';
+import { AsyncJobStore } from './src/utils/asyncJobs.ts';
 
 dotenv.config();
 
@@ -602,328 +603,477 @@ STRICTE REGELS (VOOR TEKST ÉN VISUELE STATISTIEKEN):
 5. CITATEN & BRONNEN: Behoud letterlijke citaten tussen aanhalingstekens (\`"..."\`) intact en neem de volledige bronnenlijst / geciteerde werken onderaan op onder \`## Literatuurlijst\`.
 6. UITVOERFORMAAT: Geef UITSLUITEND schone Markdown terug (met \`#\`, \`##\`, alinea's en \`|\`-tabellen), zonder inleidende chattekst.`;
 
+function mapGeminiHttpError(
+  err: unknown,
+  contextLabel: string,
+): { statusCode: number; error: string } {
+  const message =
+    err instanceof Error ? err.message : `Onbekende fout bij ${contextLabel}.`;
+
+  if (message.includes('API_KEY_INVALID') || message.includes('PERMISSION_DENIED')) {
+    return {
+      statusCode: 403,
+      error:
+        'De Gemini API-sleutel is ongeldig of geweigerd. Controleer uw sleutel in .env of Settings > Secrets.',
+    };
+  }
+  if (message.includes('RESOURCE_EXHAUSTED') || message.includes('429')) {
+    return {
+      statusCode: 429,
+      error: 'API-quotum bereikt (429). Wacht even en probeer het opnieuw.',
+    };
+  }
+  return {
+    statusCode: 500,
+    error: `Fout bij ${contextLabel}: ${message}`,
+  };
+}
+
+async function executePdfExtract(
+  params: {
+    apiKey: string;
+    fileName: string;
+    mimeType: string;
+    cleanBase64: string;
+  },
+  onProgress?: (progress: string) => void,
+): Promise<{ markdown: string; truncated: boolean }> {
+  onProgress?.(`Gemini leest tekst, tabellen en visuele statistieken uit "${params.fileName}"...`);
+
+  const ai = new GoogleGenAI({
+    apiKey: params.apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+
+  const response = await ai.models.generateContent({
+    model: GEMINI_MODEL,
+    contents: {
+      parts: [
+        {
+          inlineData: {
+            mimeType: params.mimeType,
+            data: params.cleanBase64,
+          },
+        },
+        {
+          text: `Extraheer de volledige tekst, alle meer-koloms tabellen, én alle visuele statistieken/grafieken/infographics/tijdlijnen uit "${params.fileName}" naar schoon Markdown. Zorg dat géén enkel getal, eurobedrag, percentage, eenheid of datum verloren gaat.`,
+        },
+      ],
+    },
+    config: {
+      systemInstruction: PDF_EXTRACTION_INSTRUCTION,
+      temperature: 0.1,
+      maxOutputTokens: 65536,
+      thinkingConfig: { thinkingBudget: 0 },
+    },
+  });
+
+  const rawMarkdown = response.text?.trim();
+  if (!rawMarkdown) {
+    throw new Error(
+      'Gemini kon geen inhoud uit het bestand extraheren. Controleer of het bestand leesbaar is.',
+    );
+  }
+
+  const markdown = stripOuterMarkdownFence(rawMarkdown);
+  const finishReason = response.candidates?.[0]?.finishReason;
+
+  return {
+    markdown,
+    truncated: finishReason === 'MAX_TOKENS',
+  };
+}
+
+async function executeParseReport(
+  params: {
+    apiKey?: string;
+    rawResearch: string;
+    partyManifesto: string;
+    metadata: Record<string, unknown>;
+    pipelineMode: 'multipass' | 'verbatim' | 'local';
+  },
+  onProgress?: (progress: string) => void,
+) {
+  const keyAvailable = hasValidGeminiApiKey(params.apiKey);
+
+  if (params.pipelineMode === 'local' || !keyAvailable) {
+    onProgress?.('Rapport wordt lokaal omgezet (zonder API)...');
+    const localReport = parseMarkdownLocally(
+      params.rawResearch,
+      params.partyManifesto,
+      params.metadata as Parameters<typeof parseMarkdownLocally>[2],
+    );
+    const integrity = verifyReportIntegrity(params.rawResearch, localReport);
+    return {
+      report: localReport,
+      integrity,
+      modeUsed: 'local' as const,
+      fallbackReason: keyAvailable ? undefined : ('no_api_key' as const),
+    };
+  }
+
+  const ai = new GoogleGenAI({
+    apiKey: params.apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+
+  const buildPass1Prompt = (markdownChunk: string, chunkInfo?: string) =>
+    [
+      '### METADATA VOOR OMSLAG (behoud deze waarden tenzij leeg):',
+      JSON.stringify(params.metadata, null, 2),
+      chunkInfo ? `\n### DEELSELECTIE: ${chunkInfo}` : '',
+      '',
+      '### TEKSTVAK 1 — RUWE GEMINI DEEP RESEARCH OUTPUT (MARKDOWN):',
+      markdownChunk,
+      '',
+      '### TEKSTVAK 2 — VERKIEZINGSPROGRAMMA-STANDPUNTEN (optioneel):',
+      params.partyManifesto || '(Niet aangeleverd — laat partyManifestoQuote strikt leeg "")',
+    ].join('\n');
+
+  onProgress?.('Pass 1: bronfeiten, citaten en tabellen verliesvrij extraheren...');
+  let pass1Data: Pass1Result;
+  const chunks =
+    params.rawResearch.length > 24000
+      ? splitMarkdownIntoChunks(params.rawResearch, 16000)
+      : [params.rawResearch];
+
+  if (chunks.length === 1) {
+    try {
+      const single = await callGeminiJson<Pass1Result>({
+        ai,
+        systemInstruction: PASS1_SYSTEM_INSTRUCTION,
+        contents: buildPass1Prompt(chunks[0]),
+        schema: PASS1_SCHEMA,
+        label: 'Pass 1 (extractie)',
+      });
+      pass1Data = single.data;
+    } catch (firstErr) {
+      const fallbackChunks = splitMarkdownIntoChunks(params.rawResearch, 14000);
+      if (fallbackChunks.length <= 1) {
+        throw firstErr;
+      }
+      console.warn('Pass 1 enkelvoudige extractie mislukt; schakel over naar opgesplitste extractie.');
+      const results: Pass1Result[] = [];
+      for (let i = 0; i < fallbackChunks.length; i++) {
+        onProgress?.(`Pass 1: brondeel ${i + 1} van ${fallbackChunks.length} extraheren...`);
+        const resChunk = await callGeminiJson<Pass1Result>({
+          ai,
+          systemInstruction: PASS1_SYSTEM_INSTRUCTION,
+          contents: buildPass1Prompt(
+            fallbackChunks[i],
+            `Deel ${i + 1} van ${fallbackChunks.length}`,
+          ),
+          schema: PASS1_SCHEMA,
+          label: `Pass 1 deel ${i + 1}`,
+        });
+        results.push(resChunk.data);
+      }
+      pass1Data = mergePass1Chunks(results);
+    }
+  } else {
+    const results: Pass1Result[] = [];
+    for (let i = 0; i < chunks.length; i++) {
+      onProgress?.(`Pass 1: brondeel ${i + 1} van ${chunks.length} extraheren...`);
+      const resChunk = await callGeminiJson<Pass1Result>({
+        ai,
+        systemInstruction: PASS1_SYSTEM_INSTRUCTION,
+        contents: buildPass1Prompt(chunks[i], `Deel ${i + 1} van ${chunks.length}`),
+        schema: PASS1_SCHEMA,
+        label: `Pass 1 deel ${i + 1}`,
+      });
+      results.push(resChunk.data);
+    }
+    pass1Data = mergePass1Chunks(results);
+  }
+
+  let finalReportRaw: unknown;
+
+  if (params.pipelineMode === 'verbatim') {
+    finalReportRaw = mapPass1ToVerbatimReport(pass1Data);
+  } else {
+    onProgress?.('Pass 2: redactionele de-AI-ficatie en pagina-archetypen opbouwen...');
+    const allSections = Array.isArray(pass1Data.sections) ? pass1Data.sections : [];
+    const firstBatch = allSections.slice(0, PASS2_BATCH_SIZE);
+
+    const pass2First = await callGeminiJson<{
+      cover: unknown;
+      introduction: unknown;
+      items: unknown[];
+      conclusion: unknown;
+      bibliography: unknown[];
+    }>({
+      ai,
+      systemInstruction: PASS2_SYSTEM_INSTRUCTION,
+      contents: buildPass2BatchInput(pass1Data, firstBatch, true),
+      schema: PASS2_SCHEMA,
+      label: 'Pass 2 (redactionele verrijking)',
+    });
+
+    const enrichedItems: unknown[] = Array.isArray(pass2First.data.items)
+      ? [...pass2First.data.items]
+      : [];
+
+    for (let offset = PASS2_BATCH_SIZE; offset < allSections.length; offset += PASS2_BATCH_SIZE) {
+      const batchSlice = allSections.slice(offset, offset + PASS2_BATCH_SIZE);
+      onProgress?.(
+        `Pass 2: standpunten ${offset + 1}–${offset + batchSlice.length} van ${allSections.length} redigeren...`,
+      );
+      const batchRes = await callGeminiJson<{ items: unknown[] }>({
+        ai,
+        systemInstruction: PASS2_SYSTEM_INSTRUCTION,
+        contents: buildPass2BatchInput(pass1Data, batchSlice, false),
+        schema: PASS2_SECTION_BATCH_SCHEMA,
+        label: `Pass 2 secties ${offset + 1}–${offset + batchSlice.length}`,
+      });
+      if (Array.isArray(batchRes.data.items)) {
+        enrichedItems.push(...batchRes.data.items);
+      }
+    }
+
+    finalReportRaw = {
+      cover: pass2First.data.cover,
+      introduction: pass2First.data.introduction,
+      items: enrichedItems,
+      conclusion: pass2First.data.conclusion,
+      bibliography:
+        Array.isArray(pass1Data.bibliography) && pass1Data.bibliography.length > 0
+          ? pass1Data.bibliography
+          : pass2First.data.bibliography,
+    };
+  }
+
+  onProgress?.('Pass 3: typografie en getallen controleren...');
+  const normalizedTypography = normalizeReportTypography(
+    finalReportRaw as Parameters<typeof normalizeReportTypography>[0],
+  );
+  const integrity = verifyReportIntegrity(params.rawResearch, normalizedTypography);
+
+  return {
+    report: normalizedTypography,
+    integrity,
+    modeUsed: params.pipelineMode,
+  };
+}
+
+function validatePdfExtractBody(body: unknown):
+  | { ok: true; fileName: string; mimeType: string; cleanBase64: string; apiKey: string }
+  | { ok: false; status: number; error: string } {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!hasValidGeminiApiKey(apiKey)) {
+    return {
+      ok: false,
+      status: 400,
+      error:
+        "Geen geldige GEMINI_API_KEY geconfigureerd voor visuele PDF-uitlezing. Plak uw onderzoekstekst en tabellen rechtstreeks als Markdown in het tekstvak en kies 'Lokaal (geen API)', of stel een GEMINI_API_KEY in .env in.",
+    };
+  }
+
+  const parsedBody = (body ?? {}) as {
+    fileName?: unknown;
+    mimeType?: unknown;
+    base64Data?: unknown;
+  };
+  const fileName =
+    typeof parsedBody.fileName === 'string' ? parsedBody.fileName.trim() : 'document.pdf';
+  const mimeType =
+    typeof parsedBody.mimeType === 'string' ? parsedBody.mimeType.trim().toLowerCase() : '';
+  const rawBase64 =
+    typeof parsedBody.base64Data === 'string' ? parsedBody.base64Data.trim() : '';
+  const cleanBase64 = rawBase64.replace(/^data:[^;]+;base64,/, '');
+
+  if (!SUPPORTED_IMPORT_MIME_TYPES.has(mimeType)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Alleen PDF-, PNG-, JPG- of WebP-bestanden worden ondersteund.',
+    };
+  }
+
+  if (!cleanBase64) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Het geüploade bestand is leeg.',
+    };
+  }
+
+  return { ok: true, fileName, mimeType, cleanBase64, apiKey };
+}
+
+function validateParseReportBody(body: unknown):
+  | {
+      ok: true;
+      rawResearch: string;
+      partyManifesto: string;
+      metadata: Record<string, unknown>;
+      pipelineMode: 'multipass' | 'verbatim' | 'local';
+    }
+  | { ok: false; status: number; error: string } {
+  const parsedBody = (body ?? {}) as {
+    rawResearch?: unknown;
+    partyManifesto?: unknown;
+    metadata?: Record<string, unknown>;
+    pipelineMode?: unknown;
+  };
+
+  const rawResearch =
+    typeof parsedBody.rawResearch === 'string' ? parsedBody.rawResearch.trim() : '';
+  const partyManifesto =
+    typeof parsedBody.partyManifesto === 'string' ? parsedBody.partyManifesto.trim() : '';
+  const metadata =
+    parsedBody.metadata && typeof parsedBody.metadata === 'object' ? parsedBody.metadata : {};
+  const pipelineMode =
+    parsedBody.pipelineMode === 'local'
+      ? 'local'
+      : parsedBody.pipelineMode === 'verbatim'
+        ? 'verbatim'
+        : 'multipass';
+
+  if (!rawResearch) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Plak eerst de ruwe Gemini Deep Research output voordat u genereert.',
+    };
+  }
+
+  return { ok: true, rawResearch, partyManifesto, metadata, pipelineMode };
+}
+
 async function startServer() {
   const app = express();
+  const jobStore = new AsyncJobStore();
   app.use(express.json({ limit: '35mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
   });
 
+  app.get('/api/jobs/:jobId', (req, res) => {
+    const job = jobStore.get(req.params.jobId);
+    if (!job) {
+      res.status(404).json({
+        error: 'Taak niet gevonden of verlopen. Start de verwerking opnieuw.',
+      });
+      return;
+    }
+    res.json(job);
+  });
+
+  app.post('/api/extract-pdf/start', (req, res) => {
+    const validated = validatePdfExtractBody(req.body);
+    if (!validated.ok) {
+      res.status(validated.status).json({ error: validated.error });
+      return;
+    }
+
+    const job = jobStore.create(
+      'pdf-extract',
+      `Bestand "${validated.fileName}" wordt op de achtergrond uitgelezen...`,
+    );
+
+    void executePdfExtract(validated, (progress) => {
+      jobStore.updateProgress(job.id, progress);
+    })
+      .then((result) => {
+        jobStore.complete(job.id, result);
+      })
+      .catch((err) => {
+        console.error('Async Gemini PDF extract error:', err);
+        const mapped = mapGeminiHttpError(err, 'PDF-extractie');
+        jobStore.fail(job.id, mapped.error, mapped.statusCode);
+      });
+
+    res.status(202).json({ jobId: job.id });
+  });
+
   app.post('/api/extract-pdf', async (req, res) => {
     try {
-      const apiKey = process.env.GEMINI_API_KEY;
-      if (!hasValidGeminiApiKey(apiKey)) {
-        res.status(400).json({
-          error:
-            "Geen geldige GEMINI_API_KEY geconfigureerd voor visuele PDF-uitlezing. Plak uw onderzoekstekst en tabellen rechtstreeks als Markdown in het tekstvak en kies 'Lokaal (geen API)', of stel een GEMINI_API_KEY in .env in.",
-        });
+      const validated = validatePdfExtractBody(req.body);
+      if (!validated.ok) {
+        res.status(validated.status).json({ error: validated.error });
         return;
       }
 
-      const body = req.body as {
-        fileName?: unknown;
-        mimeType?: unknown;
-        base64Data?: unknown;
-      };
-
-      const fileName = typeof body?.fileName === 'string' ? body.fileName.trim() : 'document.pdf';
-      const mimeType = typeof body?.mimeType === 'string' ? body.mimeType.trim().toLowerCase() : '';
-      const rawBase64 = typeof body?.base64Data === 'string' ? body.base64Data.trim() : '';
-      const cleanBase64 = rawBase64.replace(/^data:[^;]+;base64,/, '');
-
-      if (!SUPPORTED_IMPORT_MIME_TYPES.has(mimeType)) {
-        res.status(400).json({
-          error: 'Alleen PDF-, PNG-, JPG- of WebP-bestanden worden ondersteund.',
-        });
-        return;
-      }
-
-      if (!cleanBase64) {
-        res.status(400).json({
-          error: 'Het geüploade bestand is leeg.',
-        });
-        return;
-      }
-
-      const ai = new GoogleGenAI({
-        apiKey,
-        httpOptions: {
-          headers: {
-            'User-Agent': 'aistudio-build',
-          },
-        },
-      });
-
-      const response = await ai.models.generateContent({
-        model: GEMINI_MODEL,
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType,
-                data: cleanBase64,
-              },
-            },
-            {
-              text: `Extraheer de volledige tekst, alle meer-koloms tabellen, én alle visuele statistieken/grafieken/infographics/tijdlijnen uit "${fileName}" naar schoon Markdown. Zorg dat géén enkel getal, eurobedrag, percentage, eenheid of datum verloren gaat.`,
-            },
-          ],
-        },
-        config: {
-          systemInstruction: PDF_EXTRACTION_INSTRUCTION,
-          temperature: 0.1,
-          maxOutputTokens: 65536,
-          thinkingConfig: { thinkingBudget: 0 },
-        },
-      });
-
-      const rawMarkdown = response.text?.trim();
-      if (!rawMarkdown) {
-        res.status(502).json({
-          error: 'Gemini kon geen inhoud uit het bestand extraheren. Controleer of het bestand leesbaar is.',
-        });
-        return;
-      }
-
-      const markdown = stripOuterMarkdownFence(rawMarkdown);
-      const finishReason = response.candidates?.[0]?.finishReason;
-
-      res.json({
-        markdown,
-        truncated: finishReason === 'MAX_TOKENS',
-      });
+      const result = await executePdfExtract(validated);
+      res.json(result);
     } catch (err: unknown) {
-      const message =
-        err instanceof Error ? err.message : 'Onbekende fout bij het uitlezen van het bestand.';
       console.error('Gemini PDF extract error:', err);
-
-      if (message.includes('API_KEY_INVALID') || message.includes('PERMISSION_DENIED')) {
-        res.status(403).json({
-          error:
-            'De Gemini API-sleutel is ongeldig of geweigerd. Controleer uw sleutel in Settings > Secrets.',
-        });
-        return;
-      }
-      if (message.includes('RESOURCE_EXHAUSTED') || message.includes('429')) {
-        res.status(429).json({
-          error: 'API-quotum bereikt (429). Wacht even en probeer het opnieuw.',
-        });
-        return;
-      }
-
-      res.status(500).json({
-        error: `Fout bij PDF-extractie: ${message}`,
-      });
+      const mapped = mapGeminiHttpError(err, 'PDF-extractie');
+      res.status(mapped.statusCode).json({ error: mapped.error });
     }
+  });
+
+  app.post('/api/parse-report/start', async (req, res) => {
+    const validated = validateParseReportBody(req.body);
+    if (!validated.ok) {
+      res.status(validated.status).json({ error: validated.error });
+      return;
+    }
+
+    const apiKey = process.env.GEMINI_API_KEY;
+    const keyAvailable = hasValidGeminiApiKey(apiKey);
+
+    if (validated.pipelineMode === 'local' || !keyAvailable) {
+      const immediateResult = await executeParseReport({
+        apiKey,
+        ...validated,
+      });
+      res.json({ immediate: true, ...immediateResult });
+      return;
+    }
+
+    const job = jobStore.create(
+      'parse-report',
+      'Pass 1 gestart: bronfeiten en citaten worden uitgelezen...',
+    );
+
+    void executeParseReport(
+      {
+        apiKey,
+        ...validated,
+      },
+      (progress) => {
+        jobStore.updateProgress(job.id, progress);
+      },
+    )
+      .then((result) => {
+        jobStore.complete(job.id, result);
+      })
+      .catch((err) => {
+        console.error('Async Gemini parse error:', err);
+        const mapped = mapGeminiHttpError(err, 'Gemini-verwerking');
+        jobStore.fail(job.id, mapped.error, mapped.statusCode);
+      });
+
+    res.status(202).json({ immediate: false, jobId: job.id });
   });
 
   app.post('/api/parse-report', async (req, res) => {
     try {
-      const apiKey = process.env.GEMINI_API_KEY;
-      const keyAvailable = hasValidGeminiApiKey(apiKey);
-
-      const body = req.body as {
-        rawResearch?: unknown;
-        partyManifesto?: unknown;
-        metadata?: Record<string, unknown>;
-        pipelineMode?: unknown;
-      };
-
-      const rawResearch = typeof body?.rawResearch === 'string' ? body.rawResearch.trim() : '';
-      const partyManifesto =
-        typeof body?.partyManifesto === 'string' ? body.partyManifesto.trim() : '';
-      const metadata = body?.metadata && typeof body.metadata === 'object' ? body.metadata : {};
-      const pipelineMode =
-        body?.pipelineMode === 'local'
-          ? 'local'
-          : body?.pipelineMode === 'verbatim'
-            ? 'verbatim'
-            : 'multipass';
-
-      if (!rawResearch) {
-        res.status(400).json({
-          error: 'Plak eerst de ruwe Gemini Deep Research output voordat u genereert.',
-        });
+      const validated = validateParseReportBody(req.body);
+      if (!validated.ok) {
+        res.status(validated.status).json({ error: validated.error });
         return;
       }
 
-      if (pipelineMode === 'local' || !keyAvailable) {
-        const localReport = parseMarkdownLocally(
-          rawResearch,
-          partyManifesto,
-          metadata as Parameters<typeof parseMarkdownLocally>[2],
-        );
-        const integrity = verifyReportIntegrity(rawResearch, localReport);
-        res.json({
-          report: localReport,
-          integrity,
-          modeUsed: 'local',
-          fallbackReason: keyAvailable ? undefined : 'no_api_key',
-        });
-        return;
-      }
-
-      const ai = new GoogleGenAI({
-        apiKey,
-        httpOptions: {
-          headers: {
-            'User-Agent': 'aistudio-build',
-          },
-        },
+      const result = await executeParseReport({
+        apiKey: process.env.GEMINI_API_KEY,
+        ...validated,
       });
-
-      const buildPass1Prompt = (markdownChunk: string, chunkInfo?: string) =>
-        [
-          '### METADATA VOOR OMSLAG (behoud deze waarden tenzij leeg):',
-          JSON.stringify(metadata, null, 2),
-          chunkInfo ? `\n### DEELSELECTIE: ${chunkInfo}` : '',
-          '',
-          '### TEKSTVAK 1 — RUWE GEMINI DEEP RESEARCH OUTPUT (MARKDOWN):',
-          markdownChunk,
-          '',
-          '### TEKSTVAK 2 — VERKIEZINGSPROGRAMMA-STANDPUNTEN (optioneel):',
-          partyManifesto || '(Niet aangeleverd — laat partyManifestoQuote strikt leeg "")',
-        ].join('\n');
-
-      // PASS 1: Lossless extraction (with automatic Markdown chunking for large inputs)
-      let pass1Data: Pass1Result;
-      const chunks = rawResearch.length > 24000 ? splitMarkdownIntoChunks(rawResearch, 16000) : [rawResearch];
-
-      if (chunks.length === 1) {
-        try {
-          const single = await callGeminiJson<Pass1Result>({
-            ai,
-            systemInstruction: PASS1_SYSTEM_INSTRUCTION,
-            contents: buildPass1Prompt(chunks[0]),
-            schema: PASS1_SCHEMA,
-            label: 'Pass 1 (extractie)',
-          });
-          pass1Data = single.data;
-        } catch (firstErr) {
-          // If single-pass extraction failed on a large input, retry split along headings
-          const fallbackChunks = splitMarkdownIntoChunks(rawResearch, 14000);
-          if (fallbackChunks.length <= 1) {
-            throw firstErr;
-          }
-          console.warn('Pass 1 enkelvoudige extractie mislukt; schakel over naar opgesplitste extractie.');
-          const results: Pass1Result[] = [];
-          for (let i = 0; i < fallbackChunks.length; i++) {
-            const resChunk = await callGeminiJson<Pass1Result>({
-              ai,
-              systemInstruction: PASS1_SYSTEM_INSTRUCTION,
-              contents: buildPass1Prompt(
-                fallbackChunks[i],
-                `Deel ${i + 1} van ${fallbackChunks.length}`,
-              ),
-              schema: PASS1_SCHEMA,
-              label: `Pass 1 deel ${i + 1}`,
-            });
-            results.push(resChunk.data);
-          }
-          pass1Data = mergePass1Chunks(results);
-        }
-      } else {
-        const results: Pass1Result[] = [];
-        for (let i = 0; i < chunks.length; i++) {
-          const resChunk = await callGeminiJson<Pass1Result>({
-            ai,
-            systemInstruction: PASS1_SYSTEM_INSTRUCTION,
-            contents: buildPass1Prompt(chunks[i], `Deel ${i + 1} van ${chunks.length}`),
-            schema: PASS1_SCHEMA,
-            label: `Pass 1 deel ${i + 1}`,
-          });
-          results.push(resChunk.data);
-        }
-        pass1Data = mergePass1Chunks(results);
-      }
-
-      let finalReportRaw: unknown;
-
-      if (pipelineMode === 'verbatim') {
-        finalReportRaw = mapPass1ToVerbatimReport(pass1Data);
-      } else {
-        // PASS 2: Editorial de-AI-fication, burstiness & archetype orchestration (batched when > 4 sections)
-        const allSections = Array.isArray(pass1Data.sections) ? pass1Data.sections : [];
-        const firstBatch = allSections.slice(0, PASS2_BATCH_SIZE);
-
-        const pass2First = await callGeminiJson<{
-          cover: unknown;
-          introduction: unknown;
-          items: unknown[];
-          conclusion: unknown;
-          bibliography: unknown[];
-        }>({
-          ai,
-          systemInstruction: PASS2_SYSTEM_INSTRUCTION,
-          contents: buildPass2BatchInput(pass1Data, firstBatch, true),
-          schema: PASS2_SCHEMA,
-          label: 'Pass 2 (redactionele verrijking)',
-        });
-
-        const enrichedItems: unknown[] = Array.isArray(pass2First.data.items)
-          ? [...pass2First.data.items]
-          : [];
-
-        for (let offset = PASS2_BATCH_SIZE; offset < allSections.length; offset += PASS2_BATCH_SIZE) {
-          const batchSlice = allSections.slice(offset, offset + PASS2_BATCH_SIZE);
-          const batchRes = await callGeminiJson<{ items: unknown[] }>({
-            ai,
-            systemInstruction: PASS2_SYSTEM_INSTRUCTION,
-            contents: buildPass2BatchInput(pass1Data, batchSlice, false),
-            schema: PASS2_SECTION_BATCH_SCHEMA,
-            label: `Pass 2 secties ${offset + 1}–${offset + batchSlice.length}`,
-          });
-          if (Array.isArray(batchRes.data.items)) {
-            enrichedItems.push(...batchRes.data.items);
-          }
-        }
-
-        finalReportRaw = {
-          cover: pass2First.data.cover,
-          introduction: pass2First.data.introduction,
-          items: enrichedItems,
-          conclusion: pass2First.data.conclusion,
-          bibliography:
-            Array.isArray(pass1Data.bibliography) && pass1Data.bibliography.length > 0
-              ? pass1Data.bibliography
-              : pass2First.data.bibliography,
-        };
-      }
-
-      // PASS 3: Deterministic TypeScript typography normalization & verification
-      const normalizedTypography = normalizeReportTypography(
-        finalReportRaw as Parameters<typeof normalizeReportTypography>[0],
-      );
-      const integrity = verifyReportIntegrity(rawResearch, normalizedTypography);
-
-      res.json({
-        report: normalizedTypography,
-        integrity,
-        modeUsed: pipelineMode,
-      });
+      res.json(result);
     } catch (err: unknown) {
-      const message =
-        err instanceof Error ? err.message : 'Onbekende fout tijdens het verwerken van de tekst.';
       console.error('Gemini parse error:', err);
-
-      if (message.includes('API_KEY_INVALID') || message.includes('PERMISSION_DENIED')) {
-        res.status(403).json({
-          error:
-            'De Gemini API-sleutel is ongeldig of geweigerd. Controleer uw sleutel in Settings > Secrets.',
-        });
-        return;
-      }
-      if (message.includes('RESOURCE_EXHAUSTED') || message.includes('429')) {
-        res.status(429).json({
-          error: 'API-quotum bereikt (429). Wacht even en probeer het opnieuw.',
-        });
-        return;
-      }
-
-      res.status(500).json({
-        error: `Fout bij Gemini-verwerking: ${message}`,
-      });
+      const mapped = mapGeminiHttpError(err, 'Gemini-verwerking');
+      res.status(mapped.statusCode).json({ error: mapped.error });
     }
   });
 
@@ -942,9 +1092,10 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server listening on http://0.0.0.0:${PORT}`);
   });
+  httpServer.requestTimeout = 10 * 60 * 1000;
 }
 
 startServer();

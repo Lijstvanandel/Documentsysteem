@@ -39,6 +39,71 @@ export default function App() {
     [rawResearch, report],
   );
 
+  const pollAsyncJob = async <T,>(
+    jobId: string,
+    onProgress?: (progress: string) => void,
+  ): Promise<T> => {
+    const deadline = Date.now() + 8 * 60 * 1000;
+    let consecutivePollFailures = 0;
+
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 1800));
+      let res: Response;
+      let text: string;
+      try {
+        res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+        text = await res.text();
+      } catch (networkErr) {
+        consecutivePollFailures++;
+        if (consecutivePollFailures >= 4) {
+          throw networkErr;
+        }
+        continue;
+      }
+
+      if (res.status >= 500) {
+        consecutivePollFailures++;
+        if (consecutivePollFailures >= 4) {
+          throw new Error(`Tijdelijke serverfout tijdens statuscontrole (HTTP ${res.status}).`);
+        }
+        continue;
+      }
+
+      let data: {
+        status?: 'pending' | 'completed' | 'failed';
+        progress?: string;
+        result?: T;
+        error?: string;
+      } = {};
+      try {
+        data = text ? (JSON.parse(text) as typeof data) : {};
+      } catch {
+        consecutivePollFailures++;
+        if (consecutivePollFailures >= 4) {
+          throw new Error(`Ongeldig antwoord tijdens statuscontrole (HTTP ${res.status}).`);
+        }
+        continue;
+      }
+
+      if (!res.ok) {
+        throw new Error(data.error || `Statuscontrole mislukt (HTTP ${res.status}).`);
+      }
+
+      consecutivePollFailures = 0;
+      if (data.progress && onProgress) {
+        onProgress(data.progress);
+      }
+      if (data.status === 'completed' && data.result !== undefined) {
+        return data.result;
+      }
+      if (data.status === 'failed') {
+        throw new Error(data.error || 'De verwerking op de server is mislukt.');
+      }
+    }
+
+    throw new Error('De verwerking duurde langer dan 8 minuten. Probeer het met een kleiner document of per hoofdstuk.');
+  };
+
   const handleGenerateReport = async () => {
     setErrorMessage(null);
     setStatusMessage(null);
@@ -65,7 +130,7 @@ export default function App() {
 
     setIsGenerating(true);
     try {
-      const response = await fetch('/api/parse-report', {
+      const response = await fetch('/api/parse-report/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -77,34 +142,61 @@ export default function App() {
       });
 
       const rawResponseText = await response.text();
-      let payload: {
+      let startPayload: {
+        immediate?: boolean;
+        jobId?: string;
         report?: unknown;
         modeUsed?: string;
         fallbackReason?: string;
         error?: string;
       } = {};
       try {
-        payload = rawResponseText ? (JSON.parse(rawResponseText) as typeof payload) : {};
+        startPayload = rawResponseText ? (JSON.parse(rawResponseText) as typeof startPayload) : {};
       } catch {
-        payload = {
+        startPayload = {
           error: `De server gaf een ongeldig antwoord terug (HTTP ${response.status}). Probeer het opnieuw.`,
         };
       }
 
-      if (!response.ok || !payload.report) {
+      if (!response.ok) {
         setErrorMessage(
-          payload.error || 'Het parsen van de tekst is mislukt. Probeer het opnieuw.',
+          startPayload.error || 'Het starten van de verwerking is mislukt. Probeer het opnieuw.',
         );
         return;
       }
 
-      const normalized = normalizeReportData(payload.report, report.cover);
+      type ParseResultPayload = {
+        report: unknown;
+        modeUsed?: string;
+        fallbackReason?: string;
+      };
+
+      let finalPayload: ParseResultPayload;
+      if (startPayload.immediate && startPayload.report) {
+        finalPayload = {
+          report: startPayload.report,
+          modeUsed: startPayload.modeUsed,
+          fallbackReason: startPayload.fallbackReason,
+        };
+      } else if (startPayload.jobId) {
+        setStatusMessage('Verwerking gestart op de server...');
+        finalPayload = await pollAsyncJob<ParseResultPayload>(startPayload.jobId, (progress) =>
+          setStatusMessage(progress),
+        );
+      } else {
+        setErrorMessage(
+          startPayload.error || 'Het parsen van de tekst is mislukt. Probeer het opnieuw.',
+        );
+        return;
+      }
+
+      const normalized = normalizeReportData(finalPayload.report, report.cover);
       setReport(normalized);
       const meterCount = normalized.items.filter(
         (item) => item.showConsensusMeter && item.consensusPercentage !== null,
       ).length;
 
-      if (payload.modeUsed === 'local' && payload.fallbackReason === 'no_api_key') {
+      if (finalPayload.modeUsed === 'local' && finalPayload.fallbackReason === 'no_api_key') {
         setStatusMessage(
           `Geen Gemini API-sleutel op server: rapport automatisch lokaal verwerkt (zonder AI) met ${normalized.items.length} standpunten, ${meterCount} datagebonden meter(s) en ${normalized.bibliography.length} bronnen.`,
         );
@@ -116,7 +208,7 @@ export default function App() {
     } catch (err) {
       setErrorMessage(
         err instanceof Error
-          ? `Verbindingsfout: ${err.message}`
+          ? err.message
           : 'Er kon geen verbinding worden gemaakt met de server.',
       );
     } finally {
@@ -155,7 +247,7 @@ export default function App() {
         reader.readAsDataURL(file);
       });
 
-      const response = await fetch('/api/extract-pdf', {
+      const response = await fetch('/api/extract-pdf/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -166,21 +258,27 @@ export default function App() {
       });
 
       const rawResponseText = await response.text();
-      let payload: { markdown?: string; truncated?: boolean; error?: string } = {};
+      let startPayload: { jobId?: string; error?: string } = {};
       try {
-        payload = rawResponseText ? (JSON.parse(rawResponseText) as typeof payload) : {};
+        startPayload = rawResponseText ? (JSON.parse(rawResponseText) as typeof startPayload) : {};
       } catch {
-        payload = {
+        startPayload = {
           error: `De server gaf een ongeldig antwoord terug bij PDF-extractie (HTTP ${response.status}).`,
         };
       }
 
-      if (!response.ok || !payload.markdown) {
+      if (!response.ok || !startPayload.jobId) {
         setErrorMessage(
-          payload.error || 'Het uitlezen van de PDF-statistieken is mislukt. Probeer het opnieuw.',
+          startPayload.error || 'Het uitlezen van de PDF-statistieken is mislukt. Probeer het opnieuw.',
         );
         return;
       }
+
+      setStatusMessage(`Bestand '${file.name}' geüpload. Gemini leest alle pagina's en grafieken uit...`);
+      const payload = await pollAsyncJob<{ markdown: string; truncated?: boolean }>(
+        startPayload.jobId,
+        (progress) => setStatusMessage(progress),
+      );
 
       setRawResearch((prev) =>
         mergeExtractedMarkdownIntoResearch(prev, payload.markdown || '', DEMO_RAW_RESEARCH, file.name),
