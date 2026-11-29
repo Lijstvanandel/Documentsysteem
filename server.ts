@@ -12,6 +12,7 @@ import {
   SUPPORTED_IMPORT_MIME_TYPES,
   stripOuterMarkdownFence,
 } from './src/utils/pdfExtraction.ts';
+import { parseMarkdownLocally } from './src/utils/localMarkdownParser.ts';
 
 dotenv.config();
 
@@ -22,6 +23,18 @@ const PORT = Number(process.env.PORT || 3000);
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 const GEMINI_MODEL = 'gemini-2.5-flash';
 const PASS2_BATCH_SIZE = 4;
+
+function hasValidGeminiApiKey(apiKey?: string): apiKey is string {
+  if (!apiKey) return false;
+  const trimmed = apiKey.trim();
+  if (!trimmed) return false;
+  const upper = trimmed.toUpperCase();
+  return (
+    upper !== 'MY_GEMINI_API_KEY' &&
+    upper !== 'PLAK_HIER_JE_GEMINI_API_KEY' &&
+    upper !== 'YOUR_GEMINI_API_KEY'
+  );
+}
 
 interface Pass1Fact {
   factId: string;
@@ -600,10 +613,10 @@ async function startServer() {
   app.post('/api/extract-pdf', async (req, res) => {
     try {
       const apiKey = process.env.GEMINI_API_KEY;
-      if (!apiKey) {
-        res.status(500).json({
+      if (!hasValidGeminiApiKey(apiKey)) {
+        res.status(400).json({
           error:
-            'GEMINI_API_KEY ontbreekt op de server. Controleer Settings > Secrets in AI Studio.',
+            "Geen geldige GEMINI_API_KEY geconfigureerd voor visuele PDF-uitlezing. Plak uw onderzoekstekst en tabellen rechtstreeks als Markdown in het tekstvak en kies 'Lokaal (geen API)', of stel een GEMINI_API_KEY in .env in.",
         });
         return;
       }
@@ -708,13 +721,7 @@ async function startServer() {
   app.post('/api/parse-report', async (req, res) => {
     try {
       const apiKey = process.env.GEMINI_API_KEY;
-      if (!apiKey) {
-        res.status(500).json({
-          error:
-            'GEMINI_API_KEY ontbreekt op de server. Controleer Settings > Secrets in AI Studio.',
-        });
-        return;
-      }
+      const keyAvailable = hasValidGeminiApiKey(apiKey);
 
       const body = req.body as {
         rawResearch?: unknown;
@@ -727,11 +734,32 @@ async function startServer() {
       const partyManifesto =
         typeof body?.partyManifesto === 'string' ? body.partyManifesto.trim() : '';
       const metadata = body?.metadata && typeof body.metadata === 'object' ? body.metadata : {};
-      const pipelineMode = body?.pipelineMode === 'verbatim' ? 'verbatim' : 'multipass';
+      const pipelineMode =
+        body?.pipelineMode === 'local'
+          ? 'local'
+          : body?.pipelineMode === 'verbatim'
+            ? 'verbatim'
+            : 'multipass';
 
       if (!rawResearch) {
         res.status(400).json({
           error: 'Plak eerst de ruwe Gemini Deep Research output voordat u genereert.',
+        });
+        return;
+      }
+
+      if (pipelineMode === 'local' || !keyAvailable) {
+        const localReport = parseMarkdownLocally(
+          rawResearch,
+          partyManifesto,
+          metadata as Parameters<typeof parseMarkdownLocally>[2],
+        );
+        const integrity = verifyReportIntegrity(rawResearch, localReport);
+        res.json({
+          report: localReport,
+          integrity,
+          modeUsed: 'local',
+          fallbackReason: keyAvailable ? undefined : 'no_api_key',
         });
         return;
       }
@@ -872,6 +900,7 @@ async function startServer() {
       res.json({
         report: normalizedTypography,
         integrity,
+        modeUsed: pipelineMode,
       });
     } catch (err: unknown) {
       const message =

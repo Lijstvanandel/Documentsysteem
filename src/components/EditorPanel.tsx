@@ -28,8 +28,8 @@ interface EditorPanelProps {
   onChangeRawResearch: (value: string) => void;
   partyManifesto: string;
   onChangePartyManifesto: (value: string) => void;
-  pipelineMode: 'multipass' | 'verbatim';
-  onChangePipelineMode: (mode: 'multipass' | 'verbatim') => void;
+  pipelineMode: 'multipass' | 'verbatim' | 'local';
+  onChangePipelineMode: (mode: 'multipass' | 'verbatim' | 'local') => void;
   onGenerateReport: () => Promise<void>;
   onImportFile: (file: File) => Promise<void>;
   isGenerating: boolean;
@@ -420,34 +420,47 @@ export function EditorPanel({
               <span className="block text-xs font-bold text-[#143627]">
                 Conversiepijplijn
               </span>
-              <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#F2F6F4] border border-[#D9E2DD] rounded-md">
+              <div className="grid grid-cols-3 gap-1 p-1 bg-[#F2F6F4] border border-[#D9E2DD] rounded-md">
                 <button
                   type="button"
                   onClick={() => onChangePipelineMode('multipass')}
-                  className={`px-2.5 py-1.5 text-xs font-semibold rounded transition-colors ${
+                  className={`px-2 py-1.5 text-[11.5px] font-semibold rounded transition-colors ${
                     pipelineMode === 'multipass'
                       ? 'bg-white text-[#143627] shadow-xs'
                       : 'text-slate-600 hover:text-[#143627]'
                   }`}
                 >
-                  3-Pass De-AI-ficatie
+                  3-Pass (AI)
                 </button>
                 <button
                   type="button"
                   onClick={() => onChangePipelineMode('verbatim')}
-                  className={`px-2.5 py-1.5 text-xs font-semibold rounded transition-colors ${
+                  className={`px-2 py-1.5 text-[11.5px] font-semibold rounded transition-colors ${
                     pipelineMode === 'verbatim'
                       ? 'bg-white text-[#143627] shadow-xs'
                       : 'text-slate-600 hover:text-[#143627]'
                   }`}
                 >
-                  Directe extractie
+                  Direct (AI)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangePipelineMode('local')}
+                  className={`px-2 py-1.5 text-[11.5px] font-semibold rounded transition-colors ${
+                    pipelineMode === 'local'
+                      ? 'bg-white text-[#143627] shadow-xs'
+                      : 'text-slate-600 hover:text-[#143627]'
+                  }`}
+                >
+                  Lokaal (geen API)
                 </button>
               </div>
               <p className="text-[11px] text-slate-500 leading-normal">
-                {pipelineMode === 'multipass'
-                  ? 'Pass 1 vergrendelt cijfers/citaten/APA; Pass 2 verwijdert AI-clichés & verdeelt archetypen; Pass 3 verifieert typografie en getallen.'
-                  : 'Zet de brontekst rechtstreeks zonder redactionele herschrijving over in het strakke A4-ontwerp.'}
+                {pipelineMode === 'local'
+                  ? 'Zet Markdown, tabellen, citaten, partijstandpunten en literatuurlijst direct in de browser om — zonder Gemini API-sleutel.'
+                  : pipelineMode === 'multipass'
+                    ? 'Pass 1 vergrendelt cijfers/citaten/APA; Pass 2 verwijdert AI-clichés & verdeelt archetypen; Pass 3 verifieert typografie en getallen.'
+                    : 'Zet de brontekst rechtstreeks zonder redactionele herschrijving over in het strakke A4-ontwerp.'}
               </p>
             </section>
 

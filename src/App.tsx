@@ -18,12 +18,13 @@ import {
   mergeExtractedMarkdownIntoResearch,
   resolveImportMimeType,
 } from './utils/pdfExtraction';
+import { parseMarkdownLocally } from './utils/localMarkdownParser';
 
 export default function App() {
   const [report, setReport] = useState<ReportData>(DEMO_REPORT_DATA);
   const [rawResearch, setRawResearch] = useState<string>(DEMO_RAW_RESEARCH);
   const [partyManifesto, setPartyManifesto] = useState<string>(DEMO_PARTY_MANIFESTO);
-  const [pipelineMode, setPipelineMode] = useState<'multipass' | 'verbatim'>('multipass');
+  const [pipelineMode, setPipelineMode] = useState<'multipass' | 'verbatim' | 'local'>('multipass');
   const [zoom, setZoom] = useState<number>(0.75);
   const [showEditor, setShowEditor] = useState<boolean>(true);
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
@@ -49,6 +50,19 @@ export default function App() {
       return;
     }
 
+    if (pipelineMode === 'local') {
+      const localReport = parseMarkdownLocally(rawResearch, partyManifesto, report.cover);
+      const normalized = normalizeReportData(localReport, report.cover);
+      setReport(normalized);
+      const meterCount = normalized.items.filter(
+        (item) => item.showConsensusMeter && item.consensusPercentage !== null,
+      ).length;
+      setStatusMessage(
+        `Rapport lokaal opgebouwd (zonder API-key): ${normalized.items.length} standpunten, ${meterCount} datagebonden meter(s) en ${normalized.bibliography.length} bronnen.`,
+      );
+      return;
+    }
+
     setIsGenerating(true);
     try {
       const response = await fetch('/api/parse-report', {
@@ -63,7 +77,12 @@ export default function App() {
       });
 
       const rawResponseText = await response.text();
-      let payload: { report?: unknown; error?: string } = {};
+      let payload: {
+        report?: unknown;
+        modeUsed?: string;
+        fallbackReason?: string;
+        error?: string;
+      } = {};
       try {
         payload = rawResponseText ? (JSON.parse(rawResponseText) as typeof payload) : {};
       } catch {
@@ -84,9 +103,16 @@ export default function App() {
       const meterCount = normalized.items.filter(
         (item) => item.showConsensusMeter && item.consensusPercentage !== null,
       ).length;
-      setStatusMessage(
-        `Rapport verwerkt (${pipelineMode === 'multipass' ? '3-pass de-AI-ficatie' : 'directe extractie'}): ${normalized.items.length} standpunten, ${meterCount} datagebonden meter(s) en ${normalized.bibliography.length} APA-bronnen.`,
-      );
+
+      if (payload.modeUsed === 'local' && payload.fallbackReason === 'no_api_key') {
+        setStatusMessage(
+          `Geen Gemini API-sleutel op server: rapport automatisch lokaal verwerkt (zonder AI) met ${normalized.items.length} standpunten, ${meterCount} datagebonden meter(s) en ${normalized.bibliography.length} bronnen.`,
+        );
+      } else {
+        setStatusMessage(
+          `Rapport verwerkt (${pipelineMode === 'multipass' ? '3-pass de-AI-ficatie' : 'directe extractie'}): ${normalized.items.length} standpunten, ${meterCount} datagebonden meter(s) en ${normalized.bibliography.length} APA-bronnen.`,
+        );
+      }
     } catch (err) {
       setErrorMessage(
         err instanceof Error
