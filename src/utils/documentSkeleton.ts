@@ -187,7 +187,7 @@ export function extractLockedTablesFromMarkdown(
 
     const subMatch = trimmed.match(/^#{3,6}\s+(.+)$/);
     if (subMatch) {
-      lastHeadingOrCaption = subMatch[1].trim();
+      lastHeadingOrCaption = subMatch[1].replace(/^\*\*|\*\*$/g, '').trim();
       proseLines.push(line);
       i++;
       continue;
@@ -325,6 +325,9 @@ const SUBCARD_HEADING_HINT_REGEX =
 const CHAPTER_HEADING_LINE_REGEX =
   /^(?:#{1,3}\s+|\*\*)?(Hoofdstuk\s+\d+)\s*[:\-–]\s*(.+?)(?:\*\*)?$/i;
 
+const DEEL_HEADING_LINE_REGEX =
+  /^(?:#{1,2}\s+)?(?:\*\*)?(Deel\s+\d+)\s*[:\-–]\s*(.+?)(?:\*\*)?$/i;
+
 function countChapterHeadingsOutsideCodeFences(lines: string[]): number {
   let inFence = false;
   let count = 0;
@@ -342,11 +345,29 @@ function countChapterHeadingsOutsideCodeFences(lines: string[]): number {
   return count;
 }
 
+function countDeelHeadingsOutsideCodeFences(lines: string[]): number {
+  let inFence = false;
+  let count = 0;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^(?:```|~~~)/.test(trimmed)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    if (DEEL_HEADING_LINE_REGEX.test(trimmed)) {
+      count++;
+    }
+  }
+  return count;
+}
+
 /**
  * Deterministically extracts a locked chapter & table skeleton BEFORE AI passes run.
  * Supports:
  * - Standard Markdown reports (# Title / ## Inleiding / ## 1.2 ... / ## Conclusie)
  * - Multi-chapter handbooks (Hoofdstuk 1: ... .. Hoofdstuk 6: ...)
+ * - Multi-part Deep Research dossiers (## Deel 1: ... + ### 1.1 ...)
  * - Raw Gemini Deep Research dossiers (bare `1: Standpunt`, wrapper banners, intro tables, `De Hoofdconclusie van Hoofdstuk X`)
  * Prevents internal sub-cards / infographics from promoting into chaotic top-level chapters
  * and locks all Markdown tables intact.
@@ -361,6 +382,8 @@ export function extractDocumentSkeleton(
   const lines = bodyMarkdown.replace(/\r\n/g, '\n').split('\n');
   const totalChapterHeadings = countChapterHeadingsOutsideCodeFences(lines);
   const treatHoofdstukAsSection = totalChapterHeadings >= 2;
+  const totalDeelHeadings = countDeelHeadingsOutsideCodeFences(lines);
+  const treatDeelAsStructure = totalDeelHeadings >= 2;
 
   let inferredTitle = '';
   let inferredChapter = '';
@@ -371,6 +394,8 @@ export function extractDocumentSkeleton(
     number: string;
     title: string;
     lines: string[];
+    isDeelContainer?: boolean;
+    deelLabel?: string;
   }
 
   const preambleLines: string[] = [];
@@ -383,6 +408,15 @@ export function extractDocumentSkeleton(
   const seenSectionNumbers = new Set<string>();
   let autoCounter = 1;
   let nestedPromotionsPrevented = 0;
+
+  const pushActiveSlot = () => {
+    if (!activeSlot) return;
+    if (activeSlot.isDeelContainer && activeSlot.lines.every((l) => !l.trim())) {
+      seenSectionNumbers.delete(activeSlot.number);
+      return;
+    }
+    slots.push(activeSlot);
+  };
 
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
     const line = lines[lineIdx];
@@ -417,7 +451,7 @@ export function extractDocumentSkeleton(
         const chapNumMatch = chapterLineMatch[1].match(/\d+/);
         const chapNum = chapNumMatch ? chapNumMatch[0] : String(autoCounter);
         const chapTitle = chapterLineMatch[2].replace(/^\*\*|\*\*$/g, '').trim();
-        if (activeSlot) slots.push(activeSlot);
+        pushActiveSlot();
         const numVal = Number(chapNum);
         highestTopChapter = Math.max(highestTopChapter, numVal);
         lastExplicitParts = [numVal];
@@ -430,6 +464,73 @@ export function extractDocumentSkeleton(
           lines: [],
         };
         continue;
+      }
+    }
+
+    // Detect "## Deel N: Titel" when document uses multi-part Deel structure
+    if (treatDeelAsStructure) {
+      const deelLineMatch = trimmed.match(DEEL_HEADING_LINE_REGEX);
+      if (deelLineMatch) {
+        const deelNumMatch = deelLineMatch[1].match(/\d+/);
+        const deelNum = deelNumMatch ? deelNumMatch[0] : String(autoCounter);
+        const deelTitle = deelLineMatch[2].replace(/^\*\*|\*\*$/g, '').trim();
+        const deelLabel = `${deelLineMatch[1].replace(/^\*\*|\*\*$/g, '').trim()}: ${deelTitle}`;
+        pushActiveSlot();
+        const numVal = Number(deelNum);
+        highestTopChapter = Math.max(highestTopChapter, numVal);
+        lastExplicitParts = [numVal];
+        seenSectionNumbers.add(deelNum);
+        autoCounter = Math.max(autoCounter, numVal + 1);
+        activeSlot = {
+          kind: 'section',
+          number: deelNum,
+          title: deelTitle,
+          lines: [],
+          isDeelContainer: true,
+          deelLabel,
+        };
+        continue;
+      }
+
+      // Promote ### N.x Subsections inside a multi-part Deel document into structured sections
+      const h3Match = line.match(/^###\s+(.+)$/);
+      if (h3Match) {
+        const cleanH3 = h3Match[1].trim().replace(/^\*\*|\*\*$/g, '').trim();
+        const subNumMatch = cleanH3.match(/^(\d+\.\d+(?:\.\d+)*)\\?[.:)]?\s+(.+)$/);
+        if (subNumMatch) {
+          const rawNum = subNumMatch[1].trim();
+          const rawTitle = subNumMatch[2].replace(/^\*\*|\*\*$/g, '').trim();
+          const parts = parseNumericVersionParts(rawNum);
+          const topNum = parts[0] ?? 0;
+
+          const isRegression =
+            activeSlot?.kind === 'section' &&
+            parts.length > 0 &&
+            (topNum < highestTopChapter ||
+              seenSectionNumbers.has(rawNum) ||
+              (lastExplicitParts !== null && compareNumberParts(parts, lastExplicitParts) <= 0));
+
+          if (!isRegression) {
+            const inheritedBanner =
+              activeSlot?.isDeelContainer &&
+              activeSlot.deelLabel &&
+              activeSlot.lines.every((l) => !l.trim())
+                ? activeSlot.deelLabel
+                : undefined;
+            pushActiveSlot();
+            highestTopChapter = Math.max(highestTopChapter, topNum);
+            lastExplicitParts = parts;
+            seenSectionNumbers.add(rawNum);
+            autoCounter = Math.max(autoCounter, topNum + 1);
+            activeSlot = {
+              kind: 'section',
+              number: rawNum,
+              title: rawTitle,
+              lines: inheritedBanner ? [`**${inheritedBanner}**`, ''] : [],
+            };
+            continue;
+          }
+        }
       }
     }
 
@@ -555,7 +656,7 @@ export function extractDocumentSkeleton(
 
       // Check intro or conclusion first
       if (INTRO_HEADING_REGEX.test(candidateHeading) && !slots.some((s) => s.kind === 'intro') && activeSlot?.kind !== 'section') {
-        if (activeSlot) slots.push(activeSlot);
+        pushActiveSlot();
         activeSlot = {
           kind: 'intro',
           number: '',
@@ -566,7 +667,7 @@ export function extractDocumentSkeleton(
       }
 
       if (CONCLUSION_HEADING_REGEX.test(candidateHeading)) {
-        if (activeSlot) slots.push(activeSlot);
+        pushActiveSlot();
         activeSlot = {
           kind: 'conclusion',
           number: '',
@@ -597,7 +698,7 @@ export function extractDocumentSkeleton(
           continue;
         }
 
-        if (activeSlot) slots.push(activeSlot);
+        pushActiveSlot();
         highestTopChapter = Math.max(highestTopChapter, topNum);
         lastExplicitParts = parts;
         seenSectionNumbers.add(rawNum);
@@ -625,13 +726,17 @@ export function extractDocumentSkeleton(
       }
 
       // Unnumbered ## heading
-      if (activeSlot?.kind === 'section' && SUBCARD_HEADING_HINT_REGEX.test(candidateHeading)) {
+      if (
+        activeSlot?.kind === 'section' &&
+        SUBCARD_HEADING_HINT_REGEX.test(candidateHeading) &&
+        !(treatDeelAsStructure && DEEL_HEADING_LINE_REGEX.test(candidateHeading))
+      ) {
         activeSlot.lines.push(`### ${candidateHeading}`);
         nestedPromotionsPrevented++;
         continue;
       }
 
-      if (activeSlot) slots.push(activeSlot);
+      pushActiveSlot();
       const assignedNum = String(autoCounter);
       highestTopChapter = Math.max(highestTopChapter, autoCounter);
       lastExplicitParts = [autoCounter];
@@ -663,9 +768,7 @@ export function extractDocumentSkeleton(
     }
   }
 
-  if (activeSlot) {
-    slots.push(activeSlot);
-  }
+  pushActiveSlot();
 
   // Extract optional subtitle line from preamble if short non-prose metadata
   const nonEmptyPreamble: string[] = [];

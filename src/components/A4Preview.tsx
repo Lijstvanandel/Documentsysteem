@@ -73,6 +73,34 @@ function ProseParagraphList({
           );
         }
 
+        const imageMatch = trimmed.match(
+          /^!\[([^\]]*)\]\((data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+)\)$/i,
+        );
+        if (imageMatch) {
+          const altText = imageMatch[1].trim();
+          return (
+            <figure key={idx} className="avoid-break my-2.5 text-center clear-both">
+              <img
+                src={imageMatch[2]}
+                alt={altText || 'Illustratie bij onderzoeksrapport'}
+                className="block max-w-full max-h-[125mm] w-auto h-auto mx-auto rounded-xs border border-[#E2E8F0] object-contain"
+              />
+              {altText ? (
+                <figcaption className="mt-1 text-[10.5px] text-slate-500">
+                  {altText}
+                </figcaption>
+              ) : null}
+            </figure>
+          );
+        }
+
+        if (
+          /^!\[[^\]]*\]\(data:image\//i.test(trimmed) ||
+          /^data:image\/[a-z0-9.+-]+;base64,/i.test(trimmed)
+        ) {
+          return null;
+        }
+
         const boldHeadingMatch = trimmed.match(/^\*\*([^*]{2,140})\*\*$/);
         if (boldHeadingMatch && !boldHeadingMatch[1].trim().endsWith('.')) {
           return (

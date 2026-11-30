@@ -263,3 +263,45 @@ Tekst over startersleningen.
   assert.equal(skel.bibliography[0], 'RIGO (2025). Woningmarktonderzoek.');
 });
 
+test('extractDocumentSkeleton promotes ### N.x subsections under ## Deel N containers and strips bold markers from table captions', () => {
+  const md = `# **Hittestress en verkoeling**
+
+Inleidende tekst over hittestress.
+
+## **Deel 1: Fysieke analyse & kwetsbaarheid**
+
+### **1.1\\. Hittekaarten en indicatoren**
+Tekst 1.1.
+
+### **1.2\\. Kwetsbare doelgroepen**
+Tekst 1.2.
+
+## **Deel 2: Maatregelen en beleid**
+
+### **2.1\\. Schaduwmaatregelen**
+Tekst 2.1.
+
+**Tabel 1: Overzicht schaduwmaatregelen**
+| Maatregel | Effect |
+| :--- | :--- |
+| Bomenplan | -4 °C |
+
+## **Deel 4: Directe handvatten voor de raad**
+1. **Quick win 1:** Plaats zonnedoeken.
+
+#### **Geciteerd werk**
+1. KNMI (2025). Klimaatscenario.`;
+
+  const skel = extractDocumentSkeleton(md);
+  assert.deepEqual(
+    skel.sections.map((s) => s.number),
+    ['1.1', '1.2', '2.1', '4'],
+  );
+  assert.ok(skel.sections[0].rawMarkdown.includes('**Deel 1: Fysieke analyse & kwetsbaarheid**'));
+  assert.ok(!skel.sections[1].rawMarkdown.includes('**Deel 1:'));
+  assert.ok(skel.sections[2].rawMarkdown.includes('**Deel 2: Maatregelen en beleid**'));
+  assert.equal(skel.sections[2].lockedTables.length, 1);
+  assert.equal(skel.sections[2].lockedTables[0].caption, 'Tabel 1: Overzicht schaduwmaatregelen');
+  assert.equal(skel.sections[3].title, 'Directe handvatten voor de raad');
+});
+

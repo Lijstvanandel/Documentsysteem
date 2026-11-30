@@ -266,5 +266,86 @@ test('end-to-end Beleidsopties Jongerenhuisvesting Google Docs Markdown renders 
   assert.equal(integrity.missingNumbers.length, 0, `Missing numbers: ${JSON.stringify(integrity.missingNumbers)}`);
 });
 
+test('end-to-end Hittestress en Verkoeling Steenwijkerland renders Deel sections, 3 PNG images, fenced JS/GeoJSON code, 3-digit footnotes, and 195 sources cleanly', () => {
+  const fixturePath = path.resolve(
+    process.cwd(),
+    'public/assets/aistudio/Hittestress_en_Verkoeling_Steenwijkerland_fdc91046.md',
+  );
+  const rawMd = fs.readFileSync(fixturePath, 'utf8');
+  const report = parseMarkdownLocally(rawMd);
+  const integrity = verifyReportIntegrity(rawMd, report);
+
+  // 1. Sections ['1.1','1.2','2.1','2.2','2.3','3.1','3.2','4']
+  assert.deepEqual(
+    report.items.map((i) => i.number),
+    ['1.1', '1.2', '2.1', '2.2', '2.3', '3.1', '3.2', '4'],
+  );
+
+  // 2. All 3 embedded PNG reference images resolved cleanly with zero leaked [imageN] or <data:image
+  const allProseParagraphs = [
+    ...report.introduction.paragraphs,
+    ...report.items.flatMap((i) => i.proseParagraphs),
+    ...report.conclusion.paragraphs,
+  ];
+  const imageParagraphs = allProseParagraphs.filter((p) =>
+    /^!\[[^\]]*\]\(data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+\)$/i.test(p.trim()),
+  );
+  assert.equal(imageParagraphs.length, 3, `Expected 3 inline data:image paragraphs, got ${imageParagraphs.length}`);
+
+  const serialized = JSON.stringify(report);
+  assert.ok(!serialized.includes('[image1]'));
+  assert.ok(!serialized.includes('[image2]'));
+  assert.ok(!serialized.includes('[image3]'));
+  assert.ok(!serialized.includes('<data:image'));
+
+  // 3. Zero leaked Markdown pipe-table rows inside proseParagraphs
+  const leakedTableLine = allProseParagraphs.find((p) =>
+    p
+      .split('\n')
+      .some((line) => /^\|(?:\s*:?-{2,}:?\s*\|)+/.test(line.trim()) || /^\|[^|]+\|[^|]+\|/.test(line.trim())),
+  );
+  assert.equal(leakedTableLine, undefined, `Leaked pipe table line in prose: ${leakedTableLine}`);
+
+  // 4. Fenced JS (in 3.1) & GeoJSON (in 3.2) code blocks preserved with straight quotes
+  const sec31 = report.items.find((i) => i.number === '3.1');
+  const sec32 = report.items.find((i) => i.number === '3.2');
+  assert.ok(sec31, 'Section 3.1 should exist');
+  assert.ok(sec32, 'Section 3.2 should exist');
+  const jsFence = sec31.proseParagraphs.find((p) => p.startsWith('```javascript'));
+  const jsonFence = sec32.proseParagraphs.find((p) => p.startsWith('```json'));
+  assert.ok(jsFence, 'Expected fenced javascript block in section 3.1');
+  assert.ok(jsonFence, 'Expected fenced json block in section 3.2');
+  assert.ok(jsFence.includes("'https://") && !jsFence.includes('“') && !jsFence.includes('’'));
+  assert.ok(jsonFence.includes('"FeatureCollection"') && !jsonFence.includes('“'));
+
+  // 5. Deel 4 Top 5 quick wins (< 1 jaar unescaped) & 3 concrete haakjes (Motie "Lokaal Hitteplan..." kept as numbered clause, NOT hijacked as quote)
+  const sec4 = report.items.find((i) => i.number === '4');
+  assert.ok(sec4, 'Section 4 should exist');
+  assert.ok(
+    sec4.proseParagraphs.some((p) => p.includes('Lokaal Hitteplan') && /^\d\.\s+\*\*/.test(p.trim())),
+    'Expected Motie "Lokaal Hitteplan..." as numbered clause in section 4 prose',
+  );
+  assert.ok(
+    !sec4.evidenceQuotes.some((eq) => eq.quote.includes('Lokaal Hitteplan')),
+    'Motie "Lokaal Hitteplan..." must not be hijacked into evidenceQuotes',
+  );
+  assert.ok(!serialized.includes('\\<') && !serialized.includes('\\>'));
+
+  // 6. 3-digit footnotes stripped while preserving WGS84 and AHN4
+  for (const leakedChip of ['°C31', 'Huisly.nl4', '65+37', 'GetCapabilities26', '2009**193', '77 ha123', 'waarde"*105']) {
+    assert.ok(!serialized.includes(leakedChip), `Leaked footnote token in output: ${leakedChip}`);
+  }
+  assert.ok(serialized.includes('WGS84'));
+  assert.ok(serialized.includes('AHN4'));
+
+  // 7. All 195 bibliography entries extracted and integrity check reports 0 missing numbers
+  assert.equal(report.bibliography.length, 195);
+  assert.equal(
+    integrity.missingNumbers.length,
+    0,
+    `Missing numbers in integrity check: ${JSON.stringify(integrity.missingNumbers)}`,
+  );
+});
+
 
 

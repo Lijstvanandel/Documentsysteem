@@ -10,6 +10,8 @@ import {
   mergePass1Chunks,
   normalizeTypography,
   parseInlineFormattingSegments,
+  protectDataImagesForLlm,
+  restoreDataImagesInReport,
   runWithConcurrency,
   splitMarkdownIntoChunks,
   stripBibliographyForLlmPass,
@@ -17,7 +19,7 @@ import {
   withRetry,
   withTimeout,
 } from './editorialPipeline';
-import { normalizeReportData } from './reportHelpers';
+import { normalizeReportData, renderProseParagraphHtml } from './reportHelpers';
 
 test('normalizeTypography converts straight quotes and double hyphens cleanly', () => {
   assert.equal(
@@ -576,5 +578,106 @@ test('cleanDeepResearchArtifacts unwraps Google Docs escapes, URL labels, and gl
   assert.ok(!/^1\.\s/.test(refs[0]));
   assert.ok(!refs[1].startsWith('>'));
   assert.ok(refs[1].includes('https://zoek.officielebekendmakingen.nl/doc?x=1&regioncode=3'));
+});
+
+test('cleanDeepResearchArtifacts strips 3-digit Docs footnotes, resolves [imageN] definitions, and fences standalone JS/JSON code blocks with straight quotes', () => {
+  const sampleBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  const raw = [
+    '# **Hittestress Analyse**',
+    '![][image1]',
+    '',
+    'Bij \\> 41 °C31 stijgt sterfte bij 65+37 in 77 ha123 gebied op Huisly.nl4 via GetCapabilities26 (WGS84 en AHN4).',
+    'In 2009**193 en *binnenstad*150 of waarde"*105 in (2026\\)81 bij \\< 1 jaar.',
+    '',
+    'JavaScript  ',
+    'const wms \\= "https\\://service.pdok.nl/wms";  ',
+    'function loadLayer() \\{  ',
+    '  return \\{ id: "ahn4\\_heat" \\};  ',
+    '\\}  ',
+    '',
+    'JSON  ',
+    '\\{  ',
+    '  "type": "FeatureCollection",  ',
+    '  "features": []  ',
+    '\\}  ',
+    '',
+    '#### **Geciteerd werk**',
+    '> 1. Eerste bron https://example.org/1',
+    '> 195. Laatste bron https://example.org/195',
+    '',
+    `[image1]: <data:image/png;base64,${sampleBase64}>`,
+  ].join('\n');
+
+  const cleaned = normalizeTypography(cleanDeepResearchArtifacts(raw));
+  assert.ok(cleaned.includes(`![](data:image/png;base64,${sampleBase64})`));
+  assert.ok(!cleaned.includes('[image1]:'));
+  assert.ok(!cleaned.includes('<data:image/'));
+  assert.ok(cleaned.includes('Bij > 41 °C stijgt sterfte bij 65+ in 77 ha gebied op Huisly.nl via GetCapabilities (WGS84 en AHN4).'));
+  assert.ok(cleaned.includes('In 2009** en *binnenstad* of waarde"*') || cleaned.includes('In 2009** en *binnenstad* of waarde”*'));
+  assert.ok(cleaned.includes('(2026) bij < 1 jaar.'));
+  assert.ok(!cleaned.includes('°C31'));
+  assert.ok(!cleaned.includes('65+37'));
+  assert.ok(!cleaned.includes('77 ha123'));
+  assert.ok(!cleaned.includes('Huisly.nl4'));
+  assert.ok(!cleaned.includes('GetCapabilities26'));
+  assert.ok(!cleaned.includes('2009**193'));
+  assert.ok(!cleaned.includes('waarde"*105'));
+
+  assert.ok(cleaned.includes('```javascript\nconst wms = "https://service.pdok.nl/wms";'));
+  assert.ok(cleaned.includes('return { id: "ahn4_heat" };'));
+  assert.ok(cleaned.includes('```json\n{\n  "type": "FeatureCollection"'));
+});
+
+test('protectDataImagesForLlm and restoreDataImagesInReport preserve images even if LLM omits a placeholder', () => {
+  const dataUri1 = 'data:image/png;base64,AAAA1111';
+  const dataUri2 = 'data:image/png;base64,BBBB2222';
+  const source = [
+    '# Rapport',
+    `![Kaart 1](${dataUri1})`,
+    '## 1. Kern',
+    `![Kaart 2](${dataUri2})`,
+    'Tekst.',
+  ].join('\n');
+
+  const protectedPayload = protectDataImagesForLlm(source);
+  assert.equal(protectedPayload.imageMap.size, 2);
+  assert.ok(protectedPayload.masked.includes('[[OS_IMG_1]]'));
+  assert.ok(protectedPayload.masked.includes('[[OS_IMG_2]]'));
+  assert.ok(!protectedPayload.masked.includes('base64,'));
+
+  const mockReport = normalizeReportData({
+    introduction: { title: 'Inleiding', subtitle: '', paragraphs: ['[[OS_IMG_1]]'] },
+    items: [
+      {
+        number: '1',
+        title: 'Kern',
+        proseParagraphs: ['Tekst zonder placeholder.'],
+      },
+    ],
+    conclusion: { title: 'Conclusie', paragraphs: [] },
+    bibliography: [],
+  });
+
+  const restored = restoreDataImagesInReport(mockReport, protectedPayload.imageMap, {
+    introductionMarkdown: '[[OS_IMG_1]]',
+    sectionMarkdowns: ['[[OS_IMG_2]]\nTekst.'],
+  });
+  assert.equal(restored.introduction.paragraphs[0], `![Kaart 1](${dataUri1})`);
+  assert.ok(restored.items[0].proseParagraphs.includes(`![Kaart 2](${dataUri2})`));
+});
+
+test('renderProseParagraphHtml renders fenced code blocks, inline images, bold subheadings, and numbered clauses identically to A4Preview', () => {
+  const codeHtml = renderProseParagraphHtml('```json\n{"type": "Feature"}\n```');
+  assert.ok(codeHtml.startsWith('<pre class="os-code-block"><code>'));
+  assert.ok(codeHtml.includes('&quot;type&quot;: &quot;Feature&quot;'));
+
+  const imgHtml = renderProseParagraphHtml('![Kaart](data:image/png;base64,AAAA)');
+  assert.ok(imgHtml.includes('<figure class="os-figure-image"><img src="data:image/png;base64,AAAA" alt="Kaart" /><figcaption>Kaart</figcaption></figure>'));
+
+  assert.equal(renderProseParagraphHtml('data:image/png;base64,TRUNCATED'), '');
+  assert.equal(renderProseParagraphHtml('**Subkop zonder punt**'), '<h4>Subkop zonder punt</h4>');
+  const clauseHtml = renderProseParagraphHtml('1. **Motie:** Voer onderzoek uit.');
+  assert.ok(clauseHtml.includes('class="os-numbered-clause"'));
+  assert.ok(clauseHtml.includes('<span class="os-clause-num">1.</span>'));
 });
 

@@ -156,6 +156,7 @@ export function repairBannerHeaderTable<
 
 export function normalizeForSourceMatch(input: string): string {
   return input
+    .replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, ' ')
     .toLowerCase()
     .replace(/[“”„"‘’'`]/g, ' ')
     .replace(/[—–\-/]+/g, ' ')
@@ -272,10 +273,15 @@ export function evaluateEvidenceQuoteGrounding(
   const apaAlphaChars = (apa.match(/[a-zA-ZÀ-ÿ]/g) ?? []).length;
   const hasUrl = /https?:\/\//i.test(apa);
 
+  const isPrepositionalParenthetical =
+    !hasUrl &&
+    /^(?:bij|in|op|voor|onder|met|uit|tijdens|inclusief|excl\.?|zie|naar|vanaf|rond)\s+/i.test(apa);
+
   if (
     !apa ||
     apa.length < 4 ||
     isPureFootnoteRef ||
+    isPrepositionalParenthetical ||
     (!hasUrl && apaAlphaChars < 4) ||
     SYNTHETIC_SOURCE_REGEX.test(apa)
   ) {

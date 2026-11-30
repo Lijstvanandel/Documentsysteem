@@ -65,6 +65,54 @@ export function renderFormattedHtml(input: string): string {
     .join('');
 }
 
+function stripFencedCodeDelimitersHtml(rawBlock: string): string {
+  const lines = rawBlock.replace(/\r\n/g, '\n').split('\n');
+  if (lines.length > 0 && /^(?:```|~~~)/.test(lines[0].trim())) {
+    lines.shift();
+  }
+  if (lines.length > 0 && /^(?:```|~~~)\s*$/.test(lines[lines.length - 1].trim())) {
+    lines.pop();
+  }
+  return lines.join('\n');
+}
+
+export function renderProseParagraphHtml(paragraph: string): string {
+  const trimmed = paragraph.trim();
+  if (!trimmed) return '';
+
+  if (/^(?:```|~~~)/.test(trimmed)) {
+    return `<pre class="os-code-block"><code>${escapeHtml(stripFencedCodeDelimitersHtml(paragraph))}</code></pre>`;
+  }
+
+  const imageMatch = trimmed.match(
+    /^!\[([^\]]*)\]\((data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+)\)$/i,
+  );
+  if (imageMatch) {
+    const altText = imageMatch[1].trim();
+    const captionHtml = altText ? `<figcaption>${escapeHtml(altText)}</figcaption>` : '';
+    return `<figure class="os-figure-image"><img src="${escapeHtml(imageMatch[2])}" alt="${escapeHtml(altText || 'Illustratie bij onderzoeksrapport')}" />${captionHtml}</figure>`;
+  }
+
+  if (
+    /^!\[[^\]]*\]\(data:image\//i.test(trimmed) ||
+    /^data:image\/[a-z0-9.+-]+;base64,/i.test(trimmed)
+  ) {
+    return '';
+  }
+
+  const boldHeadingMatch = trimmed.match(/^\*\*([^*]{2,140})\*\*$/);
+  if (boldHeadingMatch && !boldHeadingMatch[1].trim().endsWith('.')) {
+    return `<h4>${escapeHtml(boldHeadingMatch[1].trim())}</h4>`;
+  }
+
+  const numberedClauseMatch = trimmed.match(/^(\d{1,2})\.\s+([\s\S]+)$/);
+  if (numberedClauseMatch) {
+    return `<div class="os-numbered-clause"><span class="os-clause-num">${escapeHtml(numberedClauseMatch[1])}.</span><div>${renderFormattedHtml(numberedClauseMatch[2])}</div></div>`;
+  }
+
+  return `<p>${renderFormattedHtml(paragraph)}</p>`;
+}
+
 function asString(value: unknown, fallback = ''): string {
   return typeof value === 'string' ? value : fallback;
 }
@@ -1115,7 +1163,7 @@ export function generateStandaloneWebHtml(report: ReportData): string {
       const proseHtml =
         item.proseParagraphs.length > 0
           ? `<div class="os-prose">
-      ${item.proseParagraphs.map((p) => `<p>${renderFormattedHtml(p)}</p>`).join('\n      ')}
+      ${item.proseParagraphs.map((p) => renderProseParagraphHtml(p)).filter(Boolean).join('\n      ')}
     </div>`
           : '';
 
@@ -1509,6 +1557,61 @@ export function generateStandaloneWebHtml(report: ReportData): string {
       color: var(--os-muted);
     }
     .os-muted { color: var(--os-muted); }
+    .os-prose h4 {
+      margin: 1.15rem 0 0.4rem;
+      font-size: 1.02rem;
+      color: var(--os-green);
+    }
+    .os-code-block {
+      font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.78rem;
+      line-height: 1.42;
+      background: var(--os-slate);
+      border: 1px solid var(--os-border);
+      border-left: 4px solid var(--os-green);
+      padding: 0.85rem 1rem;
+      margin: 1rem 0;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      color: #0F172A;
+      overflow-x: auto;
+    }
+    .os-figure-image {
+      margin: 1.25rem 0;
+      text-align: center;
+    }
+    .os-figure-image img {
+      display: block;
+      max-width: 100%;
+      max-height: 520px;
+      width: auto;
+      height: auto;
+      margin: 0 auto;
+      border: 1px solid var(--os-border);
+      border-radius: 3px;
+    }
+    .os-figure-image figcaption {
+      margin-top: 0.4rem;
+      font-family: 'Plus Jakarta Sans', sans-serif;
+      font-size: 0.82rem;
+      color: var(--os-muted);
+    }
+    .os-numbered-clause {
+      display: flex;
+      align-items: baseline;
+      gap: 0.65rem;
+      padding-left: 0.85rem;
+      border-left: 3px solid rgba(234, 179, 8, 0.8);
+      margin: 0.75rem 0;
+    }
+    .os-clause-num {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.85rem;
+      font-weight: 700;
+      color: var(--os-green);
+      font-variant-numeric: tabular-nums;
+      flex-shrink: 0;
+    }
   </style>
 </head>
 <body>
@@ -1530,7 +1633,7 @@ export function generateStandaloneWebHtml(report: ReportData): string {
       ${report.introduction.subtitle ? `<p class="os-subtitle">${escapeHtml(report.introduction.subtitle)}</p>` : ''}
       ${prioritiesHtml}
       <div class="os-prose">
-        ${report.introduction.paragraphs.map((p) => `<p>${renderFormattedHtml(p)}</p>`).join('\n        ')}
+        ${report.introduction.paragraphs.map((p) => renderProseParagraphHtml(p)).filter(Boolean).join('\n        ')}
       </div>
       ${introBulletsHtml}
       ${introTablesHtml}
@@ -1548,7 +1651,7 @@ export function generateStandaloneWebHtml(report: ReportData): string {
     ${showConclusion ? `<section id="conclusie" class="os-conclusion">
       <h2>${escapeHtml(report.conclusion.title)}</h2>
       <div class="os-prose">
-        ${report.conclusion.paragraphs.map((p) => `<p>${renderFormattedHtml(p)}</p>`).join('\n        ')}
+        ${report.conclusion.paragraphs.map((p) => renderProseParagraphHtml(p)).filter(Boolean).join('\n        ')}
       </div>
       ${conclusionBulletsHtml}
       ${conclusionTablesHtml}

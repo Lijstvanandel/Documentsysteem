@@ -29,12 +29,22 @@ export const AI_CLICHE_BLACKLIST: readonly string[] = [
   'de vraag is niet of maar hoe',
 ];
 
+const DATA_IMAGE_URI_REGEX = /data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi;
+const MARKDOWN_DATA_IMAGE_REGEX = /!\[([^\]]*)\]\((data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+)\)/gi;
+
+export function stripDataImageUris(text: string): string {
+  if (!text) return text;
+  return text
+    .replace(MARKDOWN_DATA_IMAGE_REGEX, (_m, alt: string) => (alt.trim() ? ` ${alt.trim()} ` : ' '))
+    .replace(DATA_IMAGE_URI_REGEX, ' ');
+}
+
 function mapOutsideUrls(input: string, transform: (segment: string) => string): string {
-  const urlRegex = /https?:\/\/[^\s<>"')\]]+/gi;
+  const urlOrDataRegex = /(?:https?:\/\/[^\s<>"')\]]+|data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+)/gi;
   let result = '';
   let cursor = 0;
   let match: RegExpExecArray | null;
-  while ((match = urlRegex.exec(input)) !== null) {
+  while ((match = urlOrDataRegex.exec(input)) !== null) {
     if (match.index > cursor) {
       result += transform(input.slice(cursor, match.index));
     }
@@ -121,6 +131,15 @@ const KNOWN_TECH_ALPHANUMERIC_STEMS = new Set([
   'tls',
   'ipv',
   'win',
+  'wgs',
+  'ahn',
+  'epsg',
+  'imgeo',
+  'geojson',
+  'wms',
+  'wmts',
+  'wfs',
+  'esri',
   'v',
   'k',
   'd',
@@ -148,7 +167,200 @@ const SAFE_SHORT_DUTCH_WORDS_WITH_FOOTNOTE = new Set([
   'te',
   'me',
   'ze',
+  'ha',
 ]);
+
+function resolveAndStripReferenceImages(input: string): string {
+  if (!input) return input;
+  const lines = input.split('\n');
+  const imageDefs = new Map<string, string>();
+  const keptLines: string[] = [];
+  let inFence = false;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^(?:```|~~~)/.test(trimmed)) {
+      inFence = !inFence;
+      keptLines.push(line);
+      continue;
+    }
+    if (!inFence) {
+      const defMatch = line.match(
+        /^\s*\[([a-zA-Z0-9_-]+)\]:\s*<?(data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+?)>?\s*$/i,
+      );
+      if (defMatch) {
+        const key = defMatch[1].trim().toLowerCase();
+        const cleanUri = defMatch[2].replace(/\s+/g, '');
+        if (cleanUri.length > 32) {
+          imageDefs.set(key, cleanUri);
+        }
+        continue;
+      }
+    }
+    keptLines.push(line);
+  }
+
+  return mapOutsideCodeFences(keptLines.join('\n'), (chunk) =>
+    chunk
+      .replace(/!\[([^\]]*)\]\[([a-zA-Z0-9_-]+)\]/g, (_m, alt: string, id: string) => {
+        const resolved = imageDefs.get(id.trim().toLowerCase());
+        return resolved ? `![${alt}](${resolved})` : '';
+      })
+      .replace(/^[ \t]+(?=!\[[^\]]*\]\(data:image\/)/gm, '')
+      .replace(/(!\[[^\]]*\]\(data:image\/[^)]+\))[ \t]+$/gm, '$1'),
+  );
+}
+
+const CODE_LANG_LINE_REGEX =
+  /^(?:\*\*)?(JavaScript|TypeScript|JSON|GeoJSON|SQL|Python|HTML|CSS|Bash|Shell|YAML|XML)(?:\*\*)?\s*$/i;
+const CODE_START_HINT_REGEX =
+  /^(?:\{|\[|\/\/|\/\*|const\s+|let\s+|var\s+|function\s+|async\s+|import\s+|export\s+|class\s+|CREATE\s+|SELECT\s+|"[^"]+"\s*:|<[a-zA-Z!])/;
+
+function unescapeDocsCodeLine(rawLine: string): string {
+  const withoutTrailingPad = rawLine.replace(/[ \t]+$/, '');
+  return withoutTrailingPad.replace(/\\([.\\&()!+_\[\]:\-/#*=<>{}|?`~$])/g, '$1');
+}
+
+function updateCodeBraceDepth(line: string, currentDepth: number): number {
+  let depth = currentDepth;
+  let quote: '"' | "'" | '`' | null = null;
+  let escaped = false;
+  for (let idx = 0; idx < line.length; idx++) {
+    const ch = line[idx];
+    const next = idx + 1 < line.length ? line[idx + 1] : '';
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (!quote && ch === '/' && next === '/') {
+      break;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '{' || ch === '[') depth++;
+    else if (ch === '}' || ch === ']') depth = Math.max(0, depth - 1);
+  }
+  return depth;
+}
+
+function wrapUnfencedDocsCodeBlocks(input: string): string {
+  if (!input) return input;
+  const lines = input.split('\n');
+  const out: string[] = [];
+  let inExistingFence = false;
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (/^(?:```|~~~)/.test(trimmed)) {
+      inExistingFence = !inExistingFence;
+      out.push(line);
+      i++;
+      continue;
+    }
+
+    if (inExistingFence) {
+      out.push(line);
+      i++;
+      continue;
+    }
+
+    const langMatch = trimmed.match(CODE_LANG_LINE_REGEX);
+    if (langMatch) {
+      let nextIdx = i + 1;
+      while (nextIdx < lines.length && !lines[nextIdx].trim()) {
+        nextIdx++;
+      }
+      if (nextIdx < lines.length) {
+        const peekClean = unescapeDocsCodeLine(lines[nextIdx]).trim();
+        if (CODE_START_HINT_REGEX.test(peekClean)) {
+          const rawLang = langMatch[1].toLowerCase();
+          const fenceLang = rawLang === 'geojson' ? 'json' : rawLang;
+          const isJsonLike = fenceLang === 'json';
+          const codeLines: string[] = [];
+          let depth = 0;
+          let j = nextIdx;
+
+          while (j < lines.length) {
+            const candidateRaw = lines[j];
+            const candidateTrimmed = candidateRaw.trim();
+
+            if (/^(?:```|~~~)/.test(candidateTrimmed)) {
+              break;
+            }
+            if (/^#{1,6}\s+\S/.test(candidateTrimmed) || /^\s*\|.*\|\s*$/.test(candidateTrimmed)) {
+              break;
+            }
+            if (CODE_LANG_LINE_REGEX.test(candidateTrimmed)) {
+              break;
+            }
+
+            if (!candidateTrimmed) {
+              let lookIdx = j + 1;
+              while (lookIdx < lines.length && !lines[lookIdx].trim()) {
+                lookIdx++;
+              }
+              if (lookIdx >= lines.length) {
+                break;
+              }
+              const lookClean = unescapeDocsCodeLine(lines[lookIdx]).trim();
+              if (/^#{1,6}\s+\S/.test(lookClean) || CODE_LANG_LINE_REGEX.test(lookClean)) {
+                break;
+              }
+              if (depth <= 0) {
+                const looksLikeContinuation = isJsonLike
+                  ? /^(?:\{|\[|\]|\}|"[^"]+"\s*:)/.test(lookClean)
+                  : /^(?:\/\/|\/\*|const\s+|let\s+|var\s+|function\s+|async\s+|import\s+|export\s+|class\s+|if\s*\(|for\s*\(|while\s*\(|return\b|[A-Za-z_$][\w$]*\.[A-Za-z_$]|\)|\}|\])/.test(
+                      lookClean,
+                    );
+                if (!looksLikeContinuation) {
+                  break;
+                }
+              }
+              codeLines.push('');
+              j++;
+              continue;
+            }
+
+            const cleanedCodeLine = unescapeDocsCodeLine(candidateRaw);
+            codeLines.push(cleanedCodeLine);
+            depth = updateCodeBraceDepth(cleanedCodeLine, depth);
+            j++;
+          }
+
+          while (codeLines.length > 0 && !codeLines[codeLines.length - 1].trim()) {
+            codeLines.pop();
+          }
+
+          if (codeLines.length > 0) {
+            out.push(`\`\`\`${fenceLang}`);
+            out.push(...codeLines);
+            out.push('```');
+            i = j;
+            continue;
+          }
+        }
+      }
+    }
+
+    out.push(line);
+    i++;
+  }
+
+  return out.join('\n');
+}
 
 function unwrapGoogleDocsMarkdownLinks(line: string): string {
   // 1. Unwrap Docs URL links like `[https\://example.org/a](https://example.org/a)` keeping the clean URL in parens
@@ -167,7 +379,7 @@ function unwrapGoogleDocsMarkdownLinks(line: string): string {
 }
 
 function unescapeGoogleDocsPunctuation(segment: string, isPipeTableLine = false): string {
-  let s = segment.replace(/\\([.\\&()!+_\[\]:\-/#])/g, '$1');
+  let s = segment.replace(/\\([.\\&()!+_\[\]:\-/#<>])/g, '$1');
   if (!isPipeTableLine) {
     s = s.replace(/\\\|/g, '|');
   }
@@ -184,58 +396,81 @@ function stripGoogleDocsPlainFootnoteDigits(
     const n = Number(nStr);
     return Number.isInteger(n) && n >= 1 && n <= maxAllowed;
   };
+  const areValidBibList = (rawList: string) =>
+    rawList
+      .split(',')
+      .map((part) => part.trim())
+      .filter(Boolean)
+      .every(isValidBibNum);
 
   let s = segment;
 
   // Existing punctuation-glued footnote chips + Unicode superscripts
   s = s
     .replace(
-      /([^\d\s]|(?:19|20)\d{2})\.(?:[1-9]\d?(?:\s*,\s*[1-9]\d?)*)(?=\s*$|\s+[A-ZÀ-ÖØ-Þ"”’)]|[A-ZÀ-ÖØ-Þ"”’)])/g,
-      '$1.',
+      /([^\d\s]|(?:19|20)\d{2})\.([1-9]\d{0,2}(?:\s*,\s*[1-9]\d{0,2})*)(?=\s*$|\s+[A-ZÀ-ÖØ-Þ"”’)]|[A-ZÀ-ÖØ-Þ"”’)])/g,
+      (m, pre: string, nums: string) => (areValidBibList(nums) ? `${pre}.` : m),
     )
-    .replace(/([!?…”")\]])(?:[1-9]\d?(?:\s*,\s*[1-9]\d?)*)(?=\s|$|[.,;:])/g, '$1')
-    .replace(/([.!?…”")\]])\s+[1-9]\d?(?=\s*$)/g, '$1')
+    .replace(/([!?…”")\]])([1-9]\d{0,2}(?:\s*,\s*[1-9]\d{0,2})*)(?=\s|$|[.,;:])/g, (m, pre: string, nums: string) =>
+      areValidBibList(nums) ? pre : m,
+    )
+    .replace(/([.!?…”")\]])\s+([1-9]\d{0,2})(?=\s*$)/g, (m, pre: string, num: string) =>
+      isValidBibNum(num) ? pre : m,
+    )
     .replace(/([.,;:!?…”")\]])\s*[¹²³⁴⁵⁶⁷⁸⁹⁰]+(?:\s*[,;\-–]\s*[¹²³⁴⁵⁶⁷⁸⁹⁰]+)*/g, '$1')
     .replace(/(?<=\S)[¹⁴⁵⁶⁷⁸⁹⁰]+(?:\s*[,;\-–]\s*[¹⁴⁵⁶⁷⁸⁹⁰]+)*(?=\s|$|[.,;:!?)”"])/g, '')
     .replace(/\s+[¹²³⁴⁵⁶⁷⁸⁹⁰]+(?:\s*[,;\-–]\s*[¹²³⁴⁵⁶⁷⁸⁹⁰]+)*(?=\s*$)/g, '');
 
-  // Closing italic/bold markers or words inside parens followed immediately by footnote digits: `*De Woningzoeker*37;`, `**355.000**1.`
+  // Closing italic/bold markers, years with bold/italic, or numeric bolds followed immediately by footnote digits
   s = s
-    .replace(/([a-zA-ZÀ-ÿ)][*_]{1,2})([1-9]\d?)(?=[.,;:!?)\]\s"”’]|$)/g, (m, pre: string, num: string) =>
+    .replace(/([a-zA-ZÀ-ÿ)"”’][*_]{1,2})([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/g, (m, pre: string, num: string) =>
       isValidBibNum(num) ? pre : m,
     )
-    .replace(/(\*\*\d[\d.,]*\*\*)([1-9]\d?)(?=[.,;:!?)\]\s"”’]|$)/g, (m, pre: string, num: string) =>
+    .replace(/((?:19\d{2}|20[0-4]\d)[*_]{1,2})([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/g, (m, pre: string, num: string) =>
+      isValidBibNum(num) ? pre : m,
+    )
+    .replace(/(\*\*\d[\d.,]*\*\*)([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/g, (m, pre: string, num: string) =>
       isValidBibNum(num) ? pre : m,
     );
 
-  // Percentage or Euro thousand-grouped amount followed directly by footnote digits (`€ 325.0001`, `59,9%5`)
+  // Temperature (°C), 65+/75+, Dutch/common web domains, Percentage, Euro thousand-grouped amount, Natura 2000
   s = s
-    .replace(/(€\s*\d{1,3}(?:\.\d{3})+)([1-9]\d?)(?=[.,;:!?)\]\s"”’]|$)/g, (m, euro: string, num: string) =>
+    .replace(/(°C)([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/g, (m, deg: string, num: string) =>
+      isValidBibNum(num) ? deg : m,
+    )
+    .replace(/(65\+|75\+)([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/g, (m, age: string, num: string) =>
+      isValidBibNum(num) ? age : m,
+    )
+    .replace(/(\.(?:nl|com|org|net|eu|de|be))([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/gi, (m, tld: string, num: string) =>
+      isValidBibNum(num) ? tld : m,
+    )
+    .replace(/(€\s*\d{1,3}(?:\.\d{3})+)([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/g, (m, euro: string, num: string) =>
       isValidBibNum(num) ? euro : m,
     )
-    .replace(/(\d+(?:[.,]\d+)?%)([1-9]\d?)(?=[.,;:!?)\]\s"”’]|$)/g, (m, pct: string, num: string) =>
+    .replace(/(\d+(?:[.,]\d+)?%)([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/g, (m, pct: string, num: string) =>
       isValidBibNum(num) ? pct : m,
     )
-    .replace(/\b(Natura\s+2000)([1-9]\d?)(?=[.,;:!?)\]\s"”’]|$)/gi, (m, nat: string, num: string) =>
+    .replace(/\b(Natura\s+2000)([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/gi, (m, nat: string, num: string) =>
       isValidBibNum(num) ? nat : m,
     );
 
-  // Malformed 5-6 digit years produced when Docs glues footnote numbers onto a year (`20311`, `203041`, `202714`, `1-1-20289`)
+  // Malformed 5-7 digit years produced when Docs glues footnote numbers onto a year (`20311`, `203041`, `2026193`)
   s = s.replace(
-    /(?<!(?:nr\.?|nummer|zaak|kenmerk|code|id|kvk|iban|tel)\s*)\b((?:19\d{2}|20[0-4]\d))([1-9]\d?)(?=[.,;:!?)\]\s"”’]|$)/gi,
+    /(?<!(?:nr\.?|nummer|zaak|kenmerk|code|id|kvk|iban|tel)\s*)\b((?:19\d{2}|20[0-4]\d))([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/gi,
     (m, year: string, num: string) => {
       if (!hasNumberedBib && Number(num) > 45) return m;
       return isValidBibNum(num) ? year : m;
     },
   );
 
-  // Words ending directly in footnote digits (`dorp1`, `uitgeput3`, `Slomp-Dekkers8`, `is1`, `RIGO54`, `BGL7`)
+  // Words (including CamelCase/PascalCase like GetCapabilities26) ending directly in footnote digits
   s = s.replace(
-    /\b([a-zà-öø-ÿ]{2,}|[A-Z]{3,5}|[A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ]{2,}(?:-[A-ZÀ-ÖØ-Þa-zà-öø-ÿ]{2,})*)([1-9]\d?)(?=[.,;:!?)\]\s"”’]|$)/g,
+    /\b([a-zà-öø-ÿ]{2,}|[A-Z]{3,5}|[A-Z][a-zà-öø-ÿ]+(?:[A-Z][a-zà-öø-ÿ]+)+|[A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ]{2,}(?:-[A-ZÀ-ÖØ-Þa-zà-öø-ÿ]{2,})*)([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/g,
     (m, stem: string, num: string) => {
       if (!isValidBibNum(num)) return m;
       const lowerStem = stem.toLowerCase();
       if (KNOWN_TECH_ALPHANUMERIC_STEMS.has(lowerStem)) return m;
+      if (/^(?:base|sha|utf|crc|ipv|http|html|css|win)$/i.test(stem)) return m;
       if (stem.length === 2) {
         return hasNumberedBib && SAFE_SHORT_DUTCH_WORDS_WITH_FOOTNOTE.has(lowerStem) ? stem : m;
       }
@@ -251,18 +486,23 @@ function stripGoogleDocsPlainFootnoteDigits(
 
 /**
  * Cleans Google Gemini Deep Research / Google Docs copy-paste artifacts without rewriting prose:
+ * - Resolves reference-style base64 images (`![][image1]` + `[image1]: <data:image/...>`) into inline Markdown images
+ * - Wraps unfenced Docs code blocks (`JavaScript  ` / `JSON  `) into clean Markdown code fences
  * - Strips HTML comments outside fenced code blocks
- * - Unwraps Docs `[https\://...](url)` links and backslash escapes (`1\.`, `B\&W`, `2027\)`)
+ * - Unwraps Docs `[https\://...](url)` links and backslash escapes (`1\.`, `B\&W`, `2027\)`, `\>`, `\<`)
  * - Normalizes `●` / `▪` / `○` bullet glyphs to standard Markdown bullets
  * - Converts `$CO_2$` / `CO_2` / `$NO_x$` / `$CH_4$` / `$N_2O$` into crisp Unicode subscripts
- * - Strips dangling Google Docs footnote chip digits glued to words, years, amounts, and punctuation
+ * - Strips dangling Google Docs footnote chip digits (1-3 digits) glued to words, years, amounts, domains, °C, and punctuation
  * - Removes standalone boilerplate disclaimers (e.g. "This is for informational purposes only...")
  */
 export function cleanDeepResearchArtifacts(rawMarkdown: string): string {
   if (!rawMarkdown) return rawMarkdown;
 
   const normalizedNewlines = rawMarkdown.replace(/\r\n/g, '\n');
-  const bibCandidateMatch = normalizedNewlines.match(
+  const withResolvedImages = resolveAndStripReferenceImages(normalizedNewlines);
+  const withFencedCode = wrapUnfencedDocsCodeBlocks(withResolvedImages);
+
+  const bibCandidateMatch = withFencedCode.match(
     /(?:^|\n)(?:#{1,6}\s*)?(?:\*\*)?(?:geconsolideerde\s+(?:literatuur|bronnen)(?:lijst)?|geciteerde?\s+werk(?:en)?|literatuurlijst|bronnen(?:lijst)?|bronvermelding|referenties)(?:\*\*)?:?\s*\n([\s\S]+)$/i,
   );
   let hasNumberedBib = false;
@@ -281,7 +521,7 @@ export function cleanDeepResearchArtifacts(rawMarkdown: string): string {
 
   let insideBibSection = false;
 
-  return mapOutsideCodeFences(normalizedNewlines, (chunk) => {
+  return mapOutsideCodeFences(withFencedCode, (chunk) => {
     const cleanedLines = chunk.split('\n').map((line) => {
       const trimmed = line.trim();
 
@@ -301,14 +541,14 @@ export function cleanDeepResearchArtifacts(rawMarkdown: string): string {
       }
 
       // Drop standalone orphaned footnote chip numbers (e.g. a lone "1" or "1, 2" between prose lines)
-      if (/^\s*[1-9]\d?(?:\s*,\s*[1-9]\d?)*\s*$/.test(out)) {
+      if (/^\s*[1-9]\d{0,2}(?:\s*,\s*[1-9]\d{0,2})*\s*$/.test(out)) {
         return '';
       }
 
       // Unwrap Google Docs Markdown links before URL preservation so clean URLs stay intact
       out = unwrapGoogleDocsMarkdownLinks(out);
 
-      const cleanCheckHeading = out.trim().replace(/\\([.\\&()!+_\[\]:\-/#])/g, '$1');
+      const cleanCheckHeading = out.trim().replace(/\\([.\\&()!+_\[\]:\-/#<>])/g, '$1');
       if (BIB_HEADING_REGEX.test(cleanCheckHeading)) {
         insideBibSection = true;
       } else if (insideBibSection && /^#{1,3}\s+\S/.test(cleanCheckHeading) && !BIB_HEADING_REGEX.test(cleanCheckHeading)) {
@@ -328,7 +568,7 @@ export function cleanDeepResearchArtifacts(rawMarkdown: string): string {
         s = s.replace(/([a-zà-öø-ÿ])\uFFFD([a-zà-öø-ÿ])/gi, '$1- $2');
         s = s.replace(/\uFFFD/g, '');
 
-        // Unescape Google Docs backslash punctuation (`1\.`, `B\&W`, `2027\)`, `Didam\-bestendig`)
+        // Unescape Google Docs backslash punctuation (`1\.`, `B\&W`, `2027\)`, `Didam\-bestendig`, `\>`, `\<`)
         s = unescapeGoogleDocsPunctuation(s, isPipeTableLine);
 
         // Decode common HTML entities leaked from rich text / PDF extraction
@@ -516,7 +756,8 @@ export function parseConsensusLine(rawLine: string): ParsedConsensusLine | null 
  */
 export function extractNumbersAndYears(text: string): string[] {
   if (!text) return [];
-  const matches = text.match(/\b\d+(?:[.,]\d+)?%?(?!\w)/g) ?? [];
+  const sanitized = stripDataImageUris(text);
+  const matches = sanitized.match(/\b\d+(?:[.,]\d+)?%?(?!\w)/g) ?? [];
   const unique = new Set<string>();
   for (const raw of matches) {
     const cleaned = raw.replace(/[.,]+$/, '');
@@ -529,7 +770,7 @@ export function extractNumbersAndYears(text: string): string[] {
 
 export function findBlacklistMatches(text: string): string[] {
   if (!text) return [];
-  const lower = text.toLowerCase();
+  const lower = stripDataImageUris(text).toLowerCase();
   const hits: string[] = [];
 
   for (const phrase of AI_CLICHE_BLACKLIST) {
@@ -553,7 +794,15 @@ export function checkBurstiness(paragraph: string): {
   uniformRunCount: number;
   warning: boolean;
 } {
-  const sentences = paragraph
+  const cleanParagraph = stripDataImageUris(paragraph).trim();
+  if (!cleanParagraph) {
+    return {
+      sentenceLengths: [],
+      uniformRunCount: 0,
+      warning: false,
+    };
+  }
+  const sentences = cleanParagraph
     .split(/(?<=[.!?])\s+/)
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
@@ -592,7 +841,7 @@ export function collectReportProse(report: ReportData): string {
     report.cover.chapterLabel,
     report.cover.subtitle,
     ...report.introduction.prioritiesBox,
-    ...report.introduction.paragraphs,
+    ...report.introduction.paragraphs.map(stripDataImageUris),
   ];
 
   for (const b of report.introduction.bullets ?? []) {
@@ -604,7 +853,7 @@ export function collectReportProse(report: ReportData): string {
 
   for (const item of report.items) {
     chunks.push(item.number, item.title, item.partyManifestoQuote, item.consensusContext);
-    chunks.push(...item.proseParagraphs);
+    chunks.push(...item.proseParagraphs.map(stripDataImageUris));
     for (const b of item.analysisBullets) {
       chunks.push(b.boldLead, b.text);
     }
@@ -629,7 +878,7 @@ export function collectReportProse(report: ReportData): string {
     }
   }
 
-  chunks.push(...report.conclusion.paragraphs);
+  chunks.push(...report.conclusion.paragraphs.map(stripDataImageUris));
   for (const b of report.conclusion.bullets ?? []) {
     chunks.push(b.boldLead, b.text);
   }
@@ -838,9 +1087,9 @@ export function parseInlineFormattingSegments(input: string): InlineFormatSegmen
   if (!input) return [];
 
   const urlRanges: Array<{ start: number; end: number }> = [];
-  const urlRegex = /https?:\/\/[^\s<>"')\]]+/gi;
+  const urlOrDataRegex = /(?:https?:\/\/[^\s<>"')\]]+|data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+)/gi;
   let urlMatch: RegExpExecArray | null;
-  while ((urlMatch = urlRegex.exec(input)) !== null) {
+  while ((urlMatch = urlOrDataRegex.exec(input)) !== null) {
     urlRanges.push({ start: urlMatch.index, end: urlMatch.index + urlMatch[0].length });
   }
 
@@ -1048,6 +1297,10 @@ function locateBibliographyBlock(rawMarkdown: string): {
       continue;
     }
     if (bibInCodeFence) {
+      continue;
+    }
+
+    if (/^\s*\[([a-zA-Z0-9_-]+)\]:\s*<?data:image\//i.test(rawTrimmed)) {
       continue;
     }
 
@@ -1764,4 +2017,131 @@ export async function withRetry<T>(
     }
   }
   throw lastError;
+}
+
+const REFERENCE_DATA_IMAGE_DEF_REGEX =
+  /^\s*\[([a-zA-Z0-9_-]+)\]:\s*<?data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+>?\s*$/i;
+
+export function protectDataImagesForLlm(input: string): {
+  masked: string;
+  imageMap: Map<string, string>;
+} {
+  const imageMap = new Map<string, string>();
+  if (!input) return { masked: input, imageMap };
+
+  let counter = 0;
+  const masked = mapOutsideCodeFences(input, (chunk) =>
+    chunk
+      .split('\n')
+      .filter((line) => !REFERENCE_DATA_IMAGE_DEF_REGEX.test(line))
+      .join('\n')
+      .replace(/!\[([^\]]*)\]\((data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+)\)/gi, (fullMatch) => {
+        counter += 1;
+        const placeholder = `[[OS_IMG_${counter}]]`;
+        imageMap.set(placeholder, fullMatch);
+        return `\n\n${placeholder}\n\n`;
+      })
+      .replace(/\n{3,}/g, '\n\n'),
+  );
+
+  return { masked, imageMap };
+}
+
+function restoreImagesInParagraphList(
+  paragraphs: string[],
+  imageMap: Map<string, string>,
+  expectedSourceMarkdown?: string,
+): string[] {
+  const tokenRegex = /(\[\[OS_IMG_\d+\]\])/g;
+  const restored: string[] = [];
+  const presentTokens = new Set<string>();
+
+  for (const para of paragraphs) {
+    const parts = para.split(tokenRegex);
+    for (const part of parts) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      if (imageMap.has(trimmed)) {
+        presentTokens.add(trimmed);
+        restored.push(imageMap.get(trimmed)!);
+      } else {
+        restored.push(trimmed);
+      }
+    }
+  }
+
+  if (expectedSourceMarkdown) {
+    const expectedTokens = expectedSourceMarkdown.match(/\[\[OS_IMG_\d+\]\]/g) ?? [];
+    for (const tok of expectedTokens) {
+      if (!presentTokens.has(tok) && imageMap.has(tok)) {
+        restored.push(imageMap.get(tok)!);
+        presentTokens.add(tok);
+      }
+    }
+  }
+
+  return restored;
+}
+
+export function restoreDataImagesInReport(
+  report: ReportData,
+  imageMap: Map<string, string>,
+  expectedSources?: {
+    introductionMarkdown?: string;
+    sectionMarkdowns?: string[];
+    conclusionMarkdown?: string;
+  },
+): ReportData {
+  if (imageMap.size === 0) return report;
+
+  const replaceInlineToken = (val: string): string =>
+    val.replace(/\[\[OS_IMG_\d+\]\]/g, (tok) => imageMap.get(tok) ?? '').trim();
+
+  return {
+    ...report,
+    introduction: {
+      ...report.introduction,
+      paragraphs: restoreImagesInParagraphList(
+        report.introduction.paragraphs,
+        imageMap,
+        expectedSources?.introductionMarkdown,
+      ),
+      ...(report.introduction.bullets
+        ? {
+            bullets: report.introduction.bullets.map((b) => ({
+              boldLead: replaceInlineToken(b.boldLead),
+              text: replaceInlineToken(b.text),
+            })),
+          }
+        : {}),
+    },
+    items: report.items.map((item, idx) => ({
+      ...item,
+      proseParagraphs: restoreImagesInParagraphList(
+        item.proseParagraphs,
+        imageMap,
+        expectedSources?.sectionMarkdowns?.[idx],
+      ),
+      analysisBullets: item.analysisBullets.map((b) => ({
+        boldLead: replaceInlineToken(b.boldLead),
+        text: replaceInlineToken(b.text),
+      })),
+    })),
+    conclusion: {
+      ...report.conclusion,
+      paragraphs: restoreImagesInParagraphList(
+        report.conclusion.paragraphs,
+        imageMap,
+        expectedSources?.conclusionMarkdown,
+      ),
+      ...(report.conclusion.bullets
+        ? {
+            bullets: report.conclusion.bullets.map((b) => ({
+              boldLead: replaceInlineToken(b.boldLead),
+              text: replaceInlineToken(b.text),
+            })),
+          }
+        : {}),
+    },
+  };
 }

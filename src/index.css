@@ -175,12 +175,12 @@
 
 .code-block {
   font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 8pt;
-  line-height: 1.45;
+  font-size: 7.5pt;
+  line-height: 1.38;
   background-color: #f8fafc;
   border: 0.75pt solid #e2e8f0;
   border-left: 3pt solid var(--os-green);
-  padding: 3mm 3.5mm;
+  padding: 2.5mm 3mm;
   margin-bottom: 3.5mm;
   white-space: pre-wrap;
   overflow-wrap: anywhere;

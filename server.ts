@@ -15,6 +15,8 @@ import {
   mergePass1Chunks,
   normalizeReportTypography,
   parseConsensusLine,
+  protectDataImagesForLlm,
+  restoreDataImagesInReport,
   runWithConcurrency,
   splitMarkdownIntoChunks,
   stripBibliographyForLlmPass,
@@ -36,6 +38,8 @@ import { parseMarkdownLocally } from './src/utils/localMarkdownParser.ts';
 import { AsyncJobStore } from './src/utils/asyncJobs.ts';
 import {
   extractDocumentSkeleton,
+  extractLockedTablesFromMarkdown,
+  isTableSeparatorLine,
   sanitizeCoverChapterLabel,
   type DocumentSkeleton,
 } from './src/utils/documentSkeleton.ts';
@@ -138,7 +142,8 @@ HARDE BEPERKINGEN (ZERO-HALLUCINATION & COMPACTE JSON):
 6. exactRatioPercentage: vul UITSLUITEND een getal (0-100) in als de brontekst expliciet een echte consensus-, draagvlak-, stem- of opiniepeilingverhouding geeft (zoals "Consensus: 83%", "20 van 24 raadszetels = 83%" of "57% van ondervraagden is voor"). Vul dit NOOIT in voor gewone beleids-, bouw-, bezettings- of ruimtelijke cijfers uit de lopende tekst (zoals "73% betaalbare woningen", "59,9% Natura 2000", "50% voorrang" of "factor 1,75"); laat het in dat geval strikt null.
 7. partyManifestoQuote: neem uitsluitend tekst uit TEKSTVAK 2 over wanneer dat partijstandpunt inhoudelijk over exact hetzelfde onderwerp gaat als deze sectie. Is TEKSTVAK 2 leeg of gaat het over een ander beleidsterrein, laat partyManifestoQuote strikt leeg "".
 8. bibliography: neem alle genummerde bronvermeldingen en volledige URL's uit het bronblok (zoals Geciteerd werk / Literatuurlijst / Bronnen) onverkort over; kort de lijst NOOIT in en verzin NOOIT ontbrekende geraadpleegd-datums of nieuwe bronnen.
-9. SECTIENUMMERING & OMSLAG: Als een vergrendeld sectieskelet is meegegeven, behoud dan EXACT die sectienummers en sectietitels in dezelfde volgorde zonder secties te splitsen, samen te voegen of opnieuw te nummeren. Promoveer NOOIT genummerde infographic-kaarten of opsommingskoppen binnen een tekst (zoals "1. Verkiezingsuitslag", "2. Raadsverhouding", "3. ONTWERP-EISEN", "Concept 3") tot nieuwe losse secties en laat tekst nooit overlopen naar het volgende hoofdstuk. Neem interne verwerkingsblok-aanduidingen NOOIT op in cover.chapterLabel — verzin NOOIT "Deel 1 van 8" of "Hoofdstuk 10".`;
+9. SECTIENUMMERING & OMSLAG: Als een vergrendeld sectieskelet is meegegeven, behoud dan EXACT die sectienummers en sectietitels in dezelfde volgorde zonder secties te splitsen, samen te voegen of opnieuw te nummeren. Promoveer NOOIT genummerde infographic-kaarten of opsommingskoppen binnen een tekst (zoals "1. Verkiezingsuitslag", "2. Raadsverhouding", "3. ONTWERP-EISEN", "Concept 3") tot nieuwe losse secties en laat tekst nooit overlopen naar het volgende hoofdstuk. Neem interne verwerkingsblok-aanduidingen NOOIT op in cover.chapterLabel — verzin NOOIT "Deel 1 van 8" of "Hoofdstuk 10".
+10. AFBEELDINGEN, CODEBLOKKEN & MOTIE-LIJSTEN: Verwijder of verplaats nooit tijdelijke afbeeldingsplaceholders zoals [[OS_IMG_1]], houd Markdown-codeblokken (\`\`\`javascript / \`\`\`json) onverkort in rawText, en laat genummerde beleids-/motiepunten (zoals "1. Motie ...") gewoon als genummerde lijst in rawText staan zonder ze tot quoteId om te bouwen.`;
 
 const PASS1_SCHEMA = {
   type: Type.OBJECT,
@@ -261,6 +266,7 @@ STRIKTE FEITEN- EN BRONINTEGRITEIT:
 - Zet interne sleutels zoals "(F001)", "(Q005)", "[F001]" of "[Q001]" NOOIT tussen haakjes in proseParagraphs, marginNotes, analysisBullets, tabellen of evidenceQuotes — voor de lezer zijn die interne ID's verboden!
 - Elk getal, percentage, bedrag en jaartal uit Pass 1 MOET ongewijzigd behouden blijven.
 - Elke geciteerde uitspraak uit lockedQuotes (min. 6 woorden) blijft karakter-voor-karakter gelijk in evidenceQuotes; plaats NOOIT meta-beschrijvingen ("Deze productie onderbouwt...", "Daarnaast ondersteunt het verhaal..."), gewone onderzoekszinnen, losse voetnootnummers ("3", "4"), "(z.d.)" of verzonnen "Onafhankelijk Steenwijkerland / Lijst van Andel / Sammy van Andel"-verwijzingen in evidenceQuotes of marginNotes. Verzin NOOIT een jaartal bij een citaat.
+- AFBEELDINGEN & CODEBLOKKEN: Bewaar afbeeldingsplaceholders zoals [[OS_IMG_1]] exact op hun plaats als losse alinea in proseParagraphs (vertaal of verwijder ze NOOIT) en bewaar codeblokken (\`\`\`javascript / \`\`\`json) en genummerde motie-/actielijsten intact in proseParagraphs zonder ze tot citaatblokken om te zetten.
 - partyManifestoQuote blijft strikt leeg ("") als het in Pass 1 leeg was.`;
 
 const PASS2_ITEM_SCHEMA = {
@@ -543,8 +549,12 @@ function isSubstantiveVerbatimCitation(citation: string): boolean {
   if (!trimmed || trimmed.length < 4) return false;
   if (/^(?:z\.?\s*d\.?|onbekend|niet\s+van\s+toepassing)$/i.test(trimmed)) return false;
   if (/^\d+(?:\s*[,;\-–]\s*\d+)*$/.test(trimmed)) return false;
+  const hasUrl = /https?:\/\//i.test(trimmed);
+  if (!hasUrl && /^(?:bij|in|op|voor|onder|met|uit|tijdens|inclusief|excl\.?|zie|naar|vanaf|rond)\s+/i.test(trimmed)) {
+    return false;
+  }
   const alphaCount = (trimmed.match(/[a-zA-ZÀ-ÿ]/g) ?? []).length;
-  return alphaCount >= 4 || /https?:\/\//i.test(trimmed);
+  return alphaCount >= 4 || hasUrl;
 }
 
 function extractVerbatimInlineQuotes(line: string): Array<{ quote: string; apaCitation: string }> {
@@ -588,7 +598,8 @@ function splitVerbatimProseAndBullets(
     }
   };
 
-  for (const line of lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
     const endsWithHardBreak = /[ \t]{2,}$/.test(line);
     const trimmed = line.trim();
     if (/^(?:```|~~~)/.test(trimmed)) {
@@ -611,6 +622,38 @@ function splitVerbatimProseAndBullets(
 
     if (!trimmed || /^<!--[\s\S]*-->$/.test(trimmed)) {
       flushParagraph();
+      continue;
+    }
+
+    if (
+      /^!\[[^\]]*\]\(data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+\)$/i.test(trimmed) ||
+      /^\[\[OS_IMG_\d+\]\]$/.test(trimmed)
+    ) {
+      flushParagraph();
+      proseParagraphs.push(trimmed);
+      continue;
+    }
+
+    // Never leak Markdown pipe tables into verbatim prose paragraphs (tables live in section.tables)
+    if (trimmed.includes('|') && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1])) {
+      flushParagraph();
+      i += 2;
+      while (i < lines.length && lines[i].trim() && lines[i].trim().includes('|')) {
+        i++;
+      }
+      while (
+        i < lines.length &&
+        (!lines[i].trim() ||
+          /^(?:tabel|table|figuur|schema)\s+\d+(?:\.\d+)?\s*[:\-–]/i.test(lines[i].trim()) ||
+          /^(?:bron|eenheid|data)\s*:/i.test(lines[i].trim()))
+      ) {
+        if (!lines[i].trim()) {
+          i++;
+          continue;
+        }
+        i++;
+      }
+      i -= 1;
       continue;
     }
 
@@ -656,6 +699,19 @@ function splitVerbatimProseAndBullets(
       continue;
     }
 
+    const isBlockquoteLine = /^>\s*/.test(trimmed);
+    const effectiveTrimmed = isBlockquoteLine ? trimmed.replace(/^>\s*/, '').trim() : trimmed;
+    if (!effectiveTrimmed) {
+      flushParagraph();
+      continue;
+    }
+
+    if (isBlockquoteLine && /^\d{1,2}\.?[.)]\s+/.test(effectiveTrimmed)) {
+      flushParagraph();
+      proseParagraphs.push(effectiveTrimmed.replace(/^(\d{1,2})\)\s+/, '$1. '));
+      continue;
+    }
+
     // Literal quote + APA citation line (with optional bullet marker) -> keep in evidenceQuotes, not duplicated in Onderbouwing bullets
     const quoteApaMatch = trimmed.match(
       /^(?:[-*•]\s+|>\s*)?[“"„](.+?)[”"“]\s*[—–-]{1,2}\s*(.+)$/,
@@ -671,22 +727,9 @@ function splitVerbatimProseAndBullets(
     }
 
     const inlineQuotes = extractVerbatimInlineQuotes(trimmed);
-    if (inlineQuotes.length > 0 && /^[-*•>\s“"„]/.test(trimmed)) {
+    if (inlineQuotes.length > 0 && /^(?:[-*•>]\s*)?[“"„]/.test(trimmed)) {
       flushParagraph();
       extractedQuotes.push(...inlineQuotes);
-      continue;
-    }
-
-    const isBlockquoteLine = /^>\s*/.test(trimmed);
-    const effectiveTrimmed = isBlockquoteLine ? trimmed.replace(/^>\s*/, '').trim() : trimmed;
-    if (!effectiveTrimmed) {
-      flushParagraph();
-      continue;
-    }
-
-    if (isBlockquoteLine && /^\d{1,2}\.?[.)]\s+/.test(effectiveTrimmed)) {
-      flushParagraph();
-      proseParagraphs.push(effectiveTrimmed.replace(/^(\d{1,2})\)\s+/, '$1. '));
       continue;
     }
 
@@ -1230,7 +1273,8 @@ function buildSkeletonPass1Batches(
       sec.lockedTables.length > 0
         ? `\n<!-- ${sec.lockedTables.length} tabel(len) vooraf vergrendeld voor sectie ${sec.number} -->`
         : '';
-    const secBlock = `## ${sec.number} ${sec.title}\n${sec.rawMarkdown}${tableNote}`;
+    const secProse = sec.proseMarkdown || sec.rawMarkdown;
+    const secBlock = `## ${sec.number} ${sec.title}\n${secProse}${tableNote}`;
 
     if (bufferLen > 0 && bufferLen + secBlock.length > maxChars) {
       batches.push(bufferParts.join('\n\n'));
@@ -1264,6 +1308,11 @@ function buildSkeletonPass1Batches(
   return batches.length > 0 ? batches : [skeleton.bodyMarkdownWithoutBib];
 }
 
+function stripLeakedPipeTables(rawText: string, sectionTitle: string): string {
+  if (!rawText || !rawText.includes('|')) return rawText;
+  return extractLockedTablesFromMarkdown(rawText, sectionTitle).proseMarkdown;
+}
+
 function reconcilePass1WithSkeleton(
   pass1: Pass1Result,
   skeleton: DocumentSkeleton,
@@ -1282,11 +1331,11 @@ function reconcilePass1WithSkeleton(
       introductionText:
         preserveExactProse && skeleton.introductionMarkdown.trim()
           ? skeleton.introductionMarkdown
-          : pass1.introductionText,
+          : stripLeakedPipeTables(pass1.introductionText || '', 'Inleiding'),
       conclusionText:
         preserveExactProse && skeleton.conclusionMarkdown.trim()
           ? skeleton.conclusionMarkdown
-          : pass1.conclusionText,
+          : stripLeakedPipeTables(pass1.conclusionText || '', 'Conclusie'),
     };
   }
 
@@ -1336,6 +1385,11 @@ function reconcilePass1WithSkeleton(
       skelSec.rawMarkdown,
     );
 
+    const cleanedMatchedRawText =
+      matched?.rawText && matched.rawText.trim().length > 40
+        ? stripLeakedPipeTables(matched.rawText, skelSec.title)
+        : '';
+
     return {
       number: skelSec.number,
       title: skelSec.title,
@@ -1347,8 +1401,8 @@ function reconcilePass1WithSkeleton(
       rawText:
         preserveExactProse && exactSourceProse.trim()
           ? exactSourceProse
-          : matched?.rawText && matched.rawText.trim().length > 40
-            ? matched.rawText
+          : cleanedMatchedRawText.trim().length > 40
+            ? cleanedMatchedRawText
             : exactSourceProse,
       tables: mergedTables,
     };
@@ -1369,13 +1423,13 @@ function reconcilePass1WithSkeleton(
     introductionText: stripHtmlComments(
       preserveExactProse && skeleton.introductionMarkdown.trim()
         ? skeleton.introductionMarkdown
-        : pass1.introductionText?.trim() || skeleton.introductionMarkdown,
+        : stripLeakedPipeTables(pass1.introductionText?.trim() || '', 'Inleiding') || skeleton.introductionMarkdown,
     ),
     sections: lockedSections,
     conclusionText: stripHtmlComments(
       preserveExactProse && skeleton.conclusionMarkdown.trim()
         ? skeleton.conclusionMarkdown
-        : pass1.conclusionText?.trim() || skeleton.conclusionMarkdown,
+        : stripLeakedPipeTables(pass1.conclusionText?.trim() || '', 'Conclusie') || skeleton.conclusionMarkdown,
     ),
   };
 }
@@ -1411,9 +1465,12 @@ async function runTargetedStyleRepair(
   const candidates: RepairCandidate[] = [];
 
   const checkBlock = (targetId: string, paragraphs: string[]) => {
-    const joined = paragraphs.join('\n');
+    const proseOnly = paragraphs.filter(
+      (p) => !/^!\[[^\]]*\]\(data:image\//i.test(p.trim()) && !/^(?:```|~~~)/.test(p.trim()),
+    );
+    const joined = proseOnly.join('\n');
     const hits = findBlacklistMatches(joined);
-    const uniformRuns = paragraphs.filter((p) => checkBurstiness(p).warning).length;
+    const uniformRuns = proseOnly.filter((p) => checkBurstiness(p).warning).length;
     if (hits.length > 0 || uniformRuns > 0) {
       candidates.push({
         targetId,
@@ -1551,12 +1608,22 @@ async function executeParseReport(
     },
   });
 
-  const bodyMarkdown = skeleton.bodyMarkdownWithoutBib;
-  const extractedBibliography = skeleton.bibliography;
+  const { masked: llmSafeMarkdown, imageMap } = protectDataImagesForLlm(sanitizedRawResearch);
+  const llmSkeleton =
+    imageMap.size > 0
+      ? extractDocumentSkeleton(
+          llmSafeMarkdown,
+          params.partyManifesto,
+          params.metadata as Parameters<typeof extractDocumentSkeleton>[2],
+        )
+      : skeleton;
+
+  const bodyMarkdown = llmSkeleton.bodyMarkdownWithoutBib;
+  const extractedBibliography = llmSkeleton.bibliography;
   const bibHandledExternally = extractedBibliography.length > 0;
   const lockedOutlineSummary =
-    skeleton.sections.length > 0
-      ? skeleton.sections.map((s) => `${s.number} ${s.title}`).join(' | ')
+    llmSkeleton.sections.length > 0
+      ? llmSkeleton.sections.map((s) => `${s.number} ${s.title}`).join(' | ')
       : '';
 
   const buildPass1Prompt = (markdownChunk: string, internalBlockNote?: string) =>
@@ -1622,12 +1689,12 @@ async function executeParseReport(
   };
 
   onProgress?.(
-    `Pass 1: skelet (${skeleton.sections.length} secties, ${skeleton.lockedTableCount} tabellen) vergrendeld; bronfeiten en citaten extraheren...`,
+    `Pass 1: skelet (${llmSkeleton.sections.length} secties, ${llmSkeleton.lockedTableCount} tabellen) vergrendeld; bronfeiten en citaten extraheren...`,
   );
   let pass1Data: Pass1Result;
   const chunks =
-    skeleton.sections.length > 0
-      ? buildSkeletonPass1Batches(skeleton, 20000)
+    llmSkeleton.sections.length > 0
+      ? buildSkeletonPass1Batches(llmSkeleton, 20000)
       : bodyMarkdown.length > 26000
         ? splitMarkdownIntoChunks(bodyMarkdown, 22000)
         : [bodyMarkdown];
@@ -1684,7 +1751,7 @@ async function executeParseReport(
   // Vergrendel hoofdstukboom, ruwe brontekst (in verbatim-modus) & pipe-tabellen deterministisch
   pass1Data = reconcilePass1WithSkeleton(
     pass1Data,
-    skeleton,
+    llmSkeleton,
     params.pipelineMode === 'verbatim',
   );
 
@@ -1717,7 +1784,7 @@ async function executeParseReport(
   let finalReportRaw: unknown;
 
   if (params.pipelineMode === 'verbatim') {
-    finalReportRaw = mapPass1ToVerbatimReport(pass1Data, skeleton);
+    finalReportRaw = mapPass1ToVerbatimReport(pass1Data, llmSkeleton);
   } else {
     onProgress?.('Pass 2: redactionele de-AI-ficatie en pagina-archetypen opbouwen...');
     const allSections = Array.isArray(pass1Data.sections) ? pass1Data.sections : [];
@@ -1900,6 +1967,13 @@ async function executeParseReport(
     params.metadata as Record<string, string>,
     { hasPartyManifesto: Boolean(params.partyManifesto.trim()) },
   );
+  if (imageMap.size > 0) {
+    guardedReport = restoreDataImagesInReport(guardedReport, imageMap, {
+      introductionMarkdown: llmSkeleton.introductionMarkdown,
+      sectionMarkdowns: llmSkeleton.sections.map((s) => s.proseMarkdown || s.rawMarkdown),
+      conclusionMarkdown: llmSkeleton.conclusionMarkdown,
+    });
+  }
 
   // Begrensde gerichte herstelronde als Pass 2 toch verboden AI-clichés of monotone zinslengtes bevat
   let autoRepairedClichesCount = 0;

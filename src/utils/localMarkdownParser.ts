@@ -69,8 +69,12 @@ function isValidInlineCitation(citation: string): boolean {
   if (!trimmed || trimmed.length < 4) return false;
   if (/^(?:z\.?\s*d\.?|onbekend|niet\s+van\s+toepassing)$/i.test(trimmed)) return false;
   if (/^\d+(?:\s*[,;\-–]\s*\d+)*$/.test(trimmed)) return false;
+  const hasUrl = /https?:\/\//i.test(trimmed);
+  if (!hasUrl && /^(?:bij|in|op|voor|onder|met|uit|tijdens|inclusief|excl\.?|zie|naar|vanaf|rond)\s+/i.test(trimmed)) {
+    return false;
+  }
   const alphaCount = (trimmed.match(/[a-zA-ZÀ-ÿ]/g) ?? []).length;
-  return alphaCount >= 4 || /https?:\/\//i.test(trimmed);
+  return alphaCount >= 4 || hasUrl;
 }
 
 function extractInlineQuotedEvidence(line: string): EvidenceQuote[] {
@@ -149,6 +153,14 @@ function parseSectionBody(bodyLines: string[], fallbackTitle: string): ParsedSec
     }
 
     if (!trimmed || /^<!--[\s\S]*-->$/.test(trimmed)) {
+      proseLines.push('');
+      i++;
+      continue;
+    }
+
+    if (/^!\[[^\]]*\]\(data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+\)$/i.test(trimmed)) {
+      proseLines.push('');
+      proseLines.push(trimmed);
       proseLines.push('');
       i++;
       continue;
@@ -305,6 +317,23 @@ function parseSectionBody(bodyLines: string[], fallbackTitle: string): ParsedSec
       continue;
     }
 
+    const isBlockquoteLine = /^>\s*/.test(trimmed);
+    const effectiveTrimmed = isBlockquoteLine ? trimmed.replace(/^>\s*/, '').trim() : trimmed;
+    if (!effectiveTrimmed) {
+      proseLines.push('');
+      i++;
+      continue;
+    }
+
+    // Numbered blockquote clauses (e.g. "> 1. **Onderbouwen...:** ...") stay in exact reading order as separate structured clauses
+    if (isBlockquoteLine && /^\d{1,2}\.?[.)]\s+/.test(effectiveTrimmed)) {
+      proseLines.push('');
+      proseLines.push(effectiveTrimmed.replace(/^(\d{1,2})\)\s+/, '$1. '));
+      proseLines.push('');
+      i++;
+      continue;
+    }
+
     // Literal quote + APA citation (with optional bullet / blockquote marker)
     const quoteApaMatch = trimmed.match(
       /^(?:[-*•]\s+|>\s*)?[“"„](.+?)[”"“]\s*[—–-]{1,2}\s*(.+)$/,
@@ -326,7 +355,7 @@ function parseSectionBody(bodyLines: string[], fallbackTitle: string): ParsedSec
     const inlineQuotes = extractInlineQuotedEvidence(trimmed);
     if (
       inlineQuotes.length > 0 &&
-      /^[-*•>\s“"„]/.test(trimmed)
+      /^(?:[-*•>]\s*)?[“"„]/.test(trimmed)
     ) {
       evidenceQuotes.push(...inlineQuotes);
       i++;
@@ -335,23 +364,6 @@ function parseSectionBody(bodyLines: string[], fallbackTitle: string): ParsedSec
 
     // Skip explicit "Niet van toepassing (zero-hallucinatie)." placeholder lines in quote blocks
     if (/^(?:[-*•]\s+)?[“"]?(?:niet\s+van\s+toepassing|geen\s+letterlijk\s+citaat)/i.test(trimmed)) {
-      i++;
-      continue;
-    }
-
-    const isBlockquoteLine = /^>\s*/.test(trimmed);
-    const effectiveTrimmed = isBlockquoteLine ? trimmed.replace(/^>\s*/, '').trim() : trimmed;
-    if (!effectiveTrimmed) {
-      proseLines.push('');
-      i++;
-      continue;
-    }
-
-    // Numbered blockquote clauses (e.g. "> 1. **Onderbouwen...:** ...") stay in exact reading order as separate structured clauses
-    if (isBlockquoteLine && /^\d{1,2}\.?[.)]\s+/.test(effectiveTrimmed)) {
-      proseLines.push('');
-      proseLines.push(effectiveTrimmed.replace(/^(\d{1,2})\)\s+/, '$1. '));
-      proseLines.push('');
       i++;
       continue;
     }
