@@ -1877,6 +1877,7 @@ export async function runWithConcurrency<T, R>(
   items: readonly T[],
   concurrency: number,
   worker: (item: T, index: number) => Promise<R>,
+  delayBetweenMs = 0,
 ): Promise<R[]> {
   if (items.length === 0) return [];
   const limit = Math.max(1, Math.min(Math.floor(concurrency), items.length));
@@ -1888,6 +1889,9 @@ export async function runWithConcurrency<T, R>(
       const currentIdx = nextIndex;
       nextIndex += 1;
       if (currentIdx >= items.length) return;
+      if (delayBetweenMs > 0 && currentIdx > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayBetweenMs));
+      }
       results[currentIdx] = await worker(items[currentIdx], currentIdx);
     }
   }
@@ -1981,12 +1985,33 @@ export function isRetryableGeminiError(err: unknown): boolean {
   );
 }
 
+export function extractRetryDelayMs(err: unknown): number | null {
+  const msg = getErrorDiagnosticText(err);
+  if (!msg) return null;
+  const jsonMatch = msg.match(/retryDelay["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)\s*s/i);
+  if (jsonMatch) {
+    const secs = Number(jsonMatch[1]);
+    if (Number.isFinite(secs) && secs > 0) {
+      return Math.min(45_000, Math.max(1_000, Math.round(secs * 1000)));
+    }
+  }
+  const textMatch = msg.match(/retry\s+in\s+(\d+(?:\.\d+)?)\s*s/i);
+  if (textMatch) {
+    const secs = Number(textMatch[1]);
+    if (Number.isFinite(secs) && secs > 0) {
+      return Math.min(45_000, Math.max(1_000, Math.round(secs * 1000)));
+    }
+  }
+  return null;
+}
+
 export async function withRetry<T>(
   operation: (attempt: number) => Promise<T>,
   options: {
     maxAttempts?: number;
     baseDelayMs?: number;
     maxDelayMs?: number;
+    rateLimitBaseDelayMs?: number;
     jitterRatio?: number;
     shouldRetry?: (err: unknown, attempt: number) => boolean;
     onRetry?: (err: unknown, attempt: number, delayMs: number) => void;
@@ -1994,7 +2019,8 @@ export async function withRetry<T>(
 ): Promise<T> {
   const maxAttempts = Math.max(1, Math.floor(options.maxAttempts ?? 3));
   const baseDelayMs = Math.max(0, options.baseDelayMs ?? 1500);
-  const maxDelayMs = Math.max(baseDelayMs, options.maxDelayMs ?? 10_000);
+  const maxDelayMs = Math.max(baseDelayMs, options.maxDelayMs ?? 12_000);
+  const rateLimitBaseDelayMs = Math.max(baseDelayMs, options.rateLimitBaseDelayMs ?? 8_000);
   const jitterRatio = Math.min(1, Math.max(0, options.jitterRatio ?? 0.2));
   const shouldRetry = options.shouldRetry ?? isRetryableGeminiError;
 
@@ -2007,7 +2033,13 @@ export async function withRetry<T>(
       if (attempt >= maxAttempts || !shouldRetry(err, attempt)) {
         throw err;
       }
-      const rawDelay = Math.min(maxDelayMs, baseDelayMs * Math.pow(2, attempt - 1));
+      const isRateLimit = isRateLimitOrServiceError(err);
+      const hintedDelay = extractRetryDelayMs(err);
+      const rawDelay = isRateLimit
+        ? hintedDelay !== null
+          ? hintedDelay
+          : Math.min(35_000, rateLimitBaseDelayMs * Math.pow(2, attempt - 1))
+        : Math.min(maxDelayMs, baseDelayMs * Math.pow(2, attempt - 1));
       const jitterOffset = jitterRatio > 0 ? rawDelay * jitterRatio * Math.random() : 0;
       const delayMs = Math.round(rawDelay + jitterOffset);
       options.onRetry?.(err, attempt, delayMs);
@@ -2047,23 +2079,74 @@ export function protectDataImagesForLlm(input: string): {
   return { masked, imageMap };
 }
 
-function restoreImagesInParagraphList(
+export function protectCodeBlocksForLlm(input: string): {
+  masked: string;
+  codeMap: Map<string, string>;
+} {
+  const codeMap = new Map<string, string>();
+  if (!input) return { masked: input, codeMap };
+
+  const lines = input.split('\n');
+  const out: string[] = [];
+  let inFence = false;
+  let fenceBuffer: string[] = [];
+  let counter = 0;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^(?:```|~~~)/.test(trimmed)) {
+      if (!inFence) {
+        inFence = true;
+        fenceBuffer = [line];
+      } else {
+        fenceBuffer.push(line);
+        counter += 1;
+        const placeholder = `[[OS_CODE_${counter}]]`;
+        codeMap.set(placeholder, fenceBuffer.join('\n').trim());
+        out.push('', placeholder, '');
+        inFence = false;
+        fenceBuffer = [];
+      }
+      continue;
+    }
+    if (inFence) {
+      fenceBuffer.push(line);
+    } else {
+      out.push(line);
+    }
+  }
+
+  if (fenceBuffer.length > 0) {
+    counter += 1;
+    const placeholder = `[[OS_CODE_${counter}]]`;
+    codeMap.set(placeholder, fenceBuffer.join('\n').trim());
+    out.push('', placeholder, '');
+  }
+
+  return {
+    masked: out.join('\n').replace(/\n{3,}/g, '\n\n'),
+    codeMap,
+  };
+}
+
+function restoreTokensInParagraphList(
   paragraphs: string[],
-  imageMap: Map<string, string>,
+  tokenMap: Map<string, string>,
+  splitPattern: RegExp,
+  findPattern: RegExp,
   expectedSourceMarkdown?: string,
 ): string[] {
-  const tokenRegex = /(\[\[OS_IMG_\d+\]\])/g;
   const restored: string[] = [];
   const presentTokens = new Set<string>();
 
   for (const para of paragraphs) {
-    const parts = para.split(tokenRegex);
+    const parts = para.split(splitPattern);
     for (const part of parts) {
       const trimmed = part.trim();
       if (!trimmed) continue;
-      if (imageMap.has(trimmed)) {
+      if (tokenMap.has(trimmed)) {
         presentTokens.add(trimmed);
-        restored.push(imageMap.get(trimmed)!);
+        restored.push(tokenMap.get(trimmed)!);
       } else {
         restored.push(trimmed);
       }
@@ -2071,10 +2154,10 @@ function restoreImagesInParagraphList(
   }
 
   if (expectedSourceMarkdown) {
-    const expectedTokens = expectedSourceMarkdown.match(/\[\[OS_IMG_\d+\]\]/g) ?? [];
+    const expectedTokens = expectedSourceMarkdown.match(findPattern) ?? [];
     for (const tok of expectedTokens) {
-      if (!presentTokens.has(tok) && imageMap.has(tok)) {
-        restored.push(imageMap.get(tok)!);
+      if (!presentTokens.has(tok) && tokenMap.has(tok)) {
+        restored.push(tokenMap.get(tok)!);
         presentTokens.add(tok);
       }
     }
@@ -2083,27 +2166,31 @@ function restoreImagesInParagraphList(
   return restored;
 }
 
-export function restoreDataImagesInReport(
+function restoreTokenMapInReport(
   report: ReportData,
-  imageMap: Map<string, string>,
+  tokenMap: Map<string, string>,
+  splitPattern: RegExp,
+  findPattern: RegExp,
   expectedSources?: {
     introductionMarkdown?: string;
     sectionMarkdowns?: string[];
     conclusionMarkdown?: string;
   },
 ): ReportData {
-  if (imageMap.size === 0) return report;
+  if (tokenMap.size === 0) return report;
 
   const replaceInlineToken = (val: string): string =>
-    val.replace(/\[\[OS_IMG_\d+\]\]/g, (tok) => imageMap.get(tok) ?? '').trim();
+    val.replace(findPattern, (tok) => tokenMap.get(tok) ?? '').trim();
 
   return {
     ...report,
     introduction: {
       ...report.introduction,
-      paragraphs: restoreImagesInParagraphList(
+      paragraphs: restoreTokensInParagraphList(
         report.introduction.paragraphs,
-        imageMap,
+        tokenMap,
+        splitPattern,
+        findPattern,
         expectedSources?.introductionMarkdown,
       ),
       ...(report.introduction.bullets
@@ -2117,9 +2204,11 @@ export function restoreDataImagesInReport(
     },
     items: report.items.map((item, idx) => ({
       ...item,
-      proseParagraphs: restoreImagesInParagraphList(
+      proseParagraphs: restoreTokensInParagraphList(
         item.proseParagraphs,
-        imageMap,
+        tokenMap,
+        splitPattern,
+        findPattern,
         expectedSources?.sectionMarkdowns?.[idx],
       ),
       analysisBullets: item.analysisBullets.map((b) => ({
@@ -2129,9 +2218,11 @@ export function restoreDataImagesInReport(
     })),
     conclusion: {
       ...report.conclusion,
-      paragraphs: restoreImagesInParagraphList(
+      paragraphs: restoreTokensInParagraphList(
         report.conclusion.paragraphs,
-        imageMap,
+        tokenMap,
+        splitPattern,
+        findPattern,
         expectedSources?.conclusionMarkdown,
       ),
       ...(report.conclusion.bullets
@@ -2144,4 +2235,40 @@ export function restoreDataImagesInReport(
         : {}),
     },
   };
+}
+
+export function restoreDataImagesInReport(
+  report: ReportData,
+  imageMap: Map<string, string>,
+  expectedSources?: {
+    introductionMarkdown?: string;
+    sectionMarkdowns?: string[];
+    conclusionMarkdown?: string;
+  },
+): ReportData {
+  return restoreTokenMapInReport(
+    report,
+    imageMap,
+    /(\[\[OS_IMG_\d+\]\])/g,
+    /\[\[OS_IMG_\d+\]\]/g,
+    expectedSources,
+  );
+}
+
+export function restoreCodeBlocksInReport(
+  report: ReportData,
+  codeMap: Map<string, string>,
+  expectedSources?: {
+    introductionMarkdown?: string;
+    sectionMarkdowns?: string[];
+    conclusionMarkdown?: string;
+  },
+): ReportData {
+  return restoreTokenMapInReport(
+    report,
+    codeMap,
+    /(\[\[OS_CODE_\d+\]\])/g,
+    /\[\[OS_CODE_\d+\]\]/g,
+    expectedSources,
+  );
 }

@@ -15,7 +15,9 @@ import {
   mergePass1Chunks,
   normalizeReportTypography,
   parseConsensusLine,
+  protectCodeBlocksForLlm,
   protectDataImagesForLlm,
+  restoreCodeBlocksInReport,
   restoreDataImagesInReport,
   runWithConcurrency,
   splitMarkdownIntoChunks,
@@ -61,8 +63,9 @@ const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 const GEMINI_MODEL = 'gemini-4-hydrogen';
 const PASS2_BATCH_SIZE = 3;
 const PDF_PAGES_PER_BATCH = DEFAULT_PDF_PAGES_PER_BATCH;
-const PDF_EXTRACT_CONCURRENCY = 2;
-const LLM_CONCURRENCY = 3;
+const PDF_EXTRACT_CONCURRENCY = 1;
+const LLM_CONCURRENCY = 1;
+const INTER_CALL_DELAY_MS = 500;
 const PDF_MULTI_PAGE_TIMEOUT_MS = 75_000;
 const GEMINI_CALL_TIMEOUT_MS = 120_000;
 
@@ -143,7 +146,7 @@ HARDE BEPERKINGEN (ZERO-HALLUCINATION & COMPACTE JSON):
 7. partyManifestoQuote: neem uitsluitend tekst uit TEKSTVAK 2 over wanneer dat partijstandpunt inhoudelijk over exact hetzelfde onderwerp gaat als deze sectie. Is TEKSTVAK 2 leeg of gaat het over een ander beleidsterrein, laat partyManifestoQuote strikt leeg "".
 8. bibliography: neem alle genummerde bronvermeldingen en volledige URL's uit het bronblok (zoals Geciteerd werk / Literatuurlijst / Bronnen) onverkort over; kort de lijst NOOIT in en verzin NOOIT ontbrekende geraadpleegd-datums of nieuwe bronnen.
 9. SECTIENUMMERING & OMSLAG: Als een vergrendeld sectieskelet is meegegeven, behoud dan EXACT die sectienummers en sectietitels in dezelfde volgorde zonder secties te splitsen, samen te voegen of opnieuw te nummeren. Promoveer NOOIT genummerde infographic-kaarten of opsommingskoppen binnen een tekst (zoals "1. Verkiezingsuitslag", "2. Raadsverhouding", "3. ONTWERP-EISEN", "Concept 3") tot nieuwe losse secties en laat tekst nooit overlopen naar het volgende hoofdstuk. Neem interne verwerkingsblok-aanduidingen NOOIT op in cover.chapterLabel — verzin NOOIT "Deel 1 van 8" of "Hoofdstuk 10".
-10. AFBEELDINGEN, CODEBLOKKEN & MOTIE-LIJSTEN: Verwijder of verplaats nooit tijdelijke afbeeldingsplaceholders zoals [[OS_IMG_1]], houd Markdown-codeblokken (\`\`\`javascript / \`\`\`json) onverkort in rawText, en laat genummerde beleids-/motiepunten (zoals "1. Motie ...") gewoon als genummerde lijst in rawText staan zonder ze tot quoteId om te bouwen.`;
+10. AFBEELDINGEN, CODEBLOKKEN & MOTIE-LIJSTEN: Verwijder of verplaats nooit tijdelijke placeholders zoals [[OS_IMG_1]] of [[OS_CODE_1]], houd eventuele overige codeblokken onverkort in rawText, en laat genummerde beleids-/motiepunten (zoals "1. Motie ...") gewoon als genummerde lijst in rawText staan zonder ze tot quoteId om te bouwen.`;
 
 const PASS1_SCHEMA = {
   type: Type.OBJECT,
@@ -444,6 +447,7 @@ async function callGeminiJson<T>({
   schema,
   label,
   rejectOnMaxTokens = false,
+  onProgress,
 }: {
   ai: GoogleGenAI;
   systemInstruction: string;
@@ -451,6 +455,7 @@ async function callGeminiJson<T>({
   schema: Record<string, unknown>;
   label: string;
   rejectOnMaxTokens?: boolean;
+  onProgress?: (progress: string) => void;
 }): Promise<{ data: T; finishReason?: string; repaired: boolean }> {
   const response = await withRetry(
     () =>
@@ -472,13 +477,20 @@ async function callGeminiJson<T>({
         `${label} duurde langer dan ${Math.round(GEMINI_CALL_TIMEOUT_MS / 1000)} seconden (time-out).`,
       ),
     {
-      maxAttempts: 3,
-      baseDelayMs: 1800,
+      maxAttempts: 4,
+      baseDelayMs: 2000,
+      rateLimitBaseDelayMs: 10_000,
       shouldRetry: (err) => isRetryableGeminiError(err),
       onRetry: (err, attempt, delayMs) => {
+        const secs = Math.max(1, Math.round(delayMs / 1000));
         console.warn(
           `[${label}] tijdelijke Gemini-fout bij poging ${attempt} (${err instanceof Error ? err.message : 'fout'}); nieuwe poging over ${delayMs}ms.`,
         );
+        if (isRateLimitOrServiceError(err)) {
+          onProgress?.(
+            `${label}: API-limiet/drukte bereikt — automatische herpoging over ${secs}s (${attempt}/3)...`,
+          );
+        }
       },
     },
   );
@@ -925,7 +937,8 @@ function mapGeminiHttpError(
   if (message.includes('RESOURCE_EXHAUSTED') || /\b429\b/.test(message)) {
     return {
       statusCode: 429,
-      error: 'API-quotum bereikt (429). Wacht even en probeer het opnieuw.',
+      error:
+        'API-quotum bereikt (429). Wacht ca. 30–60 seconden voordat u het opnieuw probeert, of kies voor Markdown-invoer "Vormgeven (woordelijk)" / "Lokaal (geen API)" (zonder API-limiet).',
     };
   }
   if (/UNAVAILABLE|\b503\b|"code"\s*:\s*503/i.test(message)) {
@@ -1082,14 +1095,19 @@ async function extractPdfRangeWithBisectFallback({
       promptText,
       label: rangeLabel,
       timeoutMs: isLeafPage ? GEMINI_CALL_TIMEOUT_MS : PDF_MULTI_PAGE_TIMEOUT_MS,
-      maxAttempts: isLeafPage ? 3 : 2,
-      // On multi-page batches, retry transient 429/503 bursts once, but bisect immediately on 504/timeout
+      maxAttempts: isLeafPage ? 4 : 3,
+      // On multi-page batches, retry transient 429/503 bursts with proper rate-limit backoff, bisect on 504/timeout
       shouldRetry: isLeafPage ? isRetryableGeminiError : isRateLimitOrServiceError,
       onRetry: (err, attempt, delayMs) => {
+        const secs = Math.max(1, Math.round(delayMs / 1000));
         console.warn(
           `[PDF extract] ${rangeLabel} tijdelijke fout bij poging ${attempt} (${err instanceof Error ? err.message : 'fout'}); opnieuw over ${delayMs}ms.`,
         );
-        if (isLeafPage) {
+        if (isRateLimitOrServiceError(err)) {
+          onProgress?.(
+            `PDF uitlezen: API-limiet bereikt bij ${rangeLabel} — automatische herpoging over ${secs}s...`,
+          );
+        } else if (isLeafPage) {
           onProgress?.(
             `PDF uitlezen: ${rangeLabel} vertraagd (${attempt}/3); wordt opnieuw geprobeerd...`,
           );
@@ -1108,11 +1126,16 @@ async function extractPdfRangeWithBisectFallback({
       `PDF uitlezen: ${rangeLabel} bevat veel tekst/code en wordt opgesplitst in kleinere delen...`,
     );
   } catch (err) {
-    if (isLeafPage) {
+    const errMsg = err instanceof Error ? err.message : String(err ?? '');
+    // Never bisect on 429 quota exhaustion or 403 invalid key — splitting doubles API call volume!
+    if (
+      isLeafPage ||
+      /RESOURCE_EXHAUSTED|\b429\b|API_KEY_INVALID|PERMISSION_DENIED/i.test(errMsg)
+    ) {
       throw err;
     }
     console.warn(
-      `[PDF extract] ${rangeLabel} mislukte (${err instanceof Error ? err.message : 'fout'}); bereik wordt opgesplitst.`,
+      `[PDF extract] ${rangeLabel} mislukte (${errMsg || 'fout'}); bereik wordt opgesplitst.`,
     );
     onProgress?.(
       `PDF uitlezen: ${rangeLabel} wordt opgesplitst in kleinere delen voor snellere verwerking...`,
@@ -1213,6 +1236,7 @@ async function executePdfExtract(
               truncated: part.truncated,
             };
           },
+          INTER_CALL_DELAY_MS,
         );
 
         return {
@@ -1568,8 +1592,16 @@ async function executeParseReport(
     params.metadata as Parameters<typeof extractDocumentSkeleton>[2],
   );
 
-  if (params.pipelineMode === 'local' || !keyAvailable) {
-    onProgress?.('Rapport wordt lokaal omgezet (met vergrendeld skelet en broncontrole)...');
+  if (
+    params.pipelineMode === 'local' ||
+    !keyAvailable ||
+    (params.pipelineMode === 'verbatim' && skeleton.sections.length > 0)
+  ) {
+    onProgress?.(
+      params.pipelineMode === 'verbatim' && keyAvailable
+        ? 'Rapport wordt woordelijk en deterministisch in de A4-huisstijl gezet (zonder API-verbruik)...'
+        : 'Rapport wordt lokaal omgezet (met vergrendeld skelet en broncontrole)...',
+    );
     const localReport = parseMarkdownLocally(
       params.rawResearch,
       params.partyManifesto,
@@ -1578,6 +1610,7 @@ async function executeParseReport(
     const grounding = auditAndEnforceSourceGrounding(sanitizedRawResearch, localReport, skeleton, {
       preserveOriginalOnly: true,
     });
+    const finalReport = normalizeReportTypography(grounding.report);
     const auditMeta: PipelineAuditMetadata = {
       lockedTableCount: grounding.lockedTableCount,
       intactTableCount: grounding.intactTableCount,
@@ -1588,12 +1621,12 @@ async function executeParseReport(
       sectionOrderValid: grounding.sectionOrderValid,
       sectionOrderIssues: grounding.sectionOrderIssues,
     };
-    const integrity = verifyReportIntegrity(params.rawResearch, grounding.report, auditMeta);
+    const integrity = verifyReportIntegrity(params.rawResearch, finalReport, auditMeta);
     return {
-      report: grounding.report,
+      report: finalReport,
       integrity,
       auditMeta,
-      modeUsed: 'local' as const,
+      modeUsed: params.pipelineMode === 'verbatim' && keyAvailable ? ('verbatim' as const) : ('local' as const),
       fallbackReason: keyAvailable ? undefined : ('no_api_key' as const),
     };
   }
@@ -1608,9 +1641,10 @@ async function executeParseReport(
     },
   });
 
-  const { masked: llmSafeMarkdown, imageMap } = protectDataImagesForLlm(sanitizedRawResearch);
+  const { masked: imgMaskedMarkdown, imageMap } = protectDataImagesForLlm(sanitizedRawResearch);
+  const { masked: llmSafeMarkdown, codeMap } = protectCodeBlocksForLlm(imgMaskedMarkdown);
   const llmSkeleton =
-    imageMap.size > 0
+    imageMap.size > 0 || codeMap.size > 0
       ? extractDocumentSkeleton(
           llmSafeMarkdown,
           params.partyManifesto,
@@ -1660,10 +1694,15 @@ async function executeParseReport(
         schema: PASS1_SCHEMA,
         label,
         rejectOnMaxTokens: markdownChunk.length > 6500,
+        onProgress,
       });
       return [single.data];
     } catch (err) {
-      if (markdownChunk.length <= 6500) {
+      const errMsg = err instanceof Error ? err.message : String(err ?? '');
+      if (
+        markdownChunk.length <= 6500 ||
+        /RESOURCE_EXHAUSTED|\b429\b|API_KEY_INVALID|PERMISSION_DENIED/i.test(errMsg)
+      ) {
         throw err;
       }
       const subChunks = splitMarkdownIntoChunks(
@@ -1674,16 +1713,22 @@ async function executeParseReport(
         throw err;
       }
       console.warn(`[${label}] opgesplitst in ${subChunks.length} subdelen na fout/MAX_TOKENS.`);
-      const nested = await runWithConcurrency(subChunks, LLM_CONCURRENCY, async (sub, idx) => {
-        const res = await callGeminiJson<Pass1Result>({
-          ai,
-          systemInstruction: PASS1_SYSTEM_INSTRUCTION,
-          contents: buildPass1Prompt(sub, `subselectie ${idx + 1}/${subChunks.length}`),
-          schema: PASS1_SCHEMA,
-          label: `${label}.${idx + 1}`,
-        });
-        return res.data;
-      });
+      const nested = await runWithConcurrency(
+        subChunks,
+        LLM_CONCURRENCY,
+        async (sub, idx) => {
+          const res = await callGeminiJson<Pass1Result>({
+            ai,
+            systemInstruction: PASS1_SYSTEM_INSTRUCTION,
+            contents: buildPass1Prompt(sub, `subselectie ${idx + 1}/${subChunks.length}`),
+            schema: PASS1_SCHEMA,
+            label: `${label}.${idx + 1}`,
+            onProgress,
+          });
+          return res.data;
+        },
+        INTER_CALL_DELAY_MS,
+      );
       return nested;
     }
   };
@@ -1704,11 +1749,15 @@ async function executeParseReport(
       const singleParts = await runPass1ChunkWithSplit(chunks[0], 'Pass 1 (extractie)');
       pass1Data = singleParts.length === 1 ? singleParts[0] : mergePass1Chunks(singleParts);
     } catch (firstErr) {
+      const firstErrMsg = firstErr instanceof Error ? firstErr.message : String(firstErr ?? '');
+      if (/RESOURCE_EXHAUSTED|\b429\b|API_KEY_INVALID|PERMISSION_DENIED/i.test(firstErrMsg)) {
+        throw firstErr;
+      }
       const fallbackChunks = splitMarkdownIntoChunks(bodyMarkdown, 11000);
       if (fallbackChunks.length <= 1) {
         throw firstErr;
       }
-      console.warn('Pass 1 enkelvoudige extractie onvolledig; schakel over naar parallelle opsplitsing.');
+      console.warn('Pass 1 enkelvoudige extractie onvolledig; schakel over naar gepaceerde opsplitsing.');
       let completedFallback = 0;
       const results = await runWithConcurrency(
         fallbackChunks,
@@ -1720,17 +1769,19 @@ async function executeParseReport(
             contents: buildPass1Prompt(chunk, `tekstblok ${i + 1}/${fallbackChunks.length}`),
             schema: PASS1_SCHEMA,
             label: `Pass 1 blok ${i + 1}`,
+            onProgress,
           });
           completedFallback += 1;
           onProgress?.(`Pass 1: ${completedFallback} van ${fallbackChunks.length} brondelen verwerkt...`);
           return resChunk.data;
         },
+        INTER_CALL_DELAY_MS,
       );
       pass1Data = mergePass1Chunks(results);
     }
   } else {
     let completedPass1 = 0;
-    onProgress?.(`Pass 1: ${chunks.length} vergrendelde brondelen parallel extraheren...`);
+    onProgress?.(`Pass 1: ${chunks.length} vergrendelde brondelen gepaceerd extraheren...`);
     const chunkNestedResults = await runWithConcurrency(
       chunks,
       LLM_CONCURRENCY,
@@ -1744,6 +1795,7 @@ async function executeParseReport(
         onProgress?.(`Pass 1: ${completedPass1} van ${chunks.length} brondelen verwerkt...`);
         return resParts;
       },
+      INTER_CALL_DELAY_MS,
     );
     pass1Data = mergePass1Chunks(chunkNestedResults.flat());
   }
@@ -1804,6 +1856,7 @@ async function executeParseReport(
       contents: buildPass2BatchInput(pass1ForPass2, firstBatch, true),
       schema: PASS2_SCHEMA,
       label: 'Pass 2 (redactionele verrijking)',
+      onProgress,
     });
 
     const enrichedItems: unknown[] = Array.isArray(pass2First.data.items)
@@ -1818,7 +1871,7 @@ async function executeParseReport(
     if (remainingSlices.length > 0) {
       let completedSections = firstBatch.length;
       onProgress?.(
-        `Pass 2: overige ${allSections.length - firstBatch.length} standpunten parallel redigeren (${completedSections}/${allSections.length} klaar)...`,
+        `Pass 2: overige ${allSections.length - firstBatch.length} standpunten gepaceerd redigeren (${completedSections}/${allSections.length} klaar)...`,
       );
 
       const batchResults = await runWithConcurrency(
@@ -1834,6 +1887,7 @@ async function executeParseReport(
               schema: PASS2_SECTION_BATCH_SCHEMA,
               label: batchLabel,
               rejectOnMaxTokens: batchSlice.length > 1,
+              onProgress,
             });
             completedSections += batchSlice.length;
             onProgress?.(
@@ -1841,7 +1895,11 @@ async function executeParseReport(
             );
             return Array.isArray(batchRes.data.items) ? batchRes.data.items : [];
           } catch (batchErr) {
-            if (batchSlice.length <= 1) {
+            const batchErrMsg = batchErr instanceof Error ? batchErr.message : String(batchErr ?? '');
+            if (
+              batchSlice.length <= 1 ||
+              /RESOURCE_EXHAUSTED|\b429\b|API_KEY_INVALID|PERMISSION_DENIED/i.test(batchErrMsg)
+            ) {
               throw batchErr;
             }
             console.warn(`[${batchLabel}] batch mislukt; verwerkt secties afzonderlijk.`);
@@ -1853,6 +1911,7 @@ async function executeParseReport(
                 contents: buildPass2BatchInput(pass1ForPass2, [singleSection], false),
                 schema: PASS2_SECTION_BATCH_SCHEMA,
                 label: `Pass 2 sectie ${singleSection.number}`,
+                onProgress,
               });
               if (Array.isArray(singleRes.data.items)) {
                 singleItems.push(...singleRes.data.items);
@@ -1865,6 +1924,7 @@ async function executeParseReport(
             return singleItems;
           }
         },
+        INTER_CALL_DELAY_MS,
       );
 
       for (const batchItems of batchResults) {
@@ -1969,6 +2029,13 @@ async function executeParseReport(
   );
   if (imageMap.size > 0) {
     guardedReport = restoreDataImagesInReport(guardedReport, imageMap, {
+      introductionMarkdown: llmSkeleton.introductionMarkdown,
+      sectionMarkdowns: llmSkeleton.sections.map((s) => s.proseMarkdown || s.rawMarkdown),
+      conclusionMarkdown: llmSkeleton.conclusionMarkdown,
+    });
+  }
+  if (codeMap.size > 0) {
+    guardedReport = restoreCodeBlocksInReport(guardedReport, codeMap, {
       introductionMarkdown: llmSkeleton.introductionMarkdown,
       sectionMarkdowns: llmSkeleton.sections.map((s) => s.proseMarkdown || s.rawMarkdown),
       conclusionMarkdown: llmSkeleton.conclusionMarkdown,
@@ -2167,13 +2234,35 @@ async function startServer() {
 
     const apiKey = process.env.GEMINI_API_KEY;
     const keyAvailable = hasValidGeminiApiKey(apiKey);
+    const preSanitized =
+      validated.pipelineMode === 'verbatim'
+        ? cleanDeepResearchArtifacts(validated.rawResearch)
+        : '';
+    const preSkeleton =
+      validated.pipelineMode === 'verbatim' && preSanitized
+        ? extractDocumentSkeleton(
+            preSanitized,
+            validated.partyManifesto,
+            validated.metadata as Parameters<typeof extractDocumentSkeleton>[2],
+          )
+        : null;
 
-    if (validated.pipelineMode === 'local' || !keyAvailable) {
-      const immediateResult = await executeParseReport({
-        apiKey,
-        ...validated,
-      });
-      res.json({ immediate: true, ...immediateResult });
+    if (
+      validated.pipelineMode === 'local' ||
+      !keyAvailable ||
+      (validated.pipelineMode === 'verbatim' && preSkeleton && preSkeleton.sections.length > 0)
+    ) {
+      try {
+        const immediateResult = await executeParseReport({
+          apiKey,
+          ...validated,
+        });
+        res.json({ immediate: true, ...immediateResult });
+      } catch (err: unknown) {
+        console.error('Immediate parse error:', err);
+        const mapped = mapGeminiHttpError(err, 'Rapportopmaak');
+        res.status(mapped.statusCode).json({ error: mapped.error });
+      }
       return;
     }
 

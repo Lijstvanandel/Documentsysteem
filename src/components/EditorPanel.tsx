@@ -461,7 +461,7 @@ export function EditorPanel({
               </div>
               <p className="text-[11px] text-slate-500 leading-normal">
                 {pipelineMode === 'verbatim'
-                  ? 'Zet uw volledige brontekst woordelijk — zonder tekstwijziging — over in de A4-huisstijl; koppen, tabellen en bronnen blijven exact behouden.'
+                  ? 'Zet gestructureerde Markdown direct en woordelijk — zonder API-quotum of tekstwijziging — over in de A4-huisstijl; bij ongestructureerde tekst wordt Gemini ingezet.'
                   : pipelineMode === 'local'
                     ? 'Zet Markdown, tabellen, citaten, partijstandpunten en literatuurlijst direct in de browser om — zonder Gemini API-sleutel.'
                     : 'Optioneel (past tekst aan): herschrijft alinea’s redactioneel voor kortere zinsritmes en voegt archetypen en actiekaders toe.'}
@@ -500,7 +500,11 @@ export function EditorPanel({
                 {isGenerating ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin text-[#EAB308]" />
-                    <span>Pijplijn draait (Gemini 4 Hydrogen)...</span>
+                    <span>
+                      {pipelineMode === 'verbatim'
+                        ? 'Rapport woordelijk opmaken...'
+                        : 'AI-pijplijn draait (Gemini 4 Hydrogen)...'}
+                    </span>
                   </>
                 ) : (
                   <>

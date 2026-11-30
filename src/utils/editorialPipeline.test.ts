@@ -4,13 +4,16 @@ import {
   checkBurstiness,
   extractBibliographyFromMarkdown,
   extractNumbersAndYears,
+  extractRetryDelayMs,
   findBlacklistMatches,
   isRateLimitOrServiceError,
   isRetryableGeminiError,
   mergePass1Chunks,
   normalizeTypography,
   parseInlineFormattingSegments,
+  protectCodeBlocksForLlm,
   protectDataImagesForLlm,
+  restoreCodeBlocksInReport,
   restoreDataImagesInReport,
   runWithConcurrency,
   splitMarkdownIntoChunks,
@@ -680,4 +683,107 @@ test('renderProseParagraphHtml renders fenced code blocks, inline images, bold s
   assert.ok(clauseHtml.includes('class="os-numbered-clause"'));
   assert.ok(clauseHtml.includes('<span class="os-clause-num">1.</span>'));
 });
+
+test('extractRetryDelayMs parses retryDelay hints and clamps to 1s..45s', () => {
+  assert.equal(
+    extractRetryDelayMs(new Error('429 RESOURCE_EXHAUSTED {"retryDelay":"15s"}')),
+    15_000,
+  );
+  assert.equal(
+    extractRetryDelayMs(new Error('Quota exceeded, please retry in 12.4s.')),
+    12_400,
+  );
+  assert.equal(
+    extractRetryDelayMs(new Error('Please retry in 120s.')),
+    45_000,
+  );
+  assert.equal(extractRetryDelayMs(new Error('Generic 500 failure')), null);
+});
+
+test('withRetry uses rateLimitBaseDelayMs and hinted delay on 429 errors', async () => {
+  const delays: number[] = [];
+  let attempts = 0;
+  const result = await withRetry(
+    async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new Error('429 RESOURCE_EXHAUSTED');
+      }
+      if (attempts === 2) {
+        throw new Error('429 RESOURCE_EXHAUSTED retryDelay: "2s"');
+      }
+      return 'ok';
+    },
+    {
+      maxAttempts: 4,
+      baseDelayMs: 1,
+      rateLimitBaseDelayMs: 10,
+      jitterRatio: 0,
+      onRetry: (_err, _attempt, delayMs) => {
+        delays.push(delayMs);
+      },
+    },
+  );
+  assert.equal(result, 'ok');
+  assert.equal(attempts, 3);
+  assert.equal(delays[0], 10);
+  assert.equal(delays[1], 2000);
+});
+
+test('runWithConcurrency paces sequential worker items when delayBetweenMs is configured', async () => {
+  const timestamps: number[] = [];
+  const results = await runWithConcurrency(
+    [1, 2, 3],
+    1,
+    async (item) => {
+      timestamps.push(Date.now());
+      return item * 2;
+    },
+    25,
+  );
+  assert.deepEqual(results, [2, 4, 6]);
+  assert.equal(timestamps.length, 3);
+  assert.ok(timestamps[2] - timestamps[0] >= 35);
+});
+
+test('protectCodeBlocksForLlm and restoreCodeBlocksInReport mask large code blocks and restore missing placeholders', () => {
+  const geoJsonBlock = '```json\n{\n  "type": "FeatureCollection",\n  "features": [1, 2, 3]\n}\n```';
+  const jsBlock = '```javascript\nconst layer = "AHN4";\n```';
+  const source = [
+    '# Rapport',
+    'Inleidende tekst.',
+    '## 1. Kaartdata',
+    jsBlock,
+    'Uitleg tussen code.',
+    geoJsonBlock,
+  ].join('\n\n');
+
+  const protectedCode = protectCodeBlocksForLlm(source);
+  assert.equal(protectedCode.codeMap.size, 2);
+  assert.ok(protectedCode.masked.includes('[[OS_CODE_1]]'));
+  assert.ok(protectedCode.masked.includes('[[OS_CODE_2]]'));
+  assert.ok(!protectedCode.masked.includes('FeatureCollection'));
+
+  const mockReport = normalizeReportData({
+    introduction: { title: 'Inleiding', subtitle: '', paragraphs: ['Inleidende tekst.'] },
+    items: [
+      {
+        number: '1',
+        title: 'Kaartdata',
+        proseParagraphs: ['[[OS_CODE_1]]', 'Uitleg tussen code.'],
+      },
+    ],
+    conclusion: { title: 'Conclusie', paragraphs: [] },
+    bibliography: [],
+  });
+
+  const restored = restoreCodeBlocksInReport(mockReport, protectedCode.codeMap, {
+    introductionMarkdown: 'Inleidende tekst.',
+    sectionMarkdowns: ['[[OS_CODE_1]]\n\nUitleg tussen code.\n\n[[OS_CODE_2]]'],
+  });
+  assert.equal(restored.items[0].proseParagraphs[0], jsBlock);
+  assert.equal(restored.items[0].proseParagraphs[1], 'Uitleg tussen code.');
+  assert.equal(restored.items[0].proseParagraphs[2], geoJsonBlock);
+});
+
 
