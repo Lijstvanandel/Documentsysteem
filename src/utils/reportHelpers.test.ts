@@ -521,4 +521,42 @@ test('buildTableOfContents({ omitEmpty: true }) and generateStandaloneWebHtml om
   assert.ok(!richHtml.includes('id="literatuurlijst"'));
 });
 
+test('normalizeReportData repairs banner header tables, drops Deep Research-rapport sources, replaces single-header captions, and strips bare Consensus context', () => {
+  const report = normalizeReportData({
+    items: [
+      {
+        number: '9',
+        title: 'Regenboogbeleid',
+        consensusPercentage: 90,
+        consensusContext: 'Consensus**',
+        tables: [
+          {
+            caption: '',
+            headers: ['Interventie Gemeente (Regenboogbeleid)', '', ''],
+            rows: [
+              ['Interventie Gemeente', 'Beleidsdomein', 'Oordeel Lijst van Andel'],
+              ['Regenboogvlag', 'Symboliek', 'Onderzoek'],
+            ],
+            unitAndSource: 'Bron: Deep Research-rapport (sectie 12)',
+          },
+          {
+            caption: 'Beleidsdomein',
+            headers: ['Onderwerp', 'Beleidsdomein'],
+            rows: [['Subsidie', 'Welzijn']],
+          },
+        ],
+      },
+    ],
+  });
 
+  assert.equal(report.items[0].consensusContext, '');
+  assert.equal(report.items[0].tables[0].caption, 'Interventie Gemeente (Regenboogbeleid)');
+  assert.deepEqual(report.items[0].tables[0].headers, [
+    'Interventie Gemeente',
+    'Beleidsdomein',
+    'Oordeel Lijst van Andel',
+  ]);
+  assert.equal(report.items[0].tables[0].rows.length, 1);
+  assert.equal(report.items[0].tables[0].unitAndSource, undefined);
+  assert.equal(report.items[0].tables[1].caption, 'Regenboogbeleid — kernoverzicht');
+});

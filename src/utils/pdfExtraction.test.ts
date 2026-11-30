@@ -193,5 +193,34 @@ test('stitchExtractedPdfChunks preserves # headings inside fenced code blocks ac
   assert.ok(stitched.includes('## 2. Database'));
 });
 
+test('stitchExtractedPdfChunks heals mid-bullet sentence splits across page batch boundaries and strips leading page number', () => {
+  const stitched = stitchExtractedPdfChunks([
+    {
+      startPage: 1,
+      endPage: 4,
+      markdown: [
+        '## 1. Kernstandpunt',
+        '',
+        '- **Integrale aanpak:** Gemeenten dienen achter',
+      ].join('\n'),
+    },
+    {
+      startPage: 5,
+      endPage: 8,
+      markdown: [
+        '5',
+        'de eigen voordeur op te zoeken om knelpunten vroeg op te sporen.',
+        '',
+        '- **Volgend punt:** Heldere kaders.',
+      ].join('\n'),
+    },
+  ]);
 
-
+  assert.ok(
+    stitched.includes(
+      '- **Integrale aanpak:** Gemeenten dienen achter de eigen voordeur op te zoeken om knelpunten vroeg op te sporen.',
+    ),
+  );
+  assert.ok(!stitched.includes('\n5\n'));
+  assert.ok(stitched.includes('- **Volgend punt:** Heldere kaders.'));
+});

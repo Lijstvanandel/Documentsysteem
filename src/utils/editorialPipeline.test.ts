@@ -366,7 +366,10 @@ test('splitMarkdownIntoChunks and stripBibliographyForLlmPass ignore headings in
   assert.ok(chunks.some((c) => c.includes('CREATE TABLE flights (id uuid primary key);')));
 });
 
-import { cleanDeepResearchArtifacts } from './editorialPipeline';
+import {
+  cleanDeepResearchArtifacts,
+  parseConsensusLine,
+} from './editorialPipeline';
 
 test('cleanDeepResearchArtifacts cleans HTML comments, bullet glyphs, disclaimers, $CO_2$, U+FFFD hyphenation, and superscript chips without altering decimals or code blocks', () => {
   const raw = [
@@ -424,4 +427,124 @@ Gemeente Steenwijkerland (2026). Omgevingsvisie 2040. https://steenwijkerland.nl
   assert.ok(refs[2].includes('Gemeente Steenwijkerland (2026)'));
 });
 
+test('mergePass1Chunks remaps colliding Q001/F001 IDs per chunk so sections never contaminate each other', () => {
+  const merged = mergePass1Chunks([
+    {
+      cover: {
+        title: 'Hoofdstuk 8',
+        chapterLabel: 'Hoofdstuk 8',
+        subtitle: '',
+        author: 'Sammy van Andel',
+        locationDate: '',
+        website: 'Onafhankelijksteenwijkerland.nl',
+      },
+      introductionText: 'Inleiding.',
+      lockedFacts: [{ factId: 'F001', claimWithExactNumbers: '90% steun', apaKey: 'Raad 2025' }],
+      lockedQuotes: [
+        {
+          quoteId: 'Q001',
+          exactQuote: 'Geen enkele overheid hoort achter de voordeur te regeren in een vrije samenleving.',
+          apaCitation: 'Burgerinitiatief (2025)',
+        },
+      ],
+      sections: [
+        {
+          number: '1',
+          title: 'Vrijheid achter de voordeur',
+          partyManifestoQuote: '',
+          exactRatioPercentage: 90,
+          ratioContext: 'Brede consensus',
+          factIds: ['F001'],
+          quoteIds: ['Q001'],
+          rawText: 'Sectie 1 tekst.',
+          tables: [],
+        },
+      ],
+      conclusionText: '',
+      bibliography: [],
+    },
+    {
+      cover: {
+        title: 'Hoofdstuk 8',
+        chapterLabel: 'Hoofdstuk 8',
+        subtitle: '',
+        author: 'Sammy van Andel',
+        locationDate: '',
+        website: 'Onafhankelijksteenwijkerland.nl',
+      },
+      introductionText: '',
+      lockedFacts: [{ factId: 'F001', claimWithExactNumbers: '100% handhaving', apaKey: 'Wet 2024' }],
+      lockedQuotes: [
+        {
+          quoteId: 'Q001',
+          exactQuote: 'Het college voert jaarlijks regenboogacties uit binnen het bestaande budget.',
+          apaCitation: 'Gemeenteraad (2024)',
+        },
+      ],
+      sections: [
+        {
+          number: '9',
+          title: 'Regenboogbeleid',
+          partyManifestoQuote: '',
+          exactRatioPercentage: 55,
+          ratioContext: 'Verdeeld',
+          factIds: ['F001'],
+          quoteIds: ['Q001'],
+          rawText: 'Sectie 9 tekst.',
+          tables: [],
+        },
+      ],
+      conclusionText: 'Slot.',
+      bibliography: [],
+    },
+  ]);
 
+  assert.equal(merged.lockedFacts.length, 2);
+  assert.equal(merged.lockedQuotes.length, 2);
+  assert.deepEqual(merged.sections[0].quoteIds, ['Q001']);
+  assert.deepEqual(merged.sections[1].quoteIds, ['Q002']);
+  assert.deepEqual(merged.sections[0].factIds, ['F001']);
+  assert.deepEqual(merged.sections[1].factIds, ['F002']);
+});
+
+test('cleanDeepResearchArtifacts and normalizeTypography strip Unicode superscripts without touching m²/CO₂, decode Euro entities, and fix glued PDF words', () => {
+  const input =
+    'De zaal van 120 m² stoot minder CO₂ uit.¹ Het bedrag is Euro; 4.500 en &euro;250 voorlokale initiatieven achterlandelijke dorpen volgens B&W (2025,10 september) vanB&W t.o.v.Burgerinitiatief.¹²';
+  const cleaned = normalizeTypography(cleanDeepResearchArtifacts(input));
+
+  assert.ok(cleaned.includes('120 m²'));
+  assert.ok(cleaned.includes('CO₂'));
+  assert.ok(!cleaned.includes('¹'));
+  assert.ok(!cleaned.includes('².') && !cleaned.includes('¹²'));
+  assert.ok(!cleaned.includes('Euro;'));
+  assert.ok(!cleaned.includes('&euro;'));
+  assert.ok(cleaned.includes('€ 4.500'));
+  assert.ok(cleaned.includes('€250'));
+  assert.ok(cleaned.includes('voor lokale initiatieven'));
+  assert.ok(cleaned.includes('achter landelijke dorpen'));
+  assert.ok(cleaned.includes('(2025, 10 september)'));
+  assert.ok(cleaned.includes('van B&W'));
+  assert.ok(cleaned.includes('t.o.v. Burgerinitiatief'));
+});
+
+test('parseConsensusLine cleanly parses bold markdown consensus lines with or without bullets and contexts', () => {
+  const numeric = parseConsensusLine('- **Consensus: 90% (zeer brede overeenstemming)**');
+  assert.deepEqual(numeric, {
+    kind: 'numeric',
+    percentage: 90,
+    context: 'zeer brede overeenstemming',
+  });
+
+  const bareNumeric = parseConsensusLine('**Consensus: 90%**');
+  assert.deepEqual(bareNumeric, {
+    kind: 'numeric',
+    percentage: 90,
+    context: '',
+  });
+
+  const qual = parseConsensusLine('**Consensus:** Consensus: Gematigd / Verdeeld');
+  assert.deepEqual(qual, {
+    kind: 'qualitative',
+    cleanValue: 'Gematigd / Verdeeld',
+  });
+});

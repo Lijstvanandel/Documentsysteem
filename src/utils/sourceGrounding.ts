@@ -123,9 +123,17 @@ export function auditAndEnforceSourceGrounding(
   let intactTableCount = 0;
   const lockedTableCount = skeleton?.lockedTableCount ?? 0;
 
+  const normalizedSkeletonSections = (skeleton?.sections ?? []).map((s) => ({
+    number: s.number,
+    normText: normalizeForSourceMatch(s.rawMarkdown),
+  }));
+
   const auditedItems = report.items.map((item, idx) => {
     const skeletonMatch =
       skeleton?.sections.find((s) => s.number === item.number) ?? skeleton?.sections[idx];
+    const sectionNormText = skeletonMatch
+      ? normalizeForSourceMatch(skeletonMatch.rawMarkdown)
+      : '';
 
     let nextTables: ReportTable[] = item.tables.map((t) => ({ ...t }));
     if (skeletonMatch && skeletonMatch.lockedTables.length > 0) {
@@ -166,9 +174,7 @@ export function auditAndEnforceSourceGrounding(
     const verifiedQuotes: EvidenceQuote[] = [];
     for (const eq of item.evidenceQuotes) {
       const verdict = evaluateEvidenceQuoteGrounding(eq, rawSource, normalizedSource);
-      if (verdict.valid) {
-        verifiedQuotes.push(eq);
-      } else {
+      if (!verdict.valid) {
         blockedCitations.push({
           sectionNumber: item.number,
           sectionTitle: item.title,
@@ -176,7 +182,34 @@ export function auditAndEnforceSourceGrounding(
           apaCitation: eq.apaCitation,
           reason: verdict.reason,
         });
+        continue;
       }
+
+      if (
+        eq.quote.trim() &&
+        sectionNormText.length > 60 &&
+        normalizedSkeletonSections.length > 1 &&
+        !isQuoteSubstringInSource(eq.quote, sectionNormText)
+      ) {
+        const foundInOtherSection = normalizedSkeletonSections.some(
+          (other) =>
+            other.number !== skeletonMatch?.number &&
+            other.normText.length > 40 &&
+            isQuoteSubstringInSource(eq.quote, other.normText),
+        );
+        if (foundInOtherSection) {
+          blockedCitations.push({
+            sectionNumber: item.number,
+            sectionTitle: item.title,
+            quote: eq.quote,
+            apaCitation: eq.apaCitation,
+            reason: 'no_source_match',
+          });
+          continue;
+        }
+      }
+
+      verifiedQuotes.push(eq);
     }
 
     const safeMarginNotes = item.marginNotes.filter((note) => {

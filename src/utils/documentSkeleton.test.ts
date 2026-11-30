@@ -213,4 +213,23 @@ Nadere meting nodig.
   assert.ok(skel.conclusionMarkdown.includes('1. Eerste aanbeveling'));
 });
 
+test('extractLockedTablesFromMarkdown promotes sparse banner header row into table caption and first data row into headers', () => {
+  const md = `## 9. Regenboogbeleid
+| Interventie Gemeente (Regenboogbeleid) | | |
+| :--- | :--- | :--- |
+| Interventie Gemeente | Beleidsdomein | Oordeel Lijst van Andel |
+| Jaarlijks hijsen vlag | Symboliek | Neutraal |
+| Budget € 5.000 | Cultuur | Kostenbesparing |
+`;
 
+  const { lockedTables } = extractLockedTablesFromMarkdown(md, 'Regenboogbeleid');
+  assert.equal(lockedTables.length, 1);
+  assert.equal(lockedTables[0].caption, 'Interventie Gemeente (Regenboogbeleid)');
+  assert.deepEqual(lockedTables[0].headers, [
+    'Interventie Gemeente',
+    'Beleidsdomein',
+    'Oordeel Lijst van Andel',
+  ]);
+  assert.equal(lockedTables[0].rows.length, 2);
+  assert.equal(lockedTables[0].rows[0][0], 'Jaarlijks hijsen vlag');
+});

@@ -14,6 +14,7 @@ import {
   isRetryableGeminiError,
   mergePass1Chunks,
   normalizeReportTypography,
+  parseConsensusLine,
   runWithConcurrency,
   splitMarkdownIntoChunks,
   stripBibliographyForLlmPass,
@@ -131,7 +132,7 @@ HARDE BEPERKINGEN (ZERO-HALLUCINATION & COMPACTE JSON):
 1. Verwijder, verander, rond af of herformuleer GEEN enkel getal, bedrag, percentage, jaartal of meeteenheid (zoals 2.994 of 9,2%).
 2. Bewaar UITSLUITEND echte letterlijke citaten van minimaal 6 woorden met een traceerbare externe spreker of gedateerde bron (met volledig auteurs-/organisatienummer én jaartal) uit de brontekst karakter-voor-karakter als apart citaat-object met QuoteID (Q001, Q002...). Extraheer NOOIT gewone zinnen uit het rapport zelf als citaat met "(z.d.)" of met uitsluitend een los voetnootcijfer (zoals "3", "4", "23, 4") of "Sammy van Andel" / "Onafhankelijksteenwijkerland.nl" als bron, en extraheer NOOIT losse kernwoorden van 1 tot 5 woorden.
 3. lockedFacts: noteer uitsluitend compacte atomaire feitenregels (max. 1 korte zin per feit) met exacte cijfers/jaartallen/bedragen en APA-sleutel (F001, F002...); herhaal GEEN volledige alinea's in lockedFacts.
-4. Zet alle ruwe Markdown-tabellen om naar gestructureerde header- en rij-arrays in tables[] met ALLE kolommen en ALLE rijen intact, zonder cellen samen te voegen of in te korten. Sla lege website-filterbalken, generieke "Kolom | Kolom"-sjablonen, losse legenda's ("Alle stations", "Legenda") én losse X-as-schaalwaarden van staafdiagrammen (zoals "0 | 1.000 | 2.000 | 3.000") over, en voeg vervolgtabellen met identieke koppen samen tot één tabel. Plaats elke infographic-tabel slechts éénmaal bij de hoofdtabelsectie waar hij inhoudelijk thuishoort en laat Markdown-tabelregels weg uit rawText.
+4. Zet alle ruwe Markdown-tabellen om naar gestructureerde header- en rij-arrays in tables[] met ALLE kolommen en ALLE rijen intact, zonder cellen samen te voegen of in te korten. Zet een tabeltitel NOOIT als enige gevulde cel in de bovenste kolomkoppenrij met lege buurcellen ("| Titel | | |"): zet de titel in caption en de echte kolomkoppen in headers[]. Sla lege website-filterbalken, generieke "Kolom | Kolom"-sjablonen, losse legenda's ("Alle stations", "Legenda") én losse X-as-schaalwaarden van staafdiagrammen (zoals "0 | 1.000 | 2.000 | 3.000") over, en voeg vervolgtabellen met identieke koppen samen tot één tabel. Plaats elke infographic-tabel slechts éénmaal bij de hoofdtabelsectie waar hij inhoudelijk thuishoort, laat Markdown-tabelregels weg uit rawText en verzin NOOIT "Bron: Deep Research-rapport" in unitAndSource.
 5. Voeg GEEN interpretatie of politiek commentaar toe.
 6. exactRatioPercentage: vul UITSLUITEND een getal (0-100) in als de brontekst expliciet een echte procentuele verhouding of deel-van-geheel-aandeel geeft (bijv. "20 van 24 raadszetels = 83%" of "57% van ondervraagden is voor"). Gebruik dit NOOIT voor weegfactoren (zoals "factor 1,75 tot 2,0" of "2x"), reistijdmutaties, eurobedragen of willekeurige getallen; laat dit bij twijfel strikt null.
 7. partyManifestoQuote: neem uitsluitend tekst uit TEKSTVAK 2 over wanneer dat partijstandpunt inhoudelijk over exact hetzelfde onderwerp gaat als deze sectie. Is TEKSTVAK 2 leeg of gaat het over een ander beleidsterrein, laat partyManifestoQuote strikt leeg "".
@@ -249,7 +250,7 @@ STIJL- EN RITMEREGELS (DE-AI-FICATIE):
 
 ARCHETYPEN & CONSENSUSMETER-REGELS:
 1. Kies per sectie het passende archetype voor visueel ritme:
-   - "A4_DATA_EVIDENCE" zodra een tabel 3+ kolommen telt of meerdere kerncijfers groepeert; geef de tabel een actieve, inhoudelijke titel (kopieer NOOIT simpelweg de kolomkoppen als titel!) en een unitAndSource-regel. Behoud ALLE rijen en ALLE kolommen uit Pass 1 volledig en zonder weglatingen!
+   - "A4_DATA_EVIDENCE" zodra een tabel 3+ kolommen telt of meerdere kerncijfers groepeert; geef de tabel een actieve, inhoudelijke titel (kopieer NOOIT simpelweg de kolomkoppen als titel!) en een letterlijke unitAndSource-regel alleen voor zover een echte externe bron of eenheid in de tekst staat (schrijf NOOIT "Bron: Deep Research-rapport"). Behoud ALLE rijen en ALLE kolommen uit Pass 1 volledig en zonder weglatingen!
    - "A3_ANALYSIS_MARGIN" voor verdiepende analyse met maximaal 2 beknopte marginNotes (max. 25 woorden: "quote", "apa" of "begrip" met inhoudelijke duiding). Herhaal nooit losse termen uit lopende tekst in zowel marginNotes als evidenceQuotes. Wijs nooit meer dan 2 opeenvolgende secties zonder anker toe aan A3.
    - "A5_DECISION_ACTION" als een sectie direct uitmondt in raadswerk, en vul concreteAction aan het einde van conclusie (en relevante actiesecties) met een concreet raadsinstrument (Motie / Amendement / Schriftelijke vragen).
 2. showConsensusMeter: zet dit UITSLUITEND op true als Pass 1 voor die sectie een expliciet exactRatioPercentage (getal 0-100) voor een echte zetelverhouding of peilings-/draagvlakratio heeft vastgesteld. Zet showConsensusMeter NOOIT op true voor weegfactoren ("factor 1,75 tot 2,0"), eurobedragen of reistijdpercentages; bij null of twijfel MOET showConsensusMeter false zijn en consensusPercentage null!
@@ -533,6 +534,32 @@ function buildPass2BatchInput(
 
 const VERBATIM_LABEL_PREFIX_REGEX =
   /^(?:\*\*|#{2,6}\s*)?(?:onderbouwing(?:\s*\([^)]+\))?|bewijsvoering(?:\s*(?:&|en)\s*(?:apa-?verwijzing|bronvermelding|bronnen))?|bronvermelding)(?:\*\*)?\s*:\s*(.*)$/i;
+const VERBATIM_META_NOT_APPLICABLE_REGEX =
+  /^(?:niet\s+van\s+toepassing|geen\s+letterlijk\s+citaat|ontbreken\s+van\s+(?:empirisch|direct)\s+bewijs)/i;
+
+function isSubstantiveVerbatimCitation(citation: string): boolean {
+  const trimmed = citation.replace(/[.,;:\s]+$/, '').trim();
+  if (!trimmed || trimmed.length < 4) return false;
+  if (/^(?:z\.?\s*d\.?|onbekend|niet\s+van\s+toepassing)$/i.test(trimmed)) return false;
+  if (/^\d+(?:\s*[,;\-–]\s*\d+)*$/.test(trimmed)) return false;
+  const alphaCount = (trimmed.match(/[a-zA-ZÀ-ÿ]/g) ?? []).length;
+  return alphaCount >= 4 || /https?:\/\//i.test(trimmed);
+}
+
+function extractVerbatimInlineQuotes(line: string): Array<{ quote: string; apaCitation: string }> {
+  const results: Array<{ quote: string; apaCitation: string }> = [];
+  const regex =
+    /[“"„]([^“”"\n]{18,})[”"“]\s*(?:\(([^()\n]{4,140})\)|[—–-]{1,2}\s*([^.\n]+(?:\.[^.\n]+)*))\.?/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(line)) !== null) {
+    const quote = match[1].trim();
+    const citation = (match[2] ?? match[3] ?? '').trim();
+    if (!quote || VERBATIM_META_NOT_APPLICABLE_REGEX.test(quote)) continue;
+    if (!isSubstantiveVerbatimCitation(citation)) continue;
+    results.push({ quote, apaCitation: citation });
+  }
+  return results;
+}
 
 function splitVerbatimProseAndBullets(
   rawText: string,
@@ -540,11 +567,15 @@ function splitVerbatimProseAndBullets(
 ): {
   proseParagraphs: string[];
   analysisBullets: Array<{ boldLead: string; text: string }>;
+  recoveredConsensus: { percentage: number; context: string } | null;
+  extractedQuotes: Array<{ quote: string; apaCitation: string }>;
 } {
   const cleaned = cleanDeepResearchArtifacts(String(rawText || ''));
   const lines = cleaned.replace(/\r\n/g, '\n').split('\n');
   const proseParagraphs: string[] = [];
   const analysisBullets: Array<{ boldLead: string; text: string }> = [];
+  const extractedQuotes: Array<{ quote: string; apaCitation: string }> = [];
+  let recoveredConsensus: { percentage: number; context: string } | null = null;
   let paraBuffer: string[] = [];
   let inCodeFence = false;
   let fenceLines: string[] = [];
@@ -581,23 +612,20 @@ function splitVerbatimProseAndBullets(
       continue;
     }
 
-    if (
-      stripNumericConsensus &&
-      /^(?:\*\*)?(?:consensus|draagvlak|steun)(?:\*\*)?\s*:\s*(?:\*\*)?\d{1,3}(?:[.,]\d+)?\s*%?/i.test(
-        trimmed,
-      )
-    ) {
+    const parsedConsensus = parseConsensusLine(trimmed);
+    if (parsedConsensus) {
       flushParagraph();
-      continue;
-    }
-
-    const consensusLabelMatch = trimmed.match(
-      /^(?:\*\*)?(?:consensus|draagvlak|steun)(?:\*\*)?\s*:\s*(.+)$/i,
-    );
-    if (consensusLabelMatch) {
-      flushParagraph();
-      const val = consensusLabelMatch[1].replace(/^\*\*|\*\*$/g, '').trim();
-      if (val) proseParagraphs.push(`**Consensus:** ${val}`);
+      if (parsedConsensus.kind === 'numeric') {
+        if (!recoveredConsensus) {
+          recoveredConsensus = {
+            percentage: parsedConsensus.percentage,
+            context: parsedConsensus.context,
+          };
+        }
+        // Always omit redundant numeric consensus prose line when meter is shown
+      } else if (!stripNumericConsensus || !recoveredConsensus) {
+        proseParagraphs.push(`**Consensus:** ${parsedConsensus.cleanValue}`);
+      }
       continue;
     }
 
@@ -616,8 +644,34 @@ function splitVerbatimProseAndBullets(
       flushParagraph();
       const remainder = labelMatch[1].replace(/^\*\*|\*\*$/g, '').trim();
       if (remainder && !/^niet\s+van\s+toepassing/i.test(remainder)) {
-        paraBuffer.push(remainder);
+        const inlineQuotes = extractVerbatimInlineQuotes(remainder);
+        if (inlineQuotes.length > 0) {
+          extractedQuotes.push(...inlineQuotes);
+        } else {
+          paraBuffer.push(remainder);
+        }
       }
+      continue;
+    }
+
+    // Literal quote + APA citation line (with optional bullet marker) -> keep in evidenceQuotes, not duplicated in Onderbouwing bullets
+    const quoteApaMatch = trimmed.match(
+      /^(?:[-*•]\s+|>\s*)?[“"„](.+?)[”"“]\s*[—–-]{1,2}\s*(.+)$/,
+    );
+    if (quoteApaMatch) {
+      const qText = quoteApaMatch[1].trim();
+      const apaText = quoteApaMatch[2].trim();
+      if (!VERBATIM_META_NOT_APPLICABLE_REGEX.test(qText) && isSubstantiveVerbatimCitation(apaText)) {
+        flushParagraph();
+        extractedQuotes.push({ quote: qText, apaCitation: apaText });
+        continue;
+      }
+    }
+
+    const inlineQuotes = extractVerbatimInlineQuotes(trimmed);
+    if (inlineQuotes.length > 0 && /^[-*•>\s“"„]/.test(trimmed)) {
+      flushParagraph();
+      extractedQuotes.push(...inlineQuotes);
       continue;
     }
 
@@ -660,6 +714,8 @@ function splitVerbatimProseAndBullets(
   return {
     proseParagraphs: proseParagraphs.filter(Boolean),
     analysisBullets,
+    recoveredConsensus,
+    extractedQuotes,
   };
 }
 
@@ -696,14 +752,56 @@ function mapPass1ToVerbatimReport(pass1Data: Pass1Result, skeleton?: DocumentSke
     },
     items: Array.isArray(pass1Data.sections)
       ? pass1Data.sections.map((s) => {
-          const quotes = (s.quoteIds ?? [])
+          const pass1Quotes = (s.quoteIds ?? [])
             .map((qid) => quoteMap.get(qid))
             .filter((q): q is Pass1Quote => Boolean(q))
             .map((q) => ({ quote: q.exactQuote, apaCitation: q.apaCitation }));
-          const hasRatio =
+          const hasPass1Ratio =
             typeof s.exactRatioPercentage === 'number' &&
             Number.isFinite(s.exactRatioPercentage);
-          const parsedBody = splitVerbatimProseAndBullets(s.rawText || '', hasRatio);
+          const parsedBody = splitVerbatimProseAndBullets(s.rawText || '', hasPass1Ratio);
+
+          const effectiveRatio = hasPass1Ratio
+            ? s.exactRatioPercentage!
+            : parsedBody.recoveredConsensus?.percentage ?? null;
+          const effectiveContext =
+            s.ratioContext?.trim() || parsedBody.recoveredConsensus?.context || '';
+
+          const mergedQuotes = [...pass1Quotes];
+          const seenQuoteKeys = new Set(
+            mergedQuotes.map((q) => q.quote.trim().toLowerCase().slice(0, 60)),
+          );
+          for (const eq of parsedBody.extractedQuotes) {
+            const key = eq.quote.trim().toLowerCase().slice(0, 60);
+            if (!seenQuoteKeys.has(key)) {
+              seenQuoteKeys.add(key);
+              mergedQuotes.push(eq);
+            }
+          }
+
+          // Suppress Onderbouwing bullets that verbatim-repeat an already extracted evidence quote
+          const filteredBullets = parsedBody.analysisBullets.filter((b) => {
+            const normBullet = `${b.boldLead} ${b.text}`.trim().toLowerCase();
+            return !mergedQuotes.some((q) => {
+              const qSlice = q.quote.trim().toLowerCase().slice(0, 48);
+              return qSlice.length >= 18 && normBullet.includes(qSlice);
+            });
+          });
+
+          const marginNotes: Array<{ kind: 'quote' | 'apa' | 'begrip'; text: string }> = [];
+          if (mergedQuotes.length > 0) {
+            const first = mergedQuotes[0];
+            if (first.quote) {
+              const words = first.quote.split(/\s+/);
+              const shortQuote =
+                words.length > 22 ? `${words.slice(0, 22).join(' ')}…` : first.quote;
+              marginNotes.push({ kind: 'quote', text: `“${shortQuote}”` });
+            }
+            if (first.apaCitation) {
+              marginNotes.push({ kind: 'apa', text: first.apaCitation });
+            }
+          }
+
           return {
             number: s.number,
             title: s.title,
@@ -712,14 +810,14 @@ function mapPass1ToVerbatimReport(pass1Data: Pass1Result, skeleton?: DocumentSke
                 ? 'A4_DATA_EVIDENCE'
                 : 'A3_ANALYSIS_MARGIN',
             partyManifestoQuote: s.partyManifestoQuote || '',
-            showConsensusMeter: hasRatio,
-            consensusPercentage: s.exactRatioPercentage ?? null,
-            consensusContext: s.ratioContext || '',
+            showConsensusMeter: effectiveRatio !== null,
+            consensusPercentage: effectiveRatio,
+            consensusContext: effectiveContext,
             proseParagraphs: parsedBody.proseParagraphs,
-            analysisBullets: parsedBody.analysisBullets,
-            marginNotes: [],
+            analysisBullets: filteredBullets,
+            marginNotes,
             tables: Array.isArray(s.tables) ? s.tables : [],
-            evidenceQuotes: quotes,
+            evidenceQuotes: mergedQuotes,
             concreteAction: null,
           };
         })
@@ -741,11 +839,11 @@ const PDF_EXTRACTION_INSTRUCTION = `Je bent een forensisch document- en statisti
 OPDRACHT: Zet de aangeleverde PDF of afbeelding (inclusief alle ingebedde grafieken, infographics, KPI-blokken, tijdlijnen en meer-koloms tabellen) om naar één volledig, schoon en direct bruikbaar Markdown-onderzoeksdocument voor verdere rapportverwerking.
 
 STRICTE REGELS (VOOR TEKST ÉN VISUELE STATISTIEKEN):
-1. LEES ELKE PAGINA IN EXACTE LEESVOLGORDE: Sla geen enkele pagina over en behoud strikt de volgorde van boven naar onder per pagina. Plaats vervolgrijen van een tabel bovenaan een pagina DIRECT bovenaan op die plek (en NOOIT onderaan na de literatuurlijst).
-2. DIGITALISEER VISUELE STATISTIEKEN ZONDER UI-RUIS: Zet echte KPI-blokken, staafdiagrammen, trajecttabellen, kostenoverzichten of tijdlijnen om naar nette Markdown-tabellen (\`| Kolom | ... |\`). Sla decoratieve dashboard-filterknoppen, losse legenda's (zoals "Alle stations", "Legenda", "Filter op...") én losse X-as-schaalwaarden onder grafieken (zoals \`0 | 1.000 | 2.000 | 3.000 | 4.000 | 5.000 stemmen\`) over. Geef genummerde infokaarten binnen een sectie GEEN \`##\`-hoofdstukniveau (gebruik \`###\` of vetgedrukte kopjes) zodat hoofdstuknummers doorlopend blijven. Voeg een doorlopende tabel met identieke kolommen over meerdere pagina's samen tot één tabel zonder een tweede kopje.
-3. NUL INFORMATIEVERLIES OP CIJFERS: Neem elk getal, bedrag (€), percentage (%), afstand (km), rijtijd (min), DRU-aantal, zetelaantal, stemcijfer, datum en bronvermelding exact en volledig over. Rond NOOIT af en schat NOOIT bij.
+1. LEES ELKE PAGINA IN EXACTE LEESVOLGORDE: Sla geen enkele pagina over en behoud strikt de volgorde van boven naar onder per pagina. Begint een pagina midden in een doorlopende zin of bullet van de vorige pagina, schrijf dat vervolg dan DIRECT bovenaan zonder nieuwe kop of bulletmarkering erboven; begint een pagina midden in een tabel, schrijf die vervolgrijen dan DIRECT bovenaan als \`| ... |\`.
+2. DIGITALISEER VISUELE STATISTIEKEN ZONDER UI-RUIS: Zet echte KPI-blokken, staafdiagrammen, trajecttabellen, kostenoverzichten of tijdlijnen om naar nette Markdown-tabellen (\`| Kolom | ... |\`) met ALLE echte kolomkoppen op rij 1 (plaats een tabeltitel NOOIT als enige cel in de bovenste rij gevolgd door lege kolommen zoals \`| Titel | | |\`). Sla decoratieve dashboard-filterknoppen, losse legenda's (zoals "Alle stations", "Legenda", "Filter op...") én losse X-as-schaalwaarden onder grafieken (zoals \`0 | 1.000 | 2.000 | 3.000 | 4.000 | 5.000 stemmen\`) over. Geef genummerde infokaarten binnen een sectie GEEN \`##\`-hoofdstukniveau (gebruik \`###\` of vetgedrukte kopjes) zodat hoofdstuknummers doorlopend blijven. Voeg een doorlopende tabel met identieke kolommen over meerdere pagina's samen tot één tabel zonder een tweede kopje.
+3. NUL INFORMATIEVERLIES OP CIJFERS: Neem elk getal, bedrag (gebruik altijd het echte euroteken \`€\`, nooit \`&euro;\` of \`Euro;\`), percentage (%), afstand (km), rijtijd (min), DRU-aantal, zetelaantal, stemcijfer, datum en bronvermelding exact en volledig over. Rond NOOIT af en schat NOOIT bij.
 4. HERSTEL WOORDGRENZEN & MEER-KOLOMS TABELLEN: Voeg nooit twee woorden samen (schrijf "voldoet juridisch", "direct te", "of fractienaam", "De Blesse", nooit "voldoetjuridisch", "directte", "offractienaam" of "deBlesse"), plaats altijd een spatie na een dubbele punt of komma buiten URL's en decimalen ("Data: Juridisch", "Kieswet, Juridische"), zet bullet-cirkels nooit als "O" vóór tekst ("Q4 2026", nooit "OQ4 2026"), controleer jaartallen ("2020", nooit "22020"), en herstel afgebroken woorden uit PDF-kolommen zonder losse regelbreuken midden in cellen of URL's.
-5. CITATEN & BRONNEN: Behoud letterlijke citaten tussen aanhalingstekens (\`"..."\`) intact en neem de volledige bronnenlijst / geciteerde werken onderaan op onder \`## Literatuurlijst\`, met aaneengesloten URL's zonder afgebroken regels.
+5. CITATEN & BRONNEN: Behoud letterlijke citaten tussen aanhalingstekens (\`"..."\`) intact zonder losse voetnoottekens zoals \`¹\` en neem de volledige bronnenlijst / geciteerde werken onderaan op onder \`## Literatuurlijst\`, met aaneengesloten URL's zonder afgebroken regels.
 6. UITVOERFORMAAT: Geef UITSLUITEND schone Markdown terug (met \`#\`, \`##\`, alinea's en \`|\`-tabellen), zonder inleidende chattekst.
 7. CODEBLOKKEN & TECHNISCHE SPECS: Als een pagina broncode, SQL-schema's, TypeScript-interfaces, JSON of prompt-sjablonen in een gekleurd of donker codevak bevat, zet die dan compact en exact over in een schoon Markdown-codeblok (\`\`\`sql, \`\`\`typescript, \`\`\`json of \`\`\`), zonder er een Markdown-tabel van te maken en zonder overbodige witregels of herhalingen.`;
 

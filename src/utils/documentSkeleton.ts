@@ -7,6 +7,7 @@ import {
 import {
   isCaptionJustHeaderList,
   isLeakedChunkLabel,
+  repairBannerHeaderTable,
   sanitizeCoverChapterLabel,
   validateSectionSequence,
 } from './groundingRules.ts';
@@ -242,18 +243,27 @@ export function extractLockedTablesFromMarkdown(
       }
 
       if (!isStubOrNoisePipeTable(headers, rows)) {
-        const preferredCaption =
+        const preliminaryCaption =
           postCaption ||
           (lastHeadingOrCaption && !isCaptionJustHeaderList(lastHeadingOrCaption, headers)
             ? lastHeadingOrCaption
             : '');
-        const cleanCaption = preferredCaption || `${sectionTitle} — kernoverzicht`;
-        lockedTables.push({
-          caption: cleanCaption,
+        const repairedTable = repairBannerHeaderTable({
+          caption: preliminaryCaption,
           headers,
           rows,
+        });
+        const finalCaption =
+          repairedTable.caption &&
+          !isCaptionJustHeaderList(repairedTable.caption, repairedTable.headers)
+            ? repairedTable.caption
+            : `${sectionTitle} — kernoverzicht`;
+        lockedTables.push({
+          caption: finalCaption,
+          headers: repairedTable.headers,
+          rows: repairedTable.rows,
           unitAndSource,
-          tableChecksum: computeTableChecksum(headers, rows),
+          tableChecksum: computeTableChecksum(repairedTable.headers, repairedTable.rows),
         });
       }
       lastHeadingOrCaption = '';
@@ -261,7 +271,11 @@ export function extractLockedTablesFromMarkdown(
     }
 
     lastHeadingOrCaption =
-      trimmed.length > 0 && trimmed.length <= 115 && !trimmed.endsWith('.') && !trimmed.startsWith('-')
+      trimmed.length > 0 &&
+      trimmed.length <= 115 &&
+      !/^#{1,2}\s+/.test(trimmed) &&
+      !trimmed.endsWith('.') &&
+      !trimmed.startsWith('-')
         ? trimmed.replace(/^\*\*|\*\*$/g, '').trim()
         : '';
     proseLines.push(line);

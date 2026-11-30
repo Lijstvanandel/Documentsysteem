@@ -138,6 +138,13 @@ export function cleanDeepResearchArtifacts(rawMarkdown: string): string {
         s = s.replace(/([a-zà-öø-ÿ])\uFFFD([a-zà-öø-ÿ])/gi, '$1- $2');
         s = s.replace(/\uFFFD/g, '');
 
+        // Decode common HTML entities leaked from rich text / PDF extraction
+        s = s
+          .replace(/&euro;|\bEuro;/g, '€')
+          .replace(/&nbsp;/gi, ' ')
+          .replace(/&ndash;/gi, '–')
+          .replace(/&mdash;/gi, '—');
+
         // Normalize LaTeX / ASCII chemical subscripts cleanly
         s = s
           .replace(/\$?\bCO_\{?2\}?\$?/g, 'CO₂')
@@ -146,12 +153,15 @@ export function cleanDeepResearchArtifacts(rawMarkdown: string): string {
           .replace(/\$?\bN_\{?2\}?O\$?/g, 'N₂O')
           .replace(/\$?\bPM_?\{?2[.,]5\}?\$?/gi, 'PM2,5');
 
-        // Strip Google Docs superscript footnote chips glued directly after closing punctuation
-        // Allows 4-digit years (e.g. "2024.1" at EOL or before next sentence) while protecting decimals like "4.1%" or "0.5"
+        // Strip Google Docs ASCII & Unicode superscript footnote chips glued after punctuation or words
+        // Protects decimals (4.1%) and SI units (m², km², m³)
         s = s
           .replace(/([^\d\s]|(?:19|20)\d{2})\.(?:[1-9]\d?(?:\s*,\s*[1-9]\d?)*)(?=\s*$|\s+[A-ZÀ-ÖØ-Þ"”’)]|[A-ZÀ-ÖØ-Þ"”’)])/g, '$1.')
           .replace(/([!?…”")\]])(?:[1-9]\d?(?:\s*,\s*[1-9]\d?)*)(?=\s|$|[.,;:])/g, '$1')
-          .replace(/([.!?…”")\]])\s+[1-9]\d?(?=\s*$)/g, '$1');
+          .replace(/([.!?…”")\]])\s+[1-9]\d?(?=\s*$)/g, '$1')
+          .replace(/([.,;:!?…”")\]])\s*[¹²³⁴⁵⁶⁷⁸⁹⁰]+(?:\s*[,;\-–]\s*[¹²³⁴⁵⁶⁷⁸⁹⁰]+)*/g, '$1')
+          .replace(/(?<=\S)[¹⁴⁵⁶⁷⁸⁹⁰]+(?:\s*[,;\-–]\s*[¹⁴⁵⁶⁷⁸⁹⁰]+)*(?=\s|$|[.,;:!?)”"])/g, '')
+          .replace(/\s+[¹²³⁴⁵⁶⁷⁸⁹⁰]+(?:\s*[,;\-–]\s*[¹²³⁴⁵⁶⁷⁸⁹⁰]+)*(?=\s*$)/g, '');
 
         return s;
       });
@@ -173,20 +183,27 @@ export function normalizeTypography(input: string): string {
     return mapOutsideUrls(withoutComments, (segment) => {
       let output = segment;
 
-      // Clean chemical notations and stray replacement characters
+      // Clean chemical notations, broken HTML entities, and stray replacement characters
       output = output
         .replace(/([a-zà-öø-ÿ])\uFFFD([a-zà-öø-ÿ])/gi, '$1- $2')
         .replace(/\uFFFD/g, '')
+        .replace(/&euro;|\bEuro;/g, '€')
+        .replace(/&nbsp;/gi, ' ')
+        .replace(/&ndash;/gi, '–')
+        .replace(/&mdash;/gi, '—')
         .replace(/\$?\bCO_\{?2\}?\$?/g, 'CO₂')
         .replace(/\$?\bNO_\{?x\}?\$?/gi, 'NOₓ')
         .replace(/\$?\bCH_\{?4\}?\$?/g, 'CH₄')
         .replace(/\$?\bN_\{?2\}?O\$?/g, 'N₂O')
         .replace(/\$?\bPM_?\{?2[.,]5\}?\$?/gi, 'PM2,5');
 
-      // Strip stray superscript chips attached directly to punctuation
+      // Strip stray ASCII & Unicode superscript chips attached directly to punctuation or end of citations
       output = output
         .replace(/([^\d\s]|(?:19|20)\d{2})\.(?:[1-9]\d?(?:\s*,\s*[1-9]\d?)*)(?=\s*$|\s+[A-ZÀ-ÖØ-Þ"”’)]|[A-ZÀ-ÖØ-Þ"”’)])/g, '$1.')
-        .replace(/([!?…”")\]])(?:[1-9]\d?(?:\s*,\s*[1-9]\d?)*)(?=\s|$|[.,;:])/g, '$1');
+        .replace(/([!?…”")\]])(?:[1-9]\d?(?:\s*,\s*[1-9]\d?)*)(?=\s|$|[.,;:])/g, '$1')
+        .replace(/([.,;:!?…”")\]])\s*[¹²³⁴⁵⁶⁷⁸⁹⁰]+(?:\s*[,;\-–]\s*[¹²³⁴⁵⁶⁷⁸⁹⁰]+)*/g, '$1')
+        .replace(/(?<=\S)[¹⁴⁵⁶⁷⁸⁹⁰]+(?:\s*[,;\-–]\s*[¹⁴⁵⁶⁷⁸⁹⁰]+)*(?=\s|$|[.,;:!?)”"])/g, '')
+        .replace(/\s+[¹²³⁴⁵⁶⁷⁸⁹⁰]+(?:\s*[,;\-–]\s*[¹²³⁴⁵⁶⁷⁸⁹⁰]+)*(?=\s*$)/g, '');
 
       // Replace spaced double hyphens with en-dash (e.g. " -- " -> " – ")
       output = output.replace(/\s--\s/g, ' – ');
@@ -203,12 +220,21 @@ export function normalizeTypography(input: string): string {
         .replace(/\s*\((?:[FQ]\d{2,4}(?:\s*[,;\-–]\s*[FQ]\d{2,4})*)\)/g, '')
         .replace(/\s*\[(?:[FQ]\d{2,4}(?:\s*[,;\-–]\s*[FQ]\d{2,4})*)\]/g, '');
 
-      // Fix missing space after colon, comma, or closing paren before words/acronyms outside URLs & decimals
+      // Fix missing space after colon, comma (incl. APA year-month dates), abbreviations, or closing paren before words
       output = output.replace(/([a-zA-ZÀ-ÿ]):([A-ZÀ-ÖØ-Þa-zà-öø-ÿ])/g, '$1: $2');
       output = output.replace(
         /([a-zA-ZÀ-ÿ0-9)]),([A-ZÀ-ÖØ-Þ]{2,}\b|[A-Za-zÀ-ÖØ-Þ][a-zà-öø-ÿ]{2,})/g,
         '$1, $2',
       );
+      output = output.replace(
+        /\b((?:19|20)\d{2}),(\d{1,2}\s+(?:januari|februari|maart|april|mei|juni|juli|augustus|september|oktober|november|december|jan|feb|mrt|apr|jun|jul|aug|sep|okt|nov|dec)\b)/gi,
+        '$1, $2',
+      );
+      output = output.replace(
+        /\b(t\.o\.v\.|m\.b\.t\.|i\.c\.m\.|i\.p\.v\.|d\.m\.v\.|n\.a\.v\.|p\.m\.v\.|o\.a\.)([A-ZÀ-ÖØ-Þa-zà-öø-ÿ])/gi,
+        '$1 $2',
+      );
+      output = output.replace(/\bvan(B&W)\b/g, 'van $1');
       output = output.replace(/(\([^\n()]{2,}\))([A-ZÀ-ÖØ-Þa-zà-öø-ÿ])/g, '$1 $2');
       output = output.replace(/([a-zà-öø-ÿ]{2,})\(([A-ZÀ-ÖØ-Þ])/g, '$1 ($2');
 
@@ -227,6 +253,17 @@ export function normalizeTypography(input: string): string {
         .replace(/\bdirectrealiseerbaar\b/gi, 'direct realiseerbaar')
         .replace(/\btotregistratie\b/gi, 'tot registratie')
         .replace(/\bvierlokale\b/gi, 'vier lokale')
+        .replace(/\bvoorlokale\b/gi, 'voor lokale')
+        .replace(/\bachterlandelijke\b/gi, 'achter landelijke')
+        .replace(/\bmetlandelijke\b/gi, 'met landelijke')
+        .replace(/\bbesluittot\b/gi, 'besluit tot')
+        .replace(/\bmachtsdriftrichting\b/gi, 'machtsdrift richting')
+        .replace(/\bUiterstfeltegen\b/g, 'Uiterst fel tegen')
+        .replace(/\buiterstfeltegen\b/g, 'uiterst fel tegen')
+        .replace(/\bActorin\b/g, 'Actor in')
+        .replace(/\bactorin\b/g, 'actor in')
+        .replace(/\bOnbeperktjezelf\b/g, 'Onbeperkt jezelf')
+        .replace(/\bReflectieBegroting\b/g, 'Reflectie Begroting')
         .replace(/\bhetBOIP\b/gi, 'het BOIP')
         .replace(/\bOQ([1-4]\s+20\d{2})\b/g, 'Q$1');
 
@@ -238,6 +275,52 @@ export function normalizeTypography(input: string): string {
       return output;
     });
   });
+}
+
+export type ParsedConsensusLine =
+  | { kind: 'numeric'; percentage: number; context: string }
+  | { kind: 'qualitative'; cleanValue: string };
+
+/**
+ * Parses a Consensus / Draagvlak / Steun line cleanly regardless of bold wrappers (`**Consensus: 90%**`)
+ * or bullet prefixes (`- **Consensus:** 45% (context)`), returning either a bounded numeric ratio or clean text.
+ */
+export function parseConsensusLine(rawLine: string): ParsedConsensusLine | null {
+  const withoutBullet = rawLine.trim().replace(/^[-*•]\s+/, '').trim();
+  if (!withoutBullet) return null;
+
+  // Strip symmetric or trailing unbalanced markdown bold wrappers
+  const unwrapped = withoutBullet.replace(/\*\*/g, '').trim();
+  const numericMatch = unwrapped.match(
+    /^(?:(?:consensus|draagvlak|steun)\s*:\s*)+(\d{1,3}(?:[.,]\d+)?)\s*%?\s*(?:\(([^)]+)\)|[-–—]\s*(.+)|([^(\-–—].+))?$/i,
+  );
+  if (numericMatch) {
+    const parsedNum = Number(numericMatch[1].replace(',', '.'));
+    if (Number.isFinite(parsedNum) && parsedNum >= 0 && parsedNum <= 100) {
+      const rawContext = (
+        numericMatch[2] ||
+        numericMatch[3] ||
+        numericMatch[4] ||
+        ''
+      ).trim();
+      const cleanedContext = /^(?:consensus|onbekend)$/i.test(rawContext) ? '' : rawContext;
+      return {
+        kind: 'numeric',
+        percentage: Math.round(parsedNum * 10) / 10,
+        context: cleanedContext,
+      };
+    }
+  }
+
+  const qualMatch = unwrapped.match(/^(?:(?:consensus|draagvlak|steun)\s*:\s*)+(.+)$/i);
+  if (qualMatch) {
+    const cleanValue = qualMatch[1].trim();
+    if (cleanValue) {
+      return { kind: 'qualitative', cleanValue };
+    }
+  }
+
+  return null;
 }
 
 /**
@@ -1177,29 +1260,53 @@ export function mergePass1Chunks<T extends Pass1MergeableResult>(chunks: T[]): T
   const sectionIndexByNumber = new Map<string, number>();
   const mergedSections: Pass1MergeableSection[] = [];
   const mergedFacts: Pass1MergeableFact[] = [];
-  const seenFacts = new Set<string>();
+  const factKeyToGlobalId = new Map<string, string>();
   const mergedQuotes: Pass1MergeableQuote[] = [];
-  const seenQuotes = new Set<string>();
+  const quoteKeyToGlobalId = new Map<string, string>();
   const mergedBib = new Set<string>();
+  let nextFactSeq = 1;
+  let nextQuoteSeq = 1;
   let intro = first.introductionText || '';
   let conclusion = '';
+
+  const isMultiChunk = chunks.length > 1;
 
   for (const chunk of chunks) {
     if (!intro && chunk.introductionText) intro = chunk.introductionText;
     if (chunk.conclusionText) conclusion = chunk.conclusionText;
 
+    const localFactIdMap = new Map<string, string>();
     for (const f of chunk.lockedFacts ?? []) {
-      const fKey = `${f.factId}::${f.claimWithExactNumbers}`.trim();
-      if (!seenFacts.has(fKey)) {
-        seenFacts.add(fKey);
-        mergedFacts.push(f);
+      const fKey = `${f.claimWithExactNumbers}`.trim().toLowerCase() || `${f.factId}::${f.apaKey}`.trim();
+      let globalFactId = factKeyToGlobalId.get(fKey);
+      if (!globalFactId) {
+        globalFactId = `F${String(nextFactSeq++).padStart(3, '0')}`;
+        factKeyToGlobalId.set(fKey, globalFactId);
+        mergedFacts.push({
+          ...f,
+          factId: globalFactId,
+        });
+      }
+      if (f.factId) {
+        localFactIdMap.set(f.factId, globalFactId);
       }
     }
+
+    const localQuoteIdMap = new Map<string, string>();
     for (const q of chunk.lockedQuotes ?? []) {
       const qKey = q.exactQuote.trim().toLowerCase();
-      if (qKey && !seenQuotes.has(qKey)) {
-        seenQuotes.add(qKey);
-        mergedQuotes.push(q);
+      if (!qKey) continue;
+      let globalQuoteId = quoteKeyToGlobalId.get(qKey);
+      if (!globalQuoteId) {
+        globalQuoteId = `Q${String(nextQuoteSeq++).padStart(3, '0')}`;
+        quoteKeyToGlobalId.set(qKey, globalQuoteId);
+        mergedQuotes.push({
+          ...q,
+          quoteId: globalQuoteId,
+        });
+      }
+      if (q.quoteId) {
+        localQuoteIdMap.set(q.quoteId, globalQuoteId);
       }
     }
 
@@ -1208,6 +1315,13 @@ export function mergePass1Chunks<T extends Pass1MergeableResult>(chunks: T[]): T
       const cleanTitle = String(s.title ?? '').trim();
       const fullKey = normalizeSectionKey(cleanNum, cleanTitle);
       const numKey = cleanNum.toLowerCase().replace(/\.$/, '');
+
+      const mappedFactIds = (s.factIds ?? [])
+        .map((fid) => localFactIdMap.get(fid) ?? (isMultiChunk ? '' : fid))
+        .filter(Boolean);
+      const mappedQuoteIds = (s.quoteIds ?? [])
+        .map((qid) => localQuoteIdMap.get(qid) ?? (isMultiChunk ? '' : qid))
+        .filter(Boolean);
 
       let existingIdx = sectionIndexByKey.get(fullKey);
       if (existingIdx === undefined && numKey) {
@@ -1233,8 +1347,8 @@ export function mergePass1Chunks<T extends Pass1MergeableResult>(chunks: T[]): T
         }
         mergedSections.push({
           ...s,
-          factIds: [...(s.factIds ?? [])],
-          quoteIds: [...(s.quoteIds ?? [])],
+          factIds: Array.from(new Set(mappedFactIds)),
+          quoteIds: Array.from(new Set(mappedQuoteIds)),
           tables: [...(s.tables ?? [])],
         });
       } else {
@@ -1264,7 +1378,7 @@ export function mergePass1Chunks<T extends Pass1MergeableResult>(chunks: T[]): T
         }
 
         const factSet = new Set(existing.factIds);
-        for (const fid of s.factIds ?? []) {
+        for (const fid of mappedFactIds) {
           if (!factSet.has(fid)) {
             factSet.add(fid);
             existing.factIds.push(fid);
@@ -1272,7 +1386,7 @@ export function mergePass1Chunks<T extends Pass1MergeableResult>(chunks: T[]): T
         }
 
         const quoteSet = new Set(existing.quoteIds);
-        for (const qid of s.quoteIds ?? []) {
+        for (const qid of mappedQuoteIds) {
           if (!quoteSet.has(qid)) {
             quoteSet.add(qid);
             existing.quoteIds.push(qid);

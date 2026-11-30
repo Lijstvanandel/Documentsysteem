@@ -20,8 +20,10 @@ import {
   deduplicateBibliographyEntries,
   isCaptionJustHeaderList,
   META_NARRATIVE_QUOTE_REGEX,
+  repairBannerHeaderTable,
   sanitizeCoverChapterLabel,
   SELF_CITATION_REGEX,
+  SYNTHETIC_SOURCE_REGEX,
 } from './groundingRules';
 
 export const DEFAULT_METADATA: ReportMetadata = {
@@ -177,11 +179,15 @@ function cleanUnitAndSource(raw: string): string | undefined {
   cleaned = cleaned
     .replace(/\s+op\s+basis\s+van\s*$/i, '')
     .replace(/\bop\s+basis\s+van\s*(?=[.,]|$)/gi, '')
-    .replace(/^(?:bron|eenheid)\s*:\s*(?:z\.?\s*d\.?|onbekend|diverse\s+bronnen)\.?$/i, '')
+    .replace(/^(?:bron|eenheid)\s*:\s*(?:z\.?\s*d\.?|onbekend|diverse\s+bronnen|deep\s+research(?:-rapport)?(?:\s*\([^)]*\))?|intern\s+rapport|eigen\s+analyse)\.?$/i, '')
+    .replace(/\b(?:bron\s*:\s*)?deep\s+research(?:-rapport)?(?:\s*\([^)]*\))?/gi, '')
     .replace(/^(?:z\.?\s*d\.?|onbekend)\.?$/i, '')
     .replace(/\s+([.,;:])/g, '$1')
     .trim();
   if (!cleaned || /^(?:bron|eenheid)\s*:?\s*$/i.test(cleaned)) {
+    return undefined;
+  }
+  if (/^(?:bron|eenheid)\s*:/i.test(cleaned) && SYNTHETIC_SOURCE_REGEX.test(cleaned)) {
     return undefined;
   }
   return cleaned;
@@ -258,8 +264,18 @@ function normalizeTables(value: unknown, sectionTitle = ''): ReportTable[] {
       }
       const unitAndSource = cleanUnitAndSource(asString(obj.unitAndSource) || trailingMeta.extractedSource || '');
       if (headers.length === 0 && rows.length === 0) return null;
-      if (isUiNoiseTable(caption, headers, rows)) return null;
-      return { caption, headers, rows, unitAndSource };
+      const repaired = repairBannerHeaderTable({ caption, headers, rows });
+      let finalCaption = repaired.caption;
+      if (isCaptionJustHeaderList(finalCaption, repaired.headers)) {
+        finalCaption = sectionTitle ? `${sectionTitle} — kernoverzicht` : '';
+      }
+      if (isUiNoiseTable(finalCaption, repaired.headers, repaired.rows)) return null;
+      return {
+        caption: finalCaption,
+        headers: repaired.headers,
+        rows: repaired.rows,
+        unitAndSource,
+      };
     })
     .filter((entry): entry is ReportTable => entry !== null);
 
@@ -582,7 +598,8 @@ export function normalizeReportData(
           const number = asString(obj.number).trim() || String(idx + 1);
           const rawTitle = asString(obj.title).trim() || `Standpunt ${number}`;
           const title = normalizeTypography(rawTitle);
-          const consensusContext = asString(obj.consensusContext);
+          const rawContext = asString(obj.consensusContext).replace(/\*\*/g, '').trim();
+          const consensusContext = /^(?:consensus|onbekend)$/i.test(rawContext) ? '' : rawContext;
           let consensusPercentage = normalizeConsensusPercentage(obj.consensusPercentage);
           if (consensusPercentage !== null && isMultiplierNotRatioContext(consensusContext)) {
             consensusPercentage = null;

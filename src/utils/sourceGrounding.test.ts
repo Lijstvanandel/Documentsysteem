@@ -214,3 +214,79 @@ Het station bedient gemiddeld 3.400 in- en uitstappers per werkdag in 2024.
   assert.deepEqual(result.report.introduction.prioritiesBox, []);
 });
 
+test('auditAndEnforceSourceGrounding blocks cross-section quote contamination when a quote matches only another section', () => {
+  const rawSource = `# Hoofdstuk 8
+
+## 1. De Overheid Achter de Voordeur
+De vrije samenleving en persoonlijke levenssfeer staan centraal bij lokale hulpverlening. Inwoners mogen niet geconfronteerd worden met onnodige overheidsbemoeienis achter de eigen voordeur in kleine kernen.
+
+## 2. Digitale Inclusie
+Burgers zonder smartphone moeten altijd terecht kunnen bij het gemeentelijke fysieke loket. Volgens het rapport van Nationale Ombudsman (2025) blijft fysieke dienstverlening aan de balie wettelijk noodzakelijk voor oudere inwoners in Steenwijkerland.
+`;
+
+  const skeleton = extractDocumentSkeleton(rawSource);
+  const contaminatedReport: ReportData = {
+    cover: {
+      title: 'Hoofdstuk 8',
+      chapterLabel: 'Hoofdstuk 8',
+      subtitle: '',
+      author: 'Sammy van Andel',
+      locationDate: 'Steenwijk, 2026',
+      website: 'Onafhankelijksteenwijkerland.nl',
+      dossierCode: 'OS-2026',
+      colofon: '',
+    },
+    introduction: { title: 'Inleiding', subtitle: '', prioritiesBox: [], paragraphs: [] },
+    items: [
+      {
+        number: '1',
+        title: 'De Overheid Achter de Voordeur',
+        archetype: 'A3_ANALYSIS_MARGIN',
+        partyManifestoQuote: '',
+        showConsensusMeter: false,
+        consensusPercentage: null,
+        consensusContext: '',
+        proseParagraphs: ['De vrije samenleving en persoonlijke levenssfeer staan centraal.'],
+        analysisBullets: [],
+        marginNotes: [],
+        tables: [],
+        evidenceQuotes: [
+          {
+            quote:
+              'Volgens het rapport blijft fysieke dienstverlening aan de balie wettelijk noodzakelijk voor oudere inwoners in Steenwijkerland.',
+            apaCitation: 'Nationale Ombudsman. (2025). Digitale inclusie.',
+          },
+        ],
+        concreteAction: null,
+      },
+      {
+        number: '2',
+        title: 'Digitale Inclusie',
+        archetype: 'A3_ANALYSIS_MARGIN',
+        partyManifestoQuote: '',
+        showConsensusMeter: false,
+        consensusPercentage: null,
+        consensusContext: '',
+        proseParagraphs: ['Burgers zonder smartphone moeten terecht kunnen bij het fysieke loket.'],
+        analysisBullets: [],
+        marginNotes: [],
+        tables: [],
+        evidenceQuotes: [
+          {
+            quote:
+              'Volgens het rapport blijft fysieke dienstverlening aan de balie wettelijk noodzakelijk voor oudere inwoners in Steenwijkerland.',
+            apaCitation: 'Nationale Ombudsman. (2025). Digitale inclusie.',
+          },
+        ],
+        concreteAction: null,
+      },
+    ],
+    conclusion: { title: 'Conclusie', paragraphs: [], concreteAction: null },
+    bibliography: [],
+  };
+
+  const enforced = auditAndEnforceSourceGrounding(rawSource, contaminatedReport, skeleton);
+  assert.equal(enforced.report.items[0].evidenceQuotes.length, 0);
+  assert.equal(enforced.report.items[1].evidenceQuotes.length, 1);
+  assert.ok(enforced.blockedCitations.some((b) => b.sectionNumber === '1' && b.reason === 'no_source_match'));
+});

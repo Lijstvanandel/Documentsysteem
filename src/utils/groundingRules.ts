@@ -85,6 +85,10 @@ export function isCaptionJustHeaderList(caption: string, headers: string[]): boo
     .filter((h) => h.length > 0);
   if (cleanHeaders.length < 2) return false;
 
+  if (cleanHeaders.some((h) => h === cleanCaption)) {
+    return true;
+  }
+
   const commaJoined = cleanHeaders.join(', ');
   const pipeJoined = cleanHeaders.join(' | ');
   const slashJoined = cleanHeaders.join(' / ');
@@ -109,6 +113,45 @@ export function isCaptionJustHeaderList(caption: string, headers: string[]): boo
     matchedHeaders >= Math.min(cleanHeaders.length, 3) &&
     avgLen <= sumHeaderLen + cleanHeaders.length * 4
   );
+}
+
+/**
+ * Repairs tables whose Markdown header row holds a single merged banner/caption cell
+ * (leaving blank column headers) while row 0 holds the actual column headers.
+ */
+export function repairBannerHeaderTable<
+  T extends { caption: string; headers: string[]; rows: string[][] },
+>(table: T): T {
+  const { headers, rows } = table;
+  if (headers.length < 2 || rows.length < 2) return table;
+
+  const nonEmptyHeaders = headers.map((h) => h.trim()).filter(Boolean);
+  if (nonEmptyHeaders.length > 1) return table;
+
+  const firstRow = rows[0].map((c) => c.trim());
+  const nonEmptyFirstRow = firstRow.filter(Boolean);
+  if (nonEmptyFirstRow.length < Math.min(headers.length, 2)) return table;
+
+  const firstRowLooksLikeNumericData = nonEmptyFirstRow.some((cell) =>
+    /^[€+\-▲▼]?\s*\d[\d.,/\s%-]*(?:zetels?|%|miljoen|mln)?$/i.test(cell),
+  );
+  if (firstRowLooksLikeNumericData) return table;
+
+  const bannerText = nonEmptyHeaders[0] ?? '';
+  const promotedHeaders = firstRow.map((c) => c.replace(/^\*\*|\*\*$/g, '').trim());
+  const currentCaption = table.caption.trim();
+  const shouldAdoptBannerCaption =
+    Boolean(bannerText) &&
+    (!currentCaption ||
+      !/^(?:tabel|table|figuur|schema)\s+\d+/i.test(currentCaption) ||
+      isCaptionJustHeaderList(currentCaption, headers));
+
+  return {
+    ...table,
+    caption: shouldAdoptBannerCaption ? bannerText : table.caption,
+    headers: promotedHeaders,
+    rows: rows.slice(1),
+  };
 }
 
 export function normalizeForSourceMatch(input: string): string {

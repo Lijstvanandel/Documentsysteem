@@ -12,6 +12,7 @@ import {
   cleanDeepResearchArtifacts,
   extractBibliographyFromMarkdown,
   normalizeReportTypography,
+  parseConsensusLine,
   stripHtmlComments,
 } from './editorialPipeline.ts';
 import { normalizeReportData } from './reportHelpers.ts';
@@ -21,6 +22,7 @@ import {
   isTableSeparatorLine,
   splitMarkdownPipeRow,
 } from './documentSkeleton.ts';
+import { repairBannerHeaderTable } from './groundingRules.ts';
 import { auditAndEnforceSourceGrounding } from './sourceGrounding.ts';
 
 function parsePartyManifestoMap(partyManifesto: string): Map<string, string> {
@@ -151,37 +153,15 @@ function parseSectionBody(bodyLines: string[], fallbackTitle: string): ParsedSec
       continue;
     }
 
-    // Numeric consensus line: "Consensus: 83% (context)", "Consensus: 56.7% (gematigd)", "**Consensus:** 83% — context"
-    const numericConsensusMatch = trimmed.match(
-      /^(?:\*\*)?(?:consensus|draagvlak|steun)(?:\*\*)?\s*:\s*(?:\*\*)?(\d{1,3}(?:[.,]\d+)?)\s*%?\s*(?:\(([^)]+)\)|[-–—]\s*(.+)|([^(\-–—].+))?(?:\*\*)?$/i,
-    );
-    if (numericConsensusMatch && consensusPercentage === null) {
-      const parsedNum = Number(numericConsensusMatch[1].replace(',', '.'));
-      if (Number.isFinite(parsedNum) && parsedNum >= 0 && parsedNum <= 100) {
-        consensusPercentage = Math.round(parsedNum * 10) / 10;
-        consensusContext = (
-          numericConsensusMatch[2] ||
-          numericConsensusMatch[3] ||
-          numericConsensusMatch[4] ||
-          ''
-        )
-          .replace(/^\*\*|\*\*$/g, '')
-          .trim();
+    const parsedConsensus = parseConsensusLine(trimmed);
+    if (parsedConsensus) {
+      if (parsedConsensus.kind === 'numeric' && consensusPercentage === null) {
+        consensusPercentage = parsedConsensus.percentage;
+        consensusContext = parsedConsensus.context;
         showConsensusMeter = true;
-        i++;
-        continue;
-      }
-    }
-
-    // Qualitative/Unknown consensus line: keep meter disabled, preserve text cleanly
-    const unknownConsensusMatch = trimmed.match(
-      /^(?:\*\*)?(?:consensus|draagvlak|steun)(?:\*\*)?\s*:\s*(.+)$/i,
-    );
-    if (unknownConsensusMatch) {
-      const cleanValue = unknownConsensusMatch[1].replace(/^\*\*|\*\*$/g, '').trim();
-      if (cleanValue) {
+      } else if (parsedConsensus.kind === 'qualitative') {
         proseLines.push('');
-        proseLines.push(`**Consensus:** ${cleanValue}`);
+        proseLines.push(`**Consensus:** ${parsedConsensus.cleanValue}`);
         proseLines.push('');
       }
       i++;
@@ -309,10 +289,15 @@ function parseSectionBody(bodyLines: string[], fallbackTitle: string): ParsedSec
         break;
       }
 
-      tables.push({
+      const repairedTable = repairBannerHeaderTable({
         caption: postCaption || lastHeadingOrCaption || `${fallbackTitle} — kerncijfers`,
         headers,
         rows,
+      });
+      tables.push({
+        caption: repairedTable.caption,
+        headers: repairedTable.headers,
+        rows: repairedTable.rows,
         unitAndSource,
       });
       lastHeadingOrCaption = '';
@@ -467,12 +452,24 @@ function mergeTablesPreference(
   parsed: ReportTable[],
 ): ReportTable[] {
   if (locked.length === 0) return parsed;
-  return locked.map((lt, idx) => ({
-    caption: parsed[idx]?.caption || lt.caption,
-    headers: [...lt.headers],
-    rows: lt.rows.map((r) => [...r]),
-    unitAndSource: parsed[idx]?.unitAndSource || lt.unitAndSource,
-  }));
+  const isGenericCaption = (c: string | undefined) =>
+    !c || /—\s*(?:kerncijfers|kernoverzicht)\s*$/i.test(c.trim());
+  return locked.map((lt, idx) => {
+    const parsedCap = parsed[idx]?.caption?.trim();
+    const lockedCap = lt.caption?.trim();
+    const caption =
+      !isGenericCaption(lockedCap)
+        ? lockedCap
+        : !isGenericCaption(parsedCap)
+          ? parsedCap!
+          : lockedCap || parsedCap || '';
+    return {
+      caption,
+      headers: [...lt.headers],
+      rows: lt.rows.map((r) => [...r]),
+      unitAndSource: parsed[idx]?.unitAndSource || lt.unitAndSource,
+    };
+  });
 }
 
 export function parseMarkdownLocally(

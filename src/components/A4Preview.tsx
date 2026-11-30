@@ -115,9 +115,11 @@ function BulletList({
       {bullets.map((bullet, bIdx) => (
         <li key={bIdx} className="avoid-break">
           {bullet.boldLead && (
-            <strong className="font-bold text-[#143627]">
-              <InlineFormattedText text={bullet.boldLead} />{' '}
-            </strong>
+            <>
+              <strong className="font-bold text-[#143627]">
+                <InlineFormattedText text={bullet.boldLead.trimEnd()} />
+              </strong>{' '}
+            </>
           )}
           <span>
             <InlineFormattedText text={bullet.text} />

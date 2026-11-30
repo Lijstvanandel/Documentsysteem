@@ -94,9 +94,48 @@ function getTrailingTableHeader(part: string): string | null {
   return null;
 }
 
+const PDF_CONTINUATION_STOP_REGEX =
+  /^(?:#{1,6}\s+|[-*•●▪○◦]\s+|\d+[.:)]\s+|>\s*|\||```|~~~|\[(?:visuele|infographic|tabel)|Hoofdstuk\s+\d+|(?:Consensus|Draagvlak|Steun|Onderbouwing|Bewijsvoering|Bron|Eenheid|Tabel)\s*:|\*\*[^*\n]{2,90}\*\*\s*$)/i;
+
+function endsMidSentence(prevText: string): boolean {
+  const lines = prevText.replace(/\r\n/g, '\n').split('\n');
+  let inCode = false;
+  let lastNonEmpty = '';
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^(?:```|~~~)/.test(trimmed)) {
+      inCode = !inCode;
+      continue;
+    }
+    if (trimmed) lastNonEmpty = trimmed;
+  }
+  if (inCode || !lastNonEmpty) return false;
+  if (
+    lastNonEmpty.startsWith('|') ||
+    /^#{1,6}\s+/.test(lastNonEmpty) ||
+    /^\*\*[^*]+\*\*$/.test(lastNonEmpty) ||
+    /https?:\/\/\S+$/.test(lastNonEmpty)
+  ) {
+    return false;
+  }
+  // Ends with terminal sentence punctuation or colon -> not mid-sentence
+  if (/[.!?…:]$/.test(lastNonEmpty) || /[.!?…]["”’)\]][¹²³⁴⁵⁶⁷⁸⁹⁰\d]*$/.test(lastNonEmpty)) {
+    return false;
+  }
+  return true;
+}
+
+function isSentenceContinuationLine(firstLine: string): boolean {
+  const trimmed = firstLine.trim();
+  if (!trimmed) return false;
+  if (PDF_CONTINUATION_STOP_REGEX.test(trimmed)) return false;
+  return /^[a-zà-öø-ÿ,;)\]]/.test(trimmed);
+}
+
 /**
  * Stitches ordered Markdown fragments extracted from PDF page chunks into one coherent document,
  * deduplicating repeated cover H1 titles, merging continuation tables across page breaks,
+ * healing mid-sentence/mid-bullet continuations across PDF batch boundaries,
  * and merging repeated bibliography headings across chunk boundaries.
  */
 export function stitchExtractedPdfChunks(
@@ -154,6 +193,14 @@ export function stitchExtractedPdfChunks(
       ) {
         // Direct headerless continuation pipe rows -> attach right below previous table
         startLine = cursor;
+      }
+    } else if (idx > 0) {
+      // Strip stray standalone PDF page number line at the top of a chunk (e.g. "5" or "Pagina 5")
+      while (
+        startLine < lines.length &&
+        (!lines[startLine].trim() || /^(?:pagina\s+\d+(?:\s+van\s+\d+)?|\d{1,3})$/i.test(lines[startLine].trim()))
+      ) {
+        startLine++;
       }
     }
 
@@ -215,6 +262,36 @@ export function stitchExtractedPdfChunks(
     ) {
       // Join continuation table rows directly without blank line so Markdown table stays intact
       stitchedParts[stitchedParts.length - 1] = `${stitchedParts[stitchedParts.length - 1]}\n${cleanedPart}`;
+    } else if (
+      stitchedParts.length > 0 &&
+      !inBibliographySection &&
+      endsMidSentence(prevPart)
+    ) {
+      const partLines = cleanedPart.split('\n');
+      if (isSentenceContinuationLine(partLines[0] ?? '')) {
+        const continuationFragments: string[] = [];
+        let splitIdx = 0;
+        while (splitIdx < partLines.length) {
+          const curTrimmed = partLines[splitIdx].trim();
+          if (!curTrimmed) {
+            splitIdx++;
+            break;
+          }
+          if (splitIdx > 0 && PDF_CONTINUATION_STOP_REGEX.test(curTrimmed)) {
+            break;
+          }
+          continuationFragments.push(curTrimmed);
+          splitIdx++;
+        }
+        const joinedCont = continuationFragments.join(' ');
+        stitchedParts[stitchedParts.length - 1] = `${stitchedParts[stitchedParts.length - 1].trimEnd()} ${joinedCont}`;
+        const remainder = partLines.slice(splitIdx).join('\n').trim();
+        if (remainder) {
+          stitchedParts.push(remainder);
+        }
+      } else {
+        stitchedParts.push(cleanedPart);
+      }
     } else {
       stitchedParts.push(cleanedPart);
     }
