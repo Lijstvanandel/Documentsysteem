@@ -427,17 +427,6 @@ export function EditorPanel({
               <div className="grid grid-cols-3 gap-1 p-1 bg-[#F2F6F4] border border-[#D9E2DD] rounded-md">
                 <button
                   type="button"
-                  onClick={() => onChangePipelineMode('verbatim')}
-                  className={`px-2 py-1.5 text-[11px] font-semibold rounded transition-colors ${
-                    pipelineMode === 'verbatim'
-                      ? 'bg-white text-[#143627] shadow-xs'
-                      : 'text-slate-600 hover:text-[#143627]'
-                  }`}
-                >
-                  Vormgeven (woordelijk)
-                </button>
-                <button
-                  type="button"
                   onClick={() => onChangePipelineMode('local')}
                   className={`px-2 py-1.5 text-[11px] font-semibold rounded transition-colors ${
                     pipelineMode === 'local'
@@ -446,6 +435,17 @@ export function EditorPanel({
                   }`}
                 >
                   Lokaal (geen API)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangePipelineMode('verbatim')}
+                  className={`px-2 py-1.5 text-[11px] font-semibold rounded transition-colors ${
+                    pipelineMode === 'verbatim'
+                      ? 'bg-white text-[#143627] shadow-xs'
+                      : 'text-slate-600 hover:text-[#143627]'
+                  }`}
+                >
+                  Vormgeven (woordelijk)
                 </button>
                 <button
                   type="button"
@@ -460,11 +460,11 @@ export function EditorPanel({
                 </button>
               </div>
               <p className="text-[11px] text-slate-500 leading-normal">
-                {pipelineMode === 'verbatim'
-                  ? 'Zet gestructureerde Markdown direct en woordelijk — zonder API-quotum of tekstwijziging — over in de A4-huisstijl; bij ongestructureerde tekst wordt Gemini ingezet.'
-                  : pipelineMode === 'local'
-                    ? 'Zet Markdown, tabellen, citaten, partijstandpunten en literatuurlijst direct in de browser om — zonder Gemini API-sleutel.'
-                    : 'Optioneel (past tekst aan): herschrijft alinea’s redactioneel voor kortere zinsritmes en voegt archetypen en actiekaders toe.'}
+                {pipelineMode === 'local'
+                  ? 'Standaard (€ 0,00 API-kosten): zet Markdown (.md), tabellen, citaten, codeblokken en literatuurlijst direct in uw browser om in de A4-huisstijl — zonder AI of API-aanroep.'
+                  : pipelineMode === 'verbatim'
+                    ? 'Zet gestructureerde Markdown lokaal en woordelijk (€ 0,00) over in de A4-huisstijl; schakelt alleen Gemini in als ruwe platte tekst helemaal geen koppen heeft.'
+                    : 'Let op (verbruikt betaalde Gemini API-tokens): herschrijft alinea’s redactioneel via AI en voegt archetypen en actiekaders toe.'}
               </p>
             </section>
 

@@ -31,7 +31,7 @@ export default function App() {
   const [report, setReport] = useState<ReportData>(DEMO_REPORT_DATA);
   const [rawResearch, setRawResearch] = useState<string>(DEMO_RAW_RESEARCH);
   const [partyManifesto, setPartyManifesto] = useState<string>(DEMO_PARTY_MANIFESTO);
-  const [pipelineMode, setPipelineMode] = useState<'multipass' | 'verbatim' | 'local'>('verbatim');
+  const [pipelineMode, setPipelineMode] = useState<'multipass' | 'verbatim' | 'local'>('local');
   const [zoom, setZoom] = useState<number>(0.75);
   const [showEditor, setShowEditor] = useState<boolean>(true);
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
@@ -173,6 +173,36 @@ export default function App() {
     }));
   };
 
+  const buildLocalReportFromMarkdown = (
+    sourceMarkdown: string,
+    manifestoText: string,
+    fallbackCover: ReportData['cover'],
+  ) => {
+    const sanitizedRaw = cleanDeepResearchArtifacts(sourceMarkdown);
+    const skeleton = extractDocumentSkeleton(sanitizedRaw);
+    const localReport = parseMarkdownLocally(sourceMarkdown, manifestoText, fallbackCover);
+    const normalized = normalizeReportData(localReport, fallbackCover, {
+      hasPartyManifesto: Boolean(manifestoText.trim()),
+    });
+    const grounding = auditAndEnforceSourceGrounding(sanitizedRaw, normalized, skeleton, {
+      preserveOriginalOnly: true,
+    });
+    const finalLocal = normalizeReportTypography(grounding.report);
+    setReport(finalLocal);
+    setAuditMeta({
+      lockedTableCount: grounding.lockedTableCount,
+      intactTableCount: grounding.intactTableCount,
+      captionFixesCount: grounding.captionFixesCount,
+      autoRepairedClichesCount: 0,
+      repairedPriorities: grounding.repairedPriorities,
+      strippedLeakMarkers: grounding.strippedLeakMarkers,
+      blockedCitations: grounding.blockedCitations,
+      sectionOrderValid: grounding.sectionOrderValid,
+      sectionOrderIssues: grounding.sectionOrderIssues,
+    });
+    return finalLocal;
+  };
+
   const handleRawResearchChange = (nextValue: string) => {
     const wasDemo = rawResearch.trim() === DEMO_RAW_RESEARCH.trim();
     if (wasDemo && nextValue.trim() !== DEMO_RAW_RESEARCH.trim()) {
@@ -200,36 +230,24 @@ export default function App() {
         ? ''
         : partyManifesto;
 
-    if (pipelineMode === 'local') {
-      const sanitizedRaw = cleanDeepResearchArtifacts(rawResearch);
-      const skeleton = extractDocumentSkeleton(sanitizedRaw);
-      const localReport = parseMarkdownLocally(rawResearch, effectiveManifesto, fallbackCover);
-      const normalized = normalizeReportData(localReport, fallbackCover, {
-        hasPartyManifesto: Boolean(effectiveManifesto.trim()),
-      });
-      const grounding = auditAndEnforceSourceGrounding(sanitizedRaw, normalized, skeleton, {
-        preserveOriginalOnly: true,
-      });
-      const finalLocal = normalizeReportTypography(grounding.report);
-      setReport(finalLocal);
-      setAuditMeta({
-        lockedTableCount: grounding.lockedTableCount,
-        intactTableCount: grounding.intactTableCount,
-        captionFixesCount: grounding.captionFixesCount,
-        autoRepairedClichesCount: 0,
-        repairedPriorities: grounding.repairedPriorities,
-        strippedLeakMarkers: grounding.strippedLeakMarkers,
-        blockedCitations: grounding.blockedCitations,
-        sectionOrderValid: grounding.sectionOrderValid,
-        sectionOrderIssues: grounding.sectionOrderIssues,
-      });
-      const meterCount = finalLocal.items.filter(
-        (item) => item.showConsensusMeter && item.consensusPercentage !== null,
-      ).length;
-      setStatusMessage(
-        `Rapport lokaal opgebouwd (zonder API-key): ${finalLocal.items.length} standpunten, ${meterCount} datagebonden meter(s) en ${finalLocal.bibliography.length} bronnen.`,
-      );
-      return;
+    // Both 'local' and 'verbatim' with structured Markdown run 100% locally in the browser at €0 API cost.
+    if (pipelineMode === 'local' || pipelineMode === 'verbatim') {
+      const sanitizedPreview = cleanDeepResearchArtifacts(rawResearch);
+      const previewSkeleton = extractDocumentSkeleton(sanitizedPreview);
+      if (pipelineMode === 'local' || previewSkeleton.sections.length > 0) {
+        const finalLocal = buildLocalReportFromMarkdown(
+          rawResearch,
+          effectiveManifesto,
+          fallbackCover,
+        );
+        const meterCount = finalLocal.items.filter(
+          (item) => item.showConsensusMeter && item.consensusPercentage !== null,
+        ).length;
+        setStatusMessage(
+          `Rapport lokaal in de browser opgebouwd (€ 0,00 API-kosten): ${finalLocal.items.length} hoofdstukken, ${meterCount} datagebonden meter(s) en ${finalLocal.bibliography.length} bronnen.`,
+        );
+        return;
+      }
     }
 
     setIsGenerating(true);
@@ -357,10 +375,10 @@ export default function App() {
     setStatusMessage(null);
     setIsRepairing(true);
     try {
-      if (pipelineMode === 'local') {
+      if (pipelineMode === 'local' || pipelineMode === 'verbatim') {
         const grounding = applyDeterministicLocalRepair();
         setStatusMessage(
-          `Kwaliteitsherstel afgerond: ${grounding.blockedCitations.length} ongegronde citaatvermelding(en) geblokkeerd en typografie/tabellen genormaliseerd.`,
+          `Kwaliteitsherstel lokaal afgerond (€ 0,00 API-kosten): ${grounding.blockedCitations.length} ongegronde citaatvermelding(en) geblokkeerd en typografie/tabellen genormaliseerd.`,
         );
         return;
       }
@@ -432,11 +450,18 @@ export default function App() {
           setErrorMessage(`Het bestand '${file.name}' is leeg.`);
           return;
         }
+        const fallbackCover = stripUntouchedDemoCover(report.cover, textContent);
+        const effectiveManifesto =
+          partyManifesto.trim() === DEMO_PARTY_MANIFESTO.trim() ? '' : partyManifesto;
         resetDemoDefaultsOnCustomInput();
-        setAuditMeta(null);
         setRawResearch(textContent);
+        const finalLocal = buildLocalReportFromMarkdown(
+          textContent,
+          effectiveManifesto,
+          fallbackCover,
+        );
         setStatusMessage(
-          `Bestand '${file.name}' geladen (${textContent.length.toLocaleString('nl-NL')} tekens). Klik op "Genereer Rapportstructuur" om het rapport op te bouwen.`,
+          `Bestand '${file.name}' direct lokaal in de browser omgezet (€ 0,00 API-kosten): ${finalLocal.items.length} hoofdstukken en ${finalLocal.bibliography.length} bronnen.`,
         );
       } catch {
         setErrorMessage(`Kon het bestand '${file.name}' niet lezen.`);
