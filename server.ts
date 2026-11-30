@@ -44,6 +44,7 @@ import {
   collectRawAuditMarkers,
   mergeAuditMarkers,
 } from './src/utils/sourceGrounding.ts';
+import { isGenuineSectionConsensusRatio } from './src/utils/groundingRules.ts';
 import type { PipelineAuditMetadata, ReportData } from './src/types/report.ts';
 
 dotenv.config();
@@ -134,7 +135,7 @@ HARDE BEPERKINGEN (ZERO-HALLUCINATION & COMPACTE JSON):
 3. lockedFacts: noteer uitsluitend compacte atomaire feitenregels (max. 1 korte zin per feit) met exacte cijfers/jaartallen/bedragen en APA-sleutel (F001, F002...); herhaal GEEN volledige alinea's in lockedFacts.
 4. Zet alle ruwe Markdown-tabellen om naar gestructureerde header- en rij-arrays in tables[] met ALLE kolommen en ALLE rijen intact, zonder cellen samen te voegen of in te korten. Zet een tabeltitel NOOIT als enige gevulde cel in de bovenste kolomkoppenrij met lege buurcellen ("| Titel | | |"): zet de titel in caption en de echte kolomkoppen in headers[]. Sla lege website-filterbalken, generieke "Kolom | Kolom"-sjablonen, losse legenda's ("Alle stations", "Legenda") én losse X-as-schaalwaarden van staafdiagrammen (zoals "0 | 1.000 | 2.000 | 3.000") over, en voeg vervolgtabellen met identieke koppen samen tot één tabel. Plaats elke infographic-tabel slechts éénmaal bij de hoofdtabelsectie waar hij inhoudelijk thuishoort, laat Markdown-tabelregels weg uit rawText en verzin NOOIT "Bron: Deep Research-rapport" in unitAndSource.
 5. Voeg GEEN interpretatie of politiek commentaar toe.
-6. exactRatioPercentage: vul UITSLUITEND een getal (0-100) in als de brontekst expliciet een echte procentuele verhouding of deel-van-geheel-aandeel geeft (bijv. "20 van 24 raadszetels = 83%" of "57% van ondervraagden is voor"). Gebruik dit NOOIT voor weegfactoren (zoals "factor 1,75 tot 2,0" of "2x"), reistijdmutaties, eurobedragen of willekeurige getallen; laat dit bij twijfel strikt null.
+6. exactRatioPercentage: vul UITSLUITEND een getal (0-100) in als de brontekst expliciet een echte consensus-, draagvlak-, stem- of opiniepeilingverhouding geeft (zoals "Consensus: 83%", "20 van 24 raadszetels = 83%" of "57% van ondervraagden is voor"). Vul dit NOOIT in voor gewone beleids-, bouw-, bezettings- of ruimtelijke cijfers uit de lopende tekst (zoals "73% betaalbare woningen", "59,9% Natura 2000", "50% voorrang" of "factor 1,75"); laat het in dat geval strikt null.
 7. partyManifestoQuote: neem uitsluitend tekst uit TEKSTVAK 2 over wanneer dat partijstandpunt inhoudelijk over exact hetzelfde onderwerp gaat als deze sectie. Is TEKSTVAK 2 leeg of gaat het over een ander beleidsterrein, laat partyManifestoQuote strikt leeg "".
 8. bibliography: neem alle genummerde bronvermeldingen en volledige URL's uit het bronblok (zoals Geciteerd werk / Literatuurlijst / Bronnen) onverkort over; kort de lijst NOOIT in en verzin NOOIT ontbrekende geraadpleegd-datums of nieuwe bronnen.
 9. SECTIENUMMERING & OMSLAG: Als een vergrendeld sectieskelet is meegegeven, behoud dan EXACT die sectienummers en sectietitels in dezelfde volgorde zonder secties te splitsen, samen te voegen of opnieuw te nummeren. Promoveer NOOIT genummerde infographic-kaarten of opsommingskoppen binnen een tekst (zoals "1. Verkiezingsuitslag", "2. Raadsverhouding", "3. ONTWERP-EISEN", "Concept 3") tot nieuwe losse secties en laat tekst nooit overlopen naar het volgende hoofdstuk. Neem interne verwerkingsblok-aanduidingen NOOIT op in cover.chapterLabel — verzin NOOIT "Deel 1 van 8" of "Hoofdstuk 10".`;
@@ -253,7 +254,7 @@ ARCHETYPEN & CONSENSUSMETER-REGELS:
    - "A4_DATA_EVIDENCE" zodra een tabel 3+ kolommen telt of meerdere kerncijfers groepeert; geef de tabel een actieve, inhoudelijke titel (kopieer NOOIT simpelweg de kolomkoppen als titel!) en een letterlijke unitAndSource-regel alleen voor zover een echte externe bron of eenheid in de tekst staat (schrijf NOOIT "Bron: Deep Research-rapport"). Behoud ALLE rijen en ALLE kolommen uit Pass 1 volledig en zonder weglatingen!
    - "A3_ANALYSIS_MARGIN" voor verdiepende analyse met maximaal 2 beknopte marginNotes (max. 25 woorden: "quote", "apa" of "begrip" met inhoudelijke duiding). Herhaal nooit losse termen uit lopende tekst in zowel marginNotes als evidenceQuotes. Wijs nooit meer dan 2 opeenvolgende secties zonder anker toe aan A3.
    - "A5_DECISION_ACTION" als een sectie direct uitmondt in raadswerk, en vul concreteAction aan het einde van conclusie (en relevante actiesecties) met een concreet raadsinstrument (Motie / Amendement / Schriftelijke vragen).
-2. showConsensusMeter: zet dit UITSLUITEND op true als Pass 1 voor die sectie een expliciet exactRatioPercentage (getal 0-100) voor een echte zetelverhouding of peilings-/draagvlakratio heeft vastgesteld. Zet showConsensusMeter NOOIT op true voor weegfactoren ("factor 1,75 tot 2,0"), eurobedragen of reistijdpercentages; bij null of twijfel MOET showConsensusMeter false zijn en consensusPercentage null!
+2. showConsensusMeter: zet dit UITSLUITEND op true als Pass 1 voor die sectie een expliciet exactRatioPercentage (getal 0-100) voor een echte consensusscore, raadszetelverhouding of opiniepeiling heeft vastgesteld. Zet showConsensusMeter NOOIT op true voor gewone beleidscijfers (zoals "73% betaalbaar", "59,9% Natura 2000", "50% voorrang"), weegfactoren ("factor 1,75 tot 2,0"), eurobedragen of reistijdpercentages; bij null of twijfel MOET showConsensusMeter false zijn en consensusPercentage null!
 
 STRIKTE FEITEN- EN BRONINTEGRITEIT:
 - Vul in lockedFactIdsUsed, lockedQuotesPreserved en lockedApaKeysUsed UITSLUITEND korte ID's/sleutels in (zoals "F001", "Q001", "APA-1"), GEEN volledige geciteerde teksten herhalen!
@@ -588,6 +589,7 @@ function splitVerbatimProseAndBullets(
   };
 
   for (const line of lines) {
+    const endsWithHardBreak = /[ \t]{2,}$/.test(line);
     const trimmed = line.trim();
     if (/^(?:```|~~~)/.test(trimmed)) {
       if (!inCodeFence) {
@@ -675,7 +677,20 @@ function splitVerbatimProseAndBullets(
       continue;
     }
 
-    const boldBulletMatch = trimmed.match(/^[-*•]\s+\*\*(.+?)\*\*\s*[:\-–]?\s*(.+)$/);
+    const isBlockquoteLine = /^>\s*/.test(trimmed);
+    const effectiveTrimmed = isBlockquoteLine ? trimmed.replace(/^>\s*/, '').trim() : trimmed;
+    if (!effectiveTrimmed) {
+      flushParagraph();
+      continue;
+    }
+
+    if (isBlockquoteLine && /^\d{1,2}\.?[.)]\s+/.test(effectiveTrimmed)) {
+      flushParagraph();
+      proseParagraphs.push(effectiveTrimmed.replace(/^(\d{1,2})\)\s+/, '$1. '));
+      continue;
+    }
+
+    const boldBulletMatch = effectiveTrimmed.match(/^[-*•]\s+\*\*(.+?)\*\*\s*[:\-–]?\s*(.+)$/);
     if (boldBulletMatch) {
       flushParagraph();
       analysisBullets.push({
@@ -685,7 +700,7 @@ function splitVerbatimProseAndBullets(
       continue;
     }
 
-    const plainBulletMatch = trimmed.match(/^[-*•]\s+(.+)$/);
+    const plainBulletMatch = effectiveTrimmed.match(/^[-*•]\s+(.+)$/);
     if (plainBulletMatch) {
       flushParagraph();
       const bulletBody = plainBulletMatch[1].trim();
@@ -704,7 +719,10 @@ function splitVerbatimProseAndBullets(
       continue;
     }
 
-    paraBuffer.push(trimmed);
+    paraBuffer.push(effectiveTrimmed);
+    if (endsWithHardBreak) {
+      flushParagraph();
+    }
   }
   if (fenceLines.length > 0) {
     proseParagraphs.push(fenceLines.join('\n').trim());
@@ -1306,16 +1324,24 @@ function reconcilePass1WithSkeleton(
           : [];
 
     const exactSourceProse = skelSec.proseMarkdown || skelSec.rawMarkdown;
+    const candidateRatio =
+      typeof matched?.exactRatioPercentage === 'number' &&
+      Number.isFinite(matched.exactRatioPercentage)
+        ? matched.exactRatioPercentage
+        : null;
+    const candidateContext = matched?.ratioContext || '';
+    const keepRatio = isGenuineSectionConsensusRatio(
+      candidateRatio,
+      candidateContext,
+      skelSec.rawMarkdown,
+    );
+
     return {
       number: skelSec.number,
       title: skelSec.title,
       partyManifestoQuote: matched?.partyManifestoQuote || '',
-      exactRatioPercentage:
-        typeof matched?.exactRatioPercentage === 'number' &&
-        Number.isFinite(matched.exactRatioPercentage)
-          ? matched.exactRatioPercentage
-          : null,
-      ratioContext: matched?.ratioContext || '',
+      exactRatioPercentage: keepRatio ? candidateRatio : null,
+      ratioContext: keepRatio ? candidateContext : '',
       factIds: Array.isArray(matched?.factIds) ? matched.factIds : [],
       quoteIds: Array.isArray(matched?.quoteIds) ? matched.quoteIds : [],
       rawText:
@@ -1478,8 +1504,9 @@ async function executeParseReport(
   onProgress?: (progress: string) => void,
 ) {
   const keyAvailable = hasValidGeminiApiKey(params.apiKey);
+  const sanitizedRawResearch = cleanDeepResearchArtifacts(params.rawResearch);
   const skeleton = extractDocumentSkeleton(
-    params.rawResearch,
+    sanitizedRawResearch,
     params.partyManifesto,
     params.metadata as Parameters<typeof extractDocumentSkeleton>[2],
   );
@@ -1491,7 +1518,7 @@ async function executeParseReport(
       params.partyManifesto,
       params.metadata as Parameters<typeof parseMarkdownLocally>[2],
     );
-    const grounding = auditAndEnforceSourceGrounding(params.rawResearch, localReport, skeleton, {
+    const grounding = auditAndEnforceSourceGrounding(sanitizedRawResearch, localReport, skeleton, {
       preserveOriginalOnly: true,
     });
     const auditMeta: PipelineAuditMetadata = {
@@ -1882,7 +1909,7 @@ async function executeParseReport(
     autoRepairedClichesCount = styleRepair.repairedCount;
   }
 
-  const grounding = auditAndEnforceSourceGrounding(params.rawResearch, guardedReport, skeleton, {
+  const grounding = auditAndEnforceSourceGrounding(sanitizedRawResearch, guardedReport, skeleton, {
     preserveOriginalOnly: params.pipelineMode === 'verbatim',
   });
   const mergedMarkers = mergeAuditMarkers(preAudit, grounding);
@@ -2142,10 +2169,11 @@ async function startServer() {
         return;
       }
 
-      const skeleton = rawResearch.trim()
-        ? extractDocumentSkeleton(rawResearch)
+      const sanitizedRawResearch = cleanDeepResearchArtifacts(rawResearch);
+      const skeleton = sanitizedRawResearch.trim()
+        ? extractDocumentSkeleton(sanitizedRawResearch)
         : undefined;
-      const preAudit = collectRawAuditMarkers(parsedBody.report, rawResearch);
+      const preAudit = collectRawAuditMarkers(parsedBody.report, sanitizedRawResearch);
       let candidate = normalizeReportData(parsedBody.report);
       let autoRepairedClichesCount = 0;
 
@@ -2165,7 +2193,7 @@ async function startServer() {
         autoRepairedClichesCount = styleRepair.repairedCount;
       }
 
-      const grounding = auditAndEnforceSourceGrounding(rawResearch, candidate, skeleton, {
+      const grounding = auditAndEnforceSourceGrounding(sanitizedRawResearch, candidate, skeleton, {
         preserveOriginalOnly: pipelineMode !== 'multipass',
       });
       const mergedMarkers = mergeAuditMarkers(preAudit, grounding);

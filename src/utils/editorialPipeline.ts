@@ -92,18 +92,196 @@ export function stripHtmlComments(input: string): string {
   );
 }
 
+const KNOWN_TECH_ALPHANUMERIC_STEMS = new Set([
+  'm',
+  'km',
+  'cm',
+  'mm',
+  'dm',
+  'co',
+  'no',
+  'so',
+  'ch',
+  'pm',
+  'mp',
+  'utf',
+  'css',
+  'http',
+  'https',
+  'web',
+  'gpt',
+  'sha',
+  'crc',
+  'base',
+  'html',
+  'ps',
+  'xbox',
+  'covid',
+  'iso',
+  'tls',
+  'ipv',
+  'win',
+  'v',
+  'k',
+  'd',
+  'g',
+  'b',
+  'a',
+  'f',
+  'q',
+  's',
+]);
+
+const SAFE_SHORT_DUTCH_WORDS_WITH_FOOTNOTE = new Set([
+  'is',
+  'op',
+  'na',
+  'in',
+  'zo',
+  'nu',
+  'we',
+  'er',
+  'je',
+  'al',
+  'af',
+  'om',
+  'te',
+  'me',
+  'ze',
+]);
+
+function unwrapGoogleDocsMarkdownLinks(line: string): string {
+  // 1. Unwrap Docs URL links like `[https\://example.org/a](https://example.org/a)` keeping the clean URL in parens
+  let out = line.replace(
+    /(?<!!)\[https?(?:\\?:)\/\/[^\]\n]+\]\((https?:\/\/[^)\s]+)\)/gi,
+    '$1',
+  );
+  // 2. Unwrap titled Markdown links `[Label](https://url)` outside images -> `Label (https://url)`
+  out = out.replace(/(?<!!)\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, (_m, rawLabel: string, url: string) => {
+    const cleanLabel = rawLabel.replace(/\\([.\\&()!+_\[\]:\-/|*])/g, '$1').trim();
+    if (!cleanLabel) return url;
+    if (cleanLabel === url || cleanLabel.includes(url)) return cleanLabel;
+    return `${cleanLabel} (${url})`;
+  });
+  return out;
+}
+
+function unescapeGoogleDocsPunctuation(segment: string, isPipeTableLine = false): string {
+  let s = segment.replace(/\\([.\\&()!+_\[\]:\-/#])/g, '$1');
+  if (!isPipeTableLine) {
+    s = s.replace(/\\\|/g, '|');
+  }
+  return s;
+}
+
+function stripGoogleDocsPlainFootnoteDigits(
+  segment: string,
+  hasNumberedBib: boolean,
+  maxBibNumber: number,
+): string {
+  const maxAllowed = hasNumberedBib && maxBibNumber > 0 ? Math.max(maxBibNumber, 15) : 99;
+  const isValidBibNum = (nStr: string) => {
+    const n = Number(nStr);
+    return Number.isInteger(n) && n >= 1 && n <= maxAllowed;
+  };
+
+  let s = segment;
+
+  // Existing punctuation-glued footnote chips + Unicode superscripts
+  s = s
+    .replace(
+      /([^\d\s]|(?:19|20)\d{2})\.(?:[1-9]\d?(?:\s*,\s*[1-9]\d?)*)(?=\s*$|\s+[A-ZÀ-ÖØ-Þ"”’)]|[A-ZÀ-ÖØ-Þ"”’)])/g,
+      '$1.',
+    )
+    .replace(/([!?…”")\]])(?:[1-9]\d?(?:\s*,\s*[1-9]\d?)*)(?=\s|$|[.,;:])/g, '$1')
+    .replace(/([.!?…”")\]])\s+[1-9]\d?(?=\s*$)/g, '$1')
+    .replace(/([.,;:!?…”")\]])\s*[¹²³⁴⁵⁶⁷⁸⁹⁰]+(?:\s*[,;\-–]\s*[¹²³⁴⁵⁶⁷⁸⁹⁰]+)*/g, '$1')
+    .replace(/(?<=\S)[¹⁴⁵⁶⁷⁸⁹⁰]+(?:\s*[,;\-–]\s*[¹⁴⁵⁶⁷⁸⁹⁰]+)*(?=\s|$|[.,;:!?)”"])/g, '')
+    .replace(/\s+[¹²³⁴⁵⁶⁷⁸⁹⁰]+(?:\s*[,;\-–]\s*[¹²³⁴⁵⁶⁷⁸⁹⁰]+)*(?=\s*$)/g, '');
+
+  // Closing italic/bold markers or words inside parens followed immediately by footnote digits: `*De Woningzoeker*37;`, `**355.000**1.`
+  s = s
+    .replace(/([a-zA-ZÀ-ÿ)][*_]{1,2})([1-9]\d?)(?=[.,;:!?)\]\s"”’]|$)/g, (m, pre: string, num: string) =>
+      isValidBibNum(num) ? pre : m,
+    )
+    .replace(/(\*\*\d[\d.,]*\*\*)([1-9]\d?)(?=[.,;:!?)\]\s"”’]|$)/g, (m, pre: string, num: string) =>
+      isValidBibNum(num) ? pre : m,
+    );
+
+  // Percentage or Euro thousand-grouped amount followed directly by footnote digits (`€ 325.0001`, `59,9%5`)
+  s = s
+    .replace(/(€\s*\d{1,3}(?:\.\d{3})+)([1-9]\d?)(?=[.,;:!?)\]\s"”’]|$)/g, (m, euro: string, num: string) =>
+      isValidBibNum(num) ? euro : m,
+    )
+    .replace(/(\d+(?:[.,]\d+)?%)([1-9]\d?)(?=[.,;:!?)\]\s"”’]|$)/g, (m, pct: string, num: string) =>
+      isValidBibNum(num) ? pct : m,
+    )
+    .replace(/\b(Natura\s+2000)([1-9]\d?)(?=[.,;:!?)\]\s"”’]|$)/gi, (m, nat: string, num: string) =>
+      isValidBibNum(num) ? nat : m,
+    );
+
+  // Malformed 5-6 digit years produced when Docs glues footnote numbers onto a year (`20311`, `203041`, `202714`, `1-1-20289`)
+  s = s.replace(
+    /(?<!(?:nr\.?|nummer|zaak|kenmerk|code|id|kvk|iban|tel)\s*)\b((?:19\d{2}|20[0-4]\d))([1-9]\d?)(?=[.,;:!?)\]\s"”’]|$)/gi,
+    (m, year: string, num: string) => {
+      if (!hasNumberedBib && Number(num) > 45) return m;
+      return isValidBibNum(num) ? year : m;
+    },
+  );
+
+  // Words ending directly in footnote digits (`dorp1`, `uitgeput3`, `Slomp-Dekkers8`, `is1`, `RIGO54`, `BGL7`)
+  s = s.replace(
+    /\b([a-zà-öø-ÿ]{2,}|[A-Z]{3,5}|[A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ]{2,}(?:-[A-ZÀ-ÖØ-Þa-zà-öø-ÿ]{2,})*)([1-9]\d?)(?=[.,;:!?)\]\s"”’]|$)/g,
+    (m, stem: string, num: string) => {
+      if (!isValidBibNum(num)) return m;
+      const lowerStem = stem.toLowerCase();
+      if (KNOWN_TECH_ALPHANUMERIC_STEMS.has(lowerStem)) return m;
+      if (stem.length === 2) {
+        return hasNumberedBib && SAFE_SHORT_DUTCH_WORDS_WITH_FOOTNOTE.has(lowerStem) ? stem : m;
+      }
+      if (/^[A-Z]+$/.test(stem)) {
+        return hasNumberedBib ? stem : m;
+      }
+      return stem;
+    },
+  );
+
+  return s;
+}
+
 /**
  * Cleans Google Gemini Deep Research / Google Docs copy-paste artifacts without rewriting prose:
  * - Strips HTML comments outside fenced code blocks
+ * - Unwraps Docs `[https\://...](url)` links and backslash escapes (`1\.`, `B\&W`, `2027\)`)
  * - Normalizes `●` / `▪` / `○` bullet glyphs to standard Markdown bullets
  * - Converts `$CO_2$` / `CO_2` / `$NO_x$` / `$CH_4$` / `$N_2O$` into crisp Unicode subscripts
- * - Strips dangling Google Docs footnote chip digits glued after punctuation (`.1`, `.”1`, `. 1` at EOL)
+ * - Strips dangling Google Docs footnote chip digits glued to words, years, amounts, and punctuation
  * - Removes standalone boilerplate disclaimers (e.g. "This is for informational purposes only...")
  */
 export function cleanDeepResearchArtifacts(rawMarkdown: string): string {
   if (!rawMarkdown) return rawMarkdown;
 
-  return mapOutsideCodeFences(rawMarkdown.replace(/\r\n/g, '\n'), (chunk) => {
+  const normalizedNewlines = rawMarkdown.replace(/\r\n/g, '\n');
+  const bibCandidateMatch = normalizedNewlines.match(
+    /(?:^|\n)(?:#{1,6}\s*)?(?:\*\*)?(?:geconsolideerde\s+(?:literatuur|bronnen)(?:lijst)?|geciteerde?\s+werk(?:en)?|literatuurlijst|bronnen(?:lijst)?|bronvermelding|referenties)(?:\*\*)?:?\s*\n([\s\S]+)$/i,
+  );
+  let hasNumberedBib = false;
+  let maxBibNumber = 0;
+  if (bibCandidateMatch) {
+    const bibTail = bibCandidateMatch[1];
+    const numMatches = bibTail.match(/^(?:>\s*)?(?:\[(\d{1,3})\]|(\d{1,3})\\?[.)])\s+\S/gm) ?? [];
+    if (numMatches.length >= 2) {
+      hasNumberedBib = true;
+      for (const nm of numMatches) {
+        const val = Number((nm.match(/\d{1,3}/) ?? ['0'])[0]);
+        if (val > maxBibNumber) maxBibNumber = val;
+      }
+    }
+  }
+
+  let insideBibSection = false;
+
+  return mapOutsideCodeFences(normalizedNewlines, (chunk) => {
     const cleanedLines = chunk.split('\n').map((line) => {
       const trimmed = line.trim();
 
@@ -127,9 +305,21 @@ export function cleanDeepResearchArtifacts(rawMarkdown: string): string {
         return '';
       }
 
+      // Unwrap Google Docs Markdown links before URL preservation so clean URLs stay intact
+      out = unwrapGoogleDocsMarkdownLinks(out);
+
+      const cleanCheckHeading = out.trim().replace(/\\([.\\&()!+_\[\]:\-/#])/g, '$1');
+      if (BIB_HEADING_REGEX.test(cleanCheckHeading)) {
+        insideBibSection = true;
+      } else if (insideBibSection && /^#{1,3}\s+\S/.test(cleanCheckHeading) && !BIB_HEADING_REGEX.test(cleanCheckHeading)) {
+        insideBibSection = false;
+      }
+
       // Normalize Google Docs / PDF bullet glyphs (●, ▪, •) at line starts to Markdown `- `
       out = out.replace(/^(\s*)[●▪•]\s+/, '$1- ');
       out = out.replace(/^(\s*)[○◦]\s+/, '$1  - ');
+
+      const isPipeTableLine = /^\s*\|.*\|\s*$/.test(out);
 
       return mapOutsideUrls(out, (segment) => {
         let s = segment;
@@ -137,6 +327,9 @@ export function cleanDeepResearchArtifacts(rawMarkdown: string): string {
         // Clean replacement characters (U+FFFD): restore Dutch hyphenation e.g. woonen -> woon- en
         s = s.replace(/([a-zà-öø-ÿ])\uFFFD([a-zà-öø-ÿ])/gi, '$1- $2');
         s = s.replace(/\uFFFD/g, '');
+
+        // Unescape Google Docs backslash punctuation (`1\.`, `B\&W`, `2027\)`, `Didam\-bestendig`)
+        s = unescapeGoogleDocsPunctuation(s, isPipeTableLine);
 
         // Decode common HTML entities leaked from rich text / PDF extraction
         s = s
@@ -153,15 +346,9 @@ export function cleanDeepResearchArtifacts(rawMarkdown: string): string {
           .replace(/\$?\bN_\{?2\}?O\$?/g, 'N₂O')
           .replace(/\$?\bPM_?\{?2[.,]5\}?\$?/gi, 'PM2,5');
 
-        // Strip Google Docs ASCII & Unicode superscript footnote chips glued after punctuation or words
-        // Protects decimals (4.1%) and SI units (m², km², m³)
-        s = s
-          .replace(/([^\d\s]|(?:19|20)\d{2})\.(?:[1-9]\d?(?:\s*,\s*[1-9]\d?)*)(?=\s*$|\s+[A-ZÀ-ÖØ-Þ"”’)]|[A-ZÀ-ÖØ-Þ"”’)])/g, '$1.')
-          .replace(/([!?…”")\]])(?:[1-9]\d?(?:\s*,\s*[1-9]\d?)*)(?=\s|$|[.,;:])/g, '$1')
-          .replace(/([.!?…”")\]])\s+[1-9]\d?(?=\s*$)/g, '$1')
-          .replace(/([.,;:!?…”")\]])\s*[¹²³⁴⁵⁶⁷⁸⁹⁰]+(?:\s*[,;\-–]\s*[¹²³⁴⁵⁶⁷⁸⁹⁰]+)*/g, '$1')
-          .replace(/(?<=\S)[¹⁴⁵⁶⁷⁸⁹⁰]+(?:\s*[,;\-–]\s*[¹⁴⁵⁶⁷⁸⁹⁰]+)*(?=\s|$|[.,;:!?)”"])/g, '')
-          .replace(/\s+[¹²³⁴⁵⁶⁷⁸⁹⁰]+(?:\s*[,;\-–]\s*[¹²³⁴⁵⁶⁷⁸⁹⁰]+)*(?=\s*$)/g, '');
+        if (!insideBibSection) {
+          s = stripGoogleDocsPlainFootnoteDigits(s, hasNumberedBib, maxBibNumber);
+        }
 
         return s;
       });
@@ -179,12 +366,12 @@ export function normalizeTypography(input: string): string {
   if (!input) return input;
 
   return mapOutsideCodeFences(input, (chunk) => {
-    const withoutComments = chunk.replace(/<!--[\s\S]*?-->/g, '');
+    const withoutComments = unwrapGoogleDocsMarkdownLinks(chunk.replace(/<!--[\s\S]*?-->/g, ''));
     return mapOutsideUrls(withoutComments, (segment) => {
       let output = segment;
 
-      // Clean chemical notations, broken HTML entities, and stray replacement characters
-      output = output
+      // Clean chemical notations, Docs backslash escapes, broken HTML entities, and stray replacement characters
+      output = unescapeGoogleDocsPunctuation(output, false)
         .replace(/([a-zà-öø-ÿ])\uFFFD([a-zà-öø-ÿ])/gi, '$1- $2')
         .replace(/\uFFFD/g, '')
         .replace(/&euro;|\bEuro;/g, '€')
@@ -466,10 +653,22 @@ export function verifyReportIntegrity(
   report: ReportData,
   auditMeta: PipelineAuditMetadata = {},
 ): IntegrityCheckResult {
+  const sanitizedSource = cleanDeepResearchArtifacts(rawSource);
   const combinedOutput = collectReportProse(report);
   const blacklistHits = findBlacklistMatches(combinedOutput);
 
-  const sourceNumbers = extractNumbersAndYears(rawSource);
+  const { lines: srcLines, block: bibBlock } = locateBibliographyBlock(sanitizedSource);
+  const sourceForNumberCheck =
+    bibBlock && bibBlock.entries.length > 0
+      ? [
+          ...srcLines.slice(0, bibBlock.startLineIdx),
+          ...bibBlock.rescuedBodyLines,
+          ...bibBlock.entries,
+          ...srcLines.slice(bibBlock.endLineIdx + 1),
+        ].join('\n')
+      : sanitizedSource;
+
+  const sourceNumbers = extractNumbersAndYears(sourceForNumberCheck);
   const outputNumbersSet = new Set(extractNumbersAndYears(combinedOutput));
   const missingNumbers = sourceNumbers.filter((num) => !outputNumbersSet.has(num));
 
@@ -486,10 +685,10 @@ export function verifyReportIntegrity(
     }
   }
 
-  const liveQuoteAudit = auditQuoteListAgainstSource(report.items, rawSource);
-  const normalizedSource = normalizeForSourceMatch(rawSource);
+  const liveQuoteAudit = auditQuoteListAgainstSource(report.items, sanitizedSource);
+  const normalizedSource = normalizeForSourceMatch(sanitizedSource);
   const unverifiedPriorities = report.introduction.prioritiesBox.filter(
-    (p) => !isPriorityBulletGrounded(p, rawSource, normalizedSource),
+    (p) => !isPriorityBulletGrounded(p, sanitizedSource, normalizedSource),
   );
   const seqValidation = validateSectionSequence(report.items);
 
@@ -688,9 +887,9 @@ export function parseInlineFormattingSegments(input: string): InlineFormatSegmen
 const BIB_TABLE_OR_VISUAL_REGEX =
   /^(?:\|.*|\[(?:visuele\s+statistiek|infographic|tabel)[^\]]*\])$/i;
 const BIB_PAGE_MARKER_REGEX = /^(?:pagina\s+\d+(?:\s+van\s+\d+)?|\d{1,3})$/i;
-const BIB_LIST_START_REGEX = /^(?:\[(\d{1,4})\]|(\d{1,4})[.)]|[-*•●])\s+(.+)$/;
+const BIB_LIST_START_REGEX = /^(?:>\s*)?(?:\[(\d{1,4})\]|(\d{1,4})\\?[.)]|[-*•●])\s+(.+)$/;
 const BIB_HEADING_REGEX =
-  /^(?:#{1,4}\s*|\*\*)?(?:\d+\.?\s*)?(?:geconsolideerde\s+(?:literatuur|bronnen)(?:lijst)?|geciteerde?\s+werk(?:en)?|literatuurlijst|bronnen(?:lijst)?|bronvermelding|referenties)(?:\s*\([^)]*\))?(?:\*\*)?:?\s*$/i;
+  /^(?:#{1,6}\s*)?(?:\*\*)?(?:\d+\.?\s*)?(?:geconsolideerde\s+(?:literatuur|bronnen)(?:lijst)?|geciteerde?\s+werk(?:en)?|literatuurlijst|bronnen(?:lijst)?|bronvermelding|referenties)(?:\s*\([^)]*\))?(?:\*\*)?:?\s*$/i;
 
 function looksLikeStandaloneApaLine(line: string): boolean {
   const trimmed = line.trim();
@@ -843,14 +1042,18 @@ function locateBibliographyBlock(rawMarkdown: string): {
   let bibInCodeFence = false;
 
   for (let i = selectedStartIdx + 1; i < lines.length; i++) {
-    const trimmed = lines[i].trim();
-    if (/^(?:```|~~~)/.test(trimmed)) {
+    const rawTrimmed = lines[i].trim();
+    if (/^(?:```|~~~)/.test(rawTrimmed)) {
       bibInCodeFence = !bibInCodeFence;
       continue;
     }
     if (bibInCodeFence) {
       continue;
     }
+
+    const trimmed = unwrapGoogleDocsMarkdownLinks(rawTrimmed)
+      .replace(/^>\s*/, '')
+      .trim();
 
     if (!trimmed) {
       insideRescuedTable = false;
@@ -916,9 +1119,9 @@ function locateBibliographyBlock(rawMarkdown: string): {
     }
     insideRescuedTable = false;
 
-    const startMatch = trimmed.match(BIB_LIST_START_REGEX);
+    const startMatch = rawTrimmed.match(BIB_LIST_START_REGEX);
     if (startMatch) {
-      const candidateBody = startMatch[3].trim();
+      const candidateBody = unwrapGoogleDocsMarkdownLinks(startMatch[3].trim());
       if (
         !/\s/.test(candidateBody) &&
         !/^https?:\/\//i.test(candidateBody) &&

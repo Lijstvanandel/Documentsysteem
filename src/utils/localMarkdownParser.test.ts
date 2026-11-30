@@ -169,4 +169,102 @@ Alle kaarten worden rechtstreeks bevraagd zonder dataverlies.`;
   ]);
 });
 
+import fs from 'node:fs';
+import path from 'node:path';
+import { verifyReportIntegrity } from './editorialPipeline.ts';
+
+test('parseMarkdownLocally splits Google Docs trailing two-space hard breaks and preserves ordered blockquote clauses in order', () => {
+  const md = `# **Testdossier**
+## **1\\. Ruimtelijke druk**
+Eerste alinea eindigt met twee spaties.  
+Tweede alinea volgt direct eronder.  
+
+| Pijler | Effect |
+| :--- | :--- |
+| Grondprijs | Stijgt |
+
+**Kaderstellende beslispunten:**  
+> 1. **Onderbouwen van de behoefte:** Stuur op lokaal onderzoek.
+> 2. **Verruimen van de bouw:** Gebruik versnellingslocaties.
+> 3. **Heropenen van het gesprek:** Maak regionale afspraken.`;
+
+  const report = parseMarkdownLocally(md);
+  assert.equal(report.cover.title, 'Testdossier');
+  assert.equal(report.items.length, 1);
+  assert.deepEqual(report.items[0].proseParagraphs, [
+    'Eerste alinea eindigt met twee spaties.',
+    'Tweede alinea volgt direct eronder.',
+    '**Kaderstellende beslispunten:**',
+    '1. **Onderbouwen van de behoefte:** Stuur op lokaal onderzoek.',
+    '2. **Verruimen van de bouw:** Gebruik versnellingslocaties.',
+    '3. **Heropenen van het gesprek:** Maak regionale afspraken.',
+  ]);
+  assert.equal(report.items[0].analysisBullets.length, 0);
+});
+
+test('end-to-end Beleidsopties Jongerenhuisvesting Google Docs Markdown renders cleanly with zero leaked escapes, footnote chips, false meters, or bib duplication', () => {
+  const fixturePath = path.resolve(
+    process.cwd(),
+    'public/assets/aistudio/Beleidsopties_Jongerenhuisvesting_Steenwijkerland_bed37736.md',
+  );
+  const rawMd = fs.readFileSync(fixturePath, 'utf8');
+  const report = parseMarkdownLocally(rawMd);
+  const integrity = verifyReportIntegrity(rawMd, report);
+
+  // 1. Clean cover title (no **...**)
+  assert.equal(
+    report.cover.title,
+    'Beleidsonderzoek jongeren- en startershuisvesting in de gemeente Steenwijkerland',
+  );
+  assert.ok(!report.cover.title.includes('*'));
+
+  // 2. Five clean numbered chapters with no duplicate "1." or escaped punctuation
+  assert.equal(report.items.length, 5);
+  assert.deepEqual(
+    report.items.map((i) => i.number),
+    ['1', '2', '3', '4', '5'],
+  );
+  for (const item of report.items) {
+    assert.ok(!/^\d+[.)\\]/.test(item.title), `Unexpected number prefix in item title: ${item.title}`);
+    assert.ok(!item.title.includes('\\'));
+    // No descriptive policy % triggers a false Datagebonden kerncijfer bar
+    assert.equal(item.showConsensusMeter, false, `Unexpected consensus meter in section ${item.number}`);
+  }
+
+  // 3. Multi-paragraph breaks preserved via Google Docs `  \n`
+  assert.ok(report.introduction.paragraphs.length >= 3, `Expected >=3 intro paragraphs, got ${report.introduction.paragraphs.length}`);
+  assert.ok(report.items[0].proseParagraphs.length >= 6, `Expected >=6 ch1 paragraphs, got ${report.items[0].proseParagraphs.length}`);
+
+  // 4. Google Docs glued footnotes & escapes cleanly stripped across entire output
+  const serialized = JSON.stringify(report);
+  for (const badToken of ['B\\&W', '2027\\)', '2025\\)', 'Didam\\-', 'elkaar\\!', '20311', '203041', '202714', '325.0001', 'Natura 20005', 'dorp1', 'uitgeput3', 'Woningzoeker*37', 'RIGO54', 'BGL7']) {
+    assert.ok(!serialized.includes(badToken), `Leaked Docs token found in report: ${badToken}`);
+  }
+  // Legitimate numbers & units intact
+  assert.ok(serialized.includes('18–30') || serialized.includes('18-30'));
+  assert.ok(serialized.includes('47.500'));
+  assert.ok(serialized.includes('€ 325.000'));
+  assert.ok(serialized.includes('Natura 2000'));
+
+  // 5. Chapter 5 keeps table, has 3 separate Kaderstellende beslispunten clauses without literal `> `, and excludes Geciteerd werk
+  const ch5 = report.items[4];
+  assert.equal(ch5.tables.length, 1);
+  assert.ok(!ch5.proseParagraphs.some((p) => p.includes('Geciteerd werk') || p.includes('Kabinetsaanpak')));
+  const ch5NumberedClauses = ch5.proseParagraphs.filter((p) => /^[1-3]\.\s+\*\*/.test(p));
+  assert.equal(ch5NumberedClauses.length, 3, `Expected 3 Kaderstellende beslispunten clauses, got: ${JSON.stringify(ch5.proseParagraphs)}`);
+  assert.ok(ch5.proseParagraphs.every((p) => !p.trim().startsWith('>')));
+
+  // 6. Bibliography has all 62 entries cleanly stripped of `> 1. ` prefixes while keeping `1.3.2` and `&regioncode=3`
+  assert.equal(report.bibliography.length, 62);
+  assert.ok(!/^\d+\.\s/.test(report.bibliography[0]));
+  assert.ok(report.bibliography.every((entry) => !entry.trim().startsWith('>')));
+  assert.ok(report.bibliography.some((entry) => entry.includes('https://') && !entry.includes('[https')));
+  assert.ok(report.bibliography[30].includes('&regioncode=3'));
+  assert.ok(report.bibliography[61].startsWith('1.3.2 Financieel'));
+
+  // 7. Integrity verify passes with 0 missing numbers (cleaned source matches cleaned output)
+  assert.equal(integrity.missingNumbers.length, 0, `Missing numbers: ${JSON.stringify(integrity.missingNumbers)}`);
+});
+
+
 

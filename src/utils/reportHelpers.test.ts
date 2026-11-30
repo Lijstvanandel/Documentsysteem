@@ -560,3 +560,67 @@ test('normalizeReportData repairs banner header tables, drops Deep Research-rapp
   assert.equal(report.items[0].tables[0].unitAndSource, undefined);
   assert.equal(report.items[0].tables[1].caption, 'Regenboogbeleid — kernoverzicht');
 });
+
+import { isGenuineSectionConsensusRatio } from './groundingRules';
+
+test('normalizeReportData cleans cover bold wrappers, duplicate chapter numbers, and duplicate bibliography list numbers while keeping 1.3.2 titles', () => {
+  const report = normalizeReportData({
+    cover: {
+      title: '**Beleidsopties Jongerenhuisvesting**',
+      chapterLabel: '**Onderzoeksdossier**',
+      subtitle: '**Analyse 2026**',
+    },
+    items: [
+      {
+        number: '1',
+        title: '1\\. De jongerenopgave',
+        proseParagraphs: ['73% van de woningen moet betaalbaar zijn.'],
+      },
+    ],
+    bibliography: [
+      '1. RIGO (2025). Rapport.',
+      '> 2\\. CBS (2025). Data.',
+      '62. 1.3.2 Financieel en budgettair kader – Begroting 2026.',
+      '3. 2025-294-nota-woningbouw.',
+    ],
+  });
+
+  assert.equal(report.cover.title, 'Beleidsopties Jongerenhuisvesting');
+  assert.equal(report.cover.chapterLabel, 'Onderzoeksdossier');
+  assert.equal(report.cover.subtitle, 'Analyse 2026');
+  assert.equal(report.items[0].title, 'De jongerenopgave');
+  assert.deepEqual(report.bibliography, [
+    'RIGO (2025). Rapport.',
+    'CBS (2025). Data.',
+    '1.3.2 Financieel en budgettair kader – Begroting 2026.',
+    '2025-294-nota-woningbouw.',
+  ]);
+});
+
+test('isGenuineSectionConsensusRatio blocks descriptive policy/spatial percentages while allowing real consensus/poll/seat ratios', () => {
+  assert.equal(
+    isGenuineSectionConsensusRatio(73, '73% betaalbare woningen in het plan', 'Ten minste 73% van het programma is betaalbaar.'),
+    false,
+  );
+  assert.equal(
+    isGenuineSectionConsensusRatio(59.9, '59,9% van het grondgebied is Natura 2000', 'Circa 59,9% bestaat uit natuurgebied.'),
+    false,
+  );
+  assert.equal(
+    isGenuineSectionConsensusRatio(50, '50% voorrang eigen inwoners', 'Maximaal 50% mag worden toegewezen aan eigen inwoners.'),
+    false,
+  );
+  assert.equal(
+    isGenuineSectionConsensusRatio(56.7, 'Gematigd draagvlak', 'Consensus: 56.7% (gematigd draagvlak)'),
+    true,
+  );
+  assert.equal(
+    isGenuineSectionConsensusRatio(83, '20 van de 24 raadszetels stemden voor', '20 van de 24 raadszetels voor'),
+    true,
+  );
+  assert.equal(
+    isGenuineSectionConsensusRatio(57, '57% van ondervraagden is voorstander in Ipsos-peiling', 'Uit de peiling blijkt 57% steun.'),
+    true,
+  );
+});
+

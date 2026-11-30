@@ -85,6 +85,23 @@ function ProseParagraphList({
           );
         }
 
+        const numberedClauseMatch = trimmed.match(/^(\d{1,2})\.\s+([\s\S]+)$/);
+        if (numberedClauseMatch) {
+          return (
+            <div
+              key={idx}
+              className={`dossier-prose flex items-baseline gap-2.5 pl-3 border-l-2 border-[#EAB308]/75 ${measureClass}`}
+            >
+              <span className="font-mono text-[11px] font-bold text-[#143627] tabular-nums shrink-0">
+                {numberedClauseMatch[1]}.
+              </span>
+              <p className="min-w-0">
+                <InlineFormattedText text={numberedClauseMatch[2]} />
+              </p>
+            </div>
+          );
+        }
+
         return (
           <p
             key={idx}

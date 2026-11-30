@@ -556,18 +556,24 @@ export function normalizeReportData(
     fallbackChapter,
   );
 
+  const stripWrappingBold = (val: string) =>
+    val.trim().replace(/^\*\*|\*\*$/g, '').trim();
+
   const cover: ReportMetadata = {
-    title:
+    title: stripWrappingBold(
       fallbackMetadata.title?.trim() ||
-      asString(rawCover.title).trim() ||
-      DEFAULT_METADATA.title,
-    chapterLabel:
+        asString(rawCover.title).trim() ||
+        DEFAULT_METADATA.title,
+    ),
+    chapterLabel: stripWrappingBold(
       sanitizeCoverChapterLabel(fallbackMetadata.chapterLabel?.trim() || '', '') ||
-      rawCoverLabel,
-    subtitle:
+        rawCoverLabel,
+    ),
+    subtitle: stripWrappingBold(
       fallbackMetadata.subtitle?.trim() ||
-      asString(rawCover.subtitle).trim() ||
-      (hasCustomCoverContext ? 'Onafhankelijk Steenwijkerland' : DEFAULT_METADATA.subtitle),
+        asString(rawCover.subtitle).trim() ||
+        (hasCustomCoverContext ? 'Onafhankelijk Steenwijkerland' : DEFAULT_METADATA.subtitle),
+    ),
     author:
       fallbackMetadata.author?.trim() ||
       asString(rawCover.author).trim() ||
@@ -596,7 +602,11 @@ export function normalizeReportData(
           if (!item || typeof item !== 'object') return null;
           const obj = item as Record<string, unknown>;
           const number = asString(obj.number).trim() || String(idx + 1);
-          const rawTitle = asString(obj.title).trim() || `Standpunt ${number}`;
+          const escapedNum = number.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const rawTitle = (asString(obj.title).trim() || `Standpunt ${number}`)
+            .replace(/^\*\*|\*\*$/g, '')
+            .replace(new RegExp(`^${escapedNum}\\\\?[.:)]?\\s+`), '')
+            .trim();
           const title = normalizeTypography(rawTitle);
           const rawContext = asString(obj.consensusContext).replace(/\*\*/g, '').trim();
           const consensusContext = /^(?:consensus|onbekend)$/i.test(rawContext) ? '' : rawContext;

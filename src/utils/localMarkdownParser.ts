@@ -125,6 +125,7 @@ function parseSectionBody(bodyLines: string[], fallbackTitle: string): ParsedSec
 
   while (i < bodyLines.length) {
     const line = bodyLines[i];
+    const endsWithHardBreak = /[ \t]{2,}$/.test(line);
     const trimmed = line.trim();
 
     if (/^(?:```|~~~)/.test(trimmed)) {
@@ -338,8 +339,25 @@ function parseSectionBody(bodyLines: string[], fallbackTitle: string): ParsedSec
       continue;
     }
 
+    const isBlockquoteLine = /^>\s*/.test(trimmed);
+    const effectiveTrimmed = isBlockquoteLine ? trimmed.replace(/^>\s*/, '').trim() : trimmed;
+    if (!effectiveTrimmed) {
+      proseLines.push('');
+      i++;
+      continue;
+    }
+
+    // Numbered blockquote clauses (e.g. "> 1. **Onderbouwen...:** ...") stay in exact reading order as separate structured clauses
+    if (isBlockquoteLine && /^\d{1,2}\.?[.)]\s+/.test(effectiveTrimmed)) {
+      proseLines.push('');
+      proseLines.push(effectiveTrimmed.replace(/^(\d{1,2})\)\s+/, '$1. '));
+      proseLines.push('');
+      i++;
+      continue;
+    }
+
     // Bold-lead bullet item: `- **Kopje:** tekst` or `* **Kopje** tekst`
-    const boldBulletMatch = trimmed.match(
+    const boldBulletMatch = effectiveTrimmed.match(
       /^[-*•]\s+\*\*(.+?)\*\*\s*[:\-–]?\s*(.+)$/,
     );
     if (boldBulletMatch) {
@@ -353,7 +371,7 @@ function parseSectionBody(bodyLines: string[], fallbackTitle: string): ParsedSec
     }
 
     // Plain bullet item -> keep as structured bullet rather than smashing lines together
-    const plainBulletMatch = trimmed.match(/^[-*•]\s+(.+)$/);
+    const plainBulletMatch = effectiveTrimmed.match(/^[-*•]\s+(.+)$/);
     if (plainBulletMatch) {
       proseLines.push('');
       const bulletBody = plainBulletMatch[1].trim();
@@ -374,10 +392,13 @@ function parseSectionBody(bodyLines: string[], fallbackTitle: string): ParsedSec
     }
 
     lastHeadingOrCaption =
-      trimmed.length <= 110 && !trimmed.endsWith('.')
-        ? trimmed.replace(/^\*\*|\*\*$/g, '').trim()
+      effectiveTrimmed.length <= 110 && !effectiveTrimmed.endsWith('.')
+        ? effectiveTrimmed.replace(/^\*\*|\*\*$/g, '').trim()
         : '';
-    proseLines.push(trimmed);
+    proseLines.push(effectiveTrimmed);
+    if (endsWithHardBreak) {
+      proseLines.push('');
+    }
     i++;
   }
 

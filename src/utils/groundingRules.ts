@@ -348,12 +348,19 @@ export function isPriorityBulletGrounded(
   return true;
 }
 
+export function stripLeadingBibliographyPrefix(entry: string): string {
+  return entry
+    .trim()
+    .replace(/^(?:>\s*)?(?:\[\d{1,3}\]|\d{1,3}\\?[.)]|[-*•●])\s+/, '')
+    .trim();
+}
+
 export function deduplicateBibliographyEntries(entries: string[]): string[] {
   const seenKeyToIndex = new Map<string, number>();
   const deduped: string[] = [];
 
   for (const entry of entries) {
-    const cleaned = entry.replace(/\s{2,}/g, ' ').trim();
+    const cleaned = stripLeadingBibliographyPrefix(entry).replace(/\s{2,}/g, ' ').trim();
     if (!cleaned) continue;
 
     const canonicalKey = cleaned
@@ -374,6 +381,44 @@ export function deduplicateBibliographyEntries(entries: string[]): string[] {
   }
 
   return deduped;
+}
+
+const GENUINE_RATIO_SIGNAL_REGEX =
+  /\b(?:consensus|draagvlak|raadsconsensus|raadsmeerderheid|raadszetel|raadszetels|zetels|stemden|stemmen|gemeenteraad|fracties|opiniepeiling|peiling|ondervraagden|respondenten|enquête|voorstanders|tegenstanders)\b/i;
+
+const NON_CONSENSUS_METRIC_REGEX =
+  /\b(?:woningbouw|betaalbaar|sociale\s+huur|vrije\s+huur|koopwoningen|grondgebied|natura\s*2000|voorrang|leencapaciteit|beleggers|korting|inkomen|budget|subsidie|tarief|postcodes|afname|teruglevering|reistijd|weegfactor|factor|reductie|stikstof)\b/i;
+
+/**
+ * Verifies whether a candidate percentage extracted by Pass 1 truly represents
+ * an explicit Consensus/Draagvlak metric, council seat/vote split, or public opinion poll—
+ * rejecting ordinary descriptive policy or spatial percentages (e.g., 73% betaalbaar, 59,9% Natura 2000).
+ */
+export function isGenuineSectionConsensusRatio(
+  percentage: number | null,
+  ratioContext: string,
+  sectionRawMarkdown: string,
+): boolean {
+  if (percentage === null || !Number.isFinite(percentage)) return false;
+
+  if (/^(?:[-*•]\s*)?(?:\*\*)?(?:consensus|draagvlak|steun)\s*:/im.test(sectionRawMarkdown)) {
+    return true;
+  }
+
+  const cleanContext = ratioContext.trim();
+  if (!cleanContext) {
+    return false;
+  }
+
+  if (GENUINE_RATIO_SIGNAL_REGEX.test(cleanContext)) {
+    return true;
+  }
+
+  if (NON_CONSENSUS_METRIC_REGEX.test(cleanContext)) {
+    return false;
+  }
+
+  return false;
 }
 
 function parseNumericVersionParts(rawNumber: string): number[] {

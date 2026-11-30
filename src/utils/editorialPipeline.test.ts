@@ -548,3 +548,33 @@ test('parseConsensusLine cleanly parses bold markdown consensus lines with or wi
     cleanValue: 'Gematigd / Verdeeld',
   });
 });
+
+test('cleanDeepResearchArtifacts unwraps Google Docs escapes, URL labels, and glued footnote digits while protecting units and codes', () => {
+  const raw = [
+    'In een dorp1 is1 de voorraad uitgeput3 in 20311 en 203041 tot 202714 en op 1-1-20289.',
+    'De NHG-grens bedraagt € 325.0001 volgens *De Woningzoeker*37, **355.000**1 en RIGO54 bij BGL7.',
+    'Daarnaast is 59,9% aangewezen als Natura 20005 door B\\&W (2025\\) en Didam\\-bestendig\\! Zie [https\\://example.org/test?a=1&regioncode=3](https://example.org/test?a=1&regioncode=3).',
+    'Behouden blijven: 120 m² CO₂, 18–30 jaar, 47.500 inwoners, 2026-RAAD-00050 en nr. 498001.',
+    '',
+    '#### **Geciteerd werk**',
+    '> 1. Eerste bron [https\\://example.org/a](https://example.org/a)',
+    '> 2. Tweede bron met 2025\\) en [https\\://zoek.officielebekendmakingen.nl/doc?x=1&regioncode=3](https://zoek.officielebekendmakingen.nl/doc?x=1&regioncode=3)',
+    '> 55. Vijfenvijftigste bron voor maximumbereik.',
+  ].join('\n');
+
+  const cleaned = normalizeTypography(cleanDeepResearchArtifacts(raw));
+  assert.ok(cleaned.includes('In een dorp is de voorraad uitgeput in 2031 en 2030 tot 2027 en op 1-1-2028.'));
+  assert.ok(cleaned.includes('€ 325.000 volgens *De Woningzoeker*, **355.000** en RIGO bij BGL.'));
+  assert.ok(cleaned.includes('59,9% aangewezen als Natura 2000 door B&W (2025) en Didam-bestendig!'));
+  assert.ok(cleaned.includes('https://example.org/test?a=1&regioncode=3'));
+  assert.ok(!cleaned.includes('\\&') && !cleaned.includes('\\)') && !cleaned.includes('\\-') && !cleaned.includes('\\!'));
+  assert.ok(cleaned.includes('120 m² CO₂, 18–30 jaar, 47.500 inwoners, 2026-RAAD-00050 en nr. 498001.'));
+
+  const refs = extractBibliographyFromMarkdown(cleaned);
+  assert.equal(refs.length, 3);
+  assert.equal(refs[0], 'Eerste bron https://example.org/a');
+  assert.ok(!/^1\.\s/.test(refs[0]));
+  assert.ok(!refs[1].startsWith('>'));
+  assert.ok(refs[1].includes('https://zoek.officielebekendmakingen.nl/doc?x=1&regioncode=3'));
+});
+

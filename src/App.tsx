@@ -9,7 +9,11 @@ import {
   DEMO_REPORT_DATA,
 } from './data/demoReport';
 import type { PipelineAuditMetadata, ReportData } from './types/report';
-import { normalizeReportTypography, verifyReportIntegrity } from './utils/editorialPipeline';
+import {
+  cleanDeepResearchArtifacts,
+  normalizeReportTypography,
+  verifyReportIntegrity,
+} from './utils/editorialPipeline';
 import { extractDocumentSkeleton } from './utils/documentSkeleton';
 import { auditAndEnforceSourceGrounding } from './utils/sourceGrounding';
 import {
@@ -61,7 +65,7 @@ export default function App() {
     return verifyReportIntegrity(rawResearch, report, mergedMeta);
   }, [rawResearch, report, auditMeta, paginationSync]);
 
-  const blockingIssuesCount = getBlockingIssuesCount(integrityCheck);
+  const blockingIssuesCount = getBlockingIssuesCount(integrityCheck, pipelineMode);
 
   const pollAsyncJob = async <T,>(
     jobId: string,
@@ -197,12 +201,13 @@ export default function App() {
         : partyManifesto;
 
     if (pipelineMode === 'local') {
-      const skeleton = extractDocumentSkeleton(rawResearch);
+      const sanitizedRaw = cleanDeepResearchArtifacts(rawResearch);
+      const skeleton = extractDocumentSkeleton(sanitizedRaw);
       const localReport = parseMarkdownLocally(rawResearch, effectiveManifesto, fallbackCover);
       const normalized = normalizeReportData(localReport, fallbackCover, {
         hasPartyManifesto: Boolean(effectiveManifesto.trim()),
       });
-      const grounding = auditAndEnforceSourceGrounding(rawResearch, normalized, skeleton, {
+      const grounding = auditAndEnforceSourceGrounding(sanitizedRaw, normalized, skeleton, {
         preserveOriginalOnly: true,
       });
       const finalLocal = normalizeReportTypography(grounding.report);
@@ -326,8 +331,9 @@ export default function App() {
   };
 
   const applyDeterministicLocalRepair = () => {
-    const skeleton = rawResearch.trim() ? extractDocumentSkeleton(rawResearch) : undefined;
-    const grounding = auditAndEnforceSourceGrounding(rawResearch, report, skeleton, {
+    const sanitizedRaw = cleanDeepResearchArtifacts(rawResearch);
+    const skeleton = sanitizedRaw.trim() ? extractDocumentSkeleton(sanitizedRaw) : undefined;
+    const grounding = auditAndEnforceSourceGrounding(sanitizedRaw, report, skeleton, {
       preserveOriginalOnly: pipelineMode !== 'multipass',
     });
     const repaired = normalizeReportTypography(grounding.report);
@@ -626,7 +632,7 @@ export default function App() {
                   {integrityCheck.sectionOrderIssues[0]}
                 </li>
               )}
-              {integrityCheck.blacklistHits.length > 0 && (
+              {pipelineMode === 'multipass' && integrityCheck.blacklistHits.length > 0 && (
                 <li>
                   • <strong className="font-semibold">Verboden AI-clichés:</strong>{' '}
                   {integrityCheck.blacklistHits.join(', ')}

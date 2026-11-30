@@ -409,14 +409,14 @@ export function extractDocumentSkeleton(
     const chapterLineMatch = trimmed.match(CHAPTER_HEADING_LINE_REGEX);
     if (chapterLineMatch) {
       if (!treatHoofdstukAsSection && !inferredTitle && slots.length === 0 && !activeSlot) {
-        inferredChapter = chapterLineMatch[1].trim();
-        inferredTitle = chapterLineMatch[2].trim();
+        inferredChapter = chapterLineMatch[1].replace(/^\*\*|\*\*$/g, '').trim();
+        inferredTitle = chapterLineMatch[2].replace(/^\*\*|\*\*$/g, '').trim();
         continue;
       }
       if (treatHoofdstukAsSection) {
         const chapNumMatch = chapterLineMatch[1].match(/\d+/);
         const chapNum = chapNumMatch ? chapNumMatch[0] : String(autoCounter);
-        const chapTitle = chapterLineMatch[2].trim();
+        const chapTitle = chapterLineMatch[2].replace(/^\*\*|\*\*$/g, '').trim();
         if (activeSlot) slots.push(activeSlot);
         const numVal = Number(chapNum);
         highestTopChapter = Math.max(highestTopChapter, numVal);
@@ -436,11 +436,11 @@ export function extractDocumentSkeleton(
     // Top H1 title before first chapter
     const h1 = line.match(/^#\s+(.+)$/);
     if (h1 && !inferredTitle && slots.length === 0 && !activeSlot) {
-      const h1Text = h1[1].trim();
+      const h1Text = h1[1].trim().replace(/^\*\*|\*\*$/g, '').trim();
       const chapterMatch = h1Text.match(/^(Hoofdstuk\s+\d+)\s*[:\-–]\s*(.+)$/i);
       if (chapterMatch && !treatHoofdstukAsSection) {
         inferredChapter = chapterMatch[1].trim();
-        inferredTitle = chapterMatch[2].trim();
+        inferredTitle = chapterMatch[2].replace(/^\*\*|\*\*$/g, '').trim();
       } else {
         inferredTitle = h1Text;
       }
@@ -577,10 +577,10 @@ export function extractDocumentSkeleton(
       }
 
       // Check whether candidateHeading is a genuine chapter or a nested subcard/backwards jump
-      const numMatch: RegExpMatchArray | null = candidateHeading.match(/^(\d+(?:\.\d+)*)[.:)]?\s+(.+)$/);
+      const numMatch: RegExpMatchArray | null = candidateHeading.match(/^(\d+(?:\.\d+)*)\\?[.:)]?\s+(.+)$/);
       if (numMatch) {
         const rawNum: string = numMatch[1].trim();
-        const rawTitle: string = numMatch[2].trim();
+        const rawTitle: string = numMatch[2].replace(/^\*\*|\*\*$/g, '').trim();
         const parts = parseNumericVersionParts(rawNum);
         const topNum = parts[0] ?? 0;
 

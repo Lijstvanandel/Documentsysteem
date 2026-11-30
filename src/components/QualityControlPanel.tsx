@@ -12,6 +12,7 @@ import type { CitationBlockReason, IntegrityCheckResult } from '../types/report'
 
 interface QualityControlPanelProps {
   integrityCheck: IntegrityCheckResult;
+  pipelineMode?: 'multipass' | 'verbatim' | 'local';
   isRepairing: boolean;
   onRepairReport: () => Promise<void>;
   compact?: boolean;
@@ -26,10 +27,13 @@ const REASON_LABELS: Record<CitationBlockReason, string> = {
   missing_source: 'Geen verifieerbare externe bron',
 };
 
-export function getBlockingIssuesCount(integrity: IntegrityCheckResult): number {
+export function getBlockingIssuesCount(
+  integrity: IntegrityCheckResult,
+  pipelineMode: 'multipass' | 'verbatim' | 'local' = 'multipass',
+): number {
   let count = 0;
   if (integrity.missingNumbers.length > 0) count++;
-  if (integrity.blacklistHits.length > 0) count++;
+  if (pipelineMode === 'multipass' && integrity.blacklistHits.length > 0) count++;
   if (integrity.unverifiedPriorities.length > 0) count++;
   if (!integrity.sectionOrderValid) count++;
   if (integrity.overflowDetected) count++;
@@ -38,6 +42,7 @@ export function getBlockingIssuesCount(integrity: IntegrityCheckResult): number 
 
 export function QualityControlPanel({
   integrityCheck,
+  pipelineMode = 'multipass',
   isRepairing,
   onRepairReport,
   compact = false,
@@ -45,7 +50,7 @@ export function QualityControlPanel({
 }: QualityControlPanelProps) {
   const [showBlockedDetails, setShowBlockedDetails] = useState<boolean>(false);
 
-  const blockingCount = getBlockingIssuesCount(integrityCheck);
+  const blockingCount = getBlockingIssuesCount(integrityCheck, pipelineMode);
   const groundedNumbers = Math.max(
     0,
     integrityCheck.totalSourceNumbers - integrityCheck.missingNumbers.length,
@@ -306,9 +311,10 @@ export function QualityControlPanel({
             <span className="font-semibold text-slate-700">Stijl &amp; De-AI-ficatie</span>
             <span
               className={`font-mono text-[11px] font-semibold tabular-nums ${
-                integrityCheck.blacklistHits.length > 0
+                pipelineMode === 'multipass' && integrityCheck.blacklistHits.length > 0
                   ? 'text-red-700'
-                  : integrityCheck.uniformBurstinessParagraphs > 0
+                  : integrityCheck.blacklistHits.length > 0 ||
+                      integrityCheck.uniformBurstinessParagraphs > 0
                     ? 'text-amber-700'
                     : 'text-emerald-700'
               }`}
@@ -318,8 +324,14 @@ export function QualityControlPanel({
             </span>
           </div>
           {integrityCheck.blacklistHits.length > 0 && (
-            <p className="text-[11px] text-red-800 leading-snug">
-              Verboden termen:{' '}
+            <p
+              className={`text-[11px] leading-snug ${
+                pipelineMode === 'multipass' ? 'text-red-800' : 'text-slate-600'
+              }`}
+            >
+              {pipelineMode === 'multipass'
+                ? 'Verboden termen: '
+                : 'Aanwezig in originele brontekst (woordelijk behouden): '}
               <span className="font-mono font-semibold">
                 {integrityCheck.blacklistHits.join(', ')}
               </span>

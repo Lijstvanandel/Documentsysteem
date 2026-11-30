@@ -513,6 +513,7 @@ export function EditorPanel({
               {report.items.length > 0 && (
                 <QualityControlPanel
                   integrityCheck={integrityCheck}
+                  pipelineMode={pipelineMode}
                   isRepairing={isRepairing}
                   onRepairReport={onRepairReport}
                   compact
@@ -526,6 +527,7 @@ export function EditorPanel({
           <div className="space-y-4">
             <QualityControlPanel
               integrityCheck={integrityCheck}
+              pipelineMode={pipelineMode}
               isRepairing={isRepairing}
               onRepairReport={onRepairReport}
             />

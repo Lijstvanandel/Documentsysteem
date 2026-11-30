@@ -233,3 +233,33 @@ test('extractLockedTablesFromMarkdown promotes sparse banner header row into tab
   assert.equal(lockedTables[0].rows.length, 2);
   assert.equal(lockedTables[0].rows[0][0], 'Jaarlijks hijsen vlag');
 });
+
+test('extractDocumentSkeleton strips bold wrapping and backslash escapes from Google Docs cover and numbered chapters', () => {
+  const md = `# **Beleidsopties Jongerenhuisvesting Steenwijkerland**
+
+Eerste inleidende alinea.
+
+## **1\\. Huidige opgave en knelpunten**
+Tekst over B\\&W en woningnood.
+
+## **2\\. Financiële instrumenten**
+Tekst over startersleningen.
+
+#### **Geciteerd werk**
+> 1. RIGO (2025). Woningmarktonderzoek.
+> 2. CBS (2025). Kerncijfers.`;
+
+  const skel = extractDocumentSkeleton(md);
+  assert.equal(skel.cover.title, 'Beleidsopties Jongerenhuisvesting Steenwijkerland');
+  assert.equal(skel.sections.length, 2);
+  assert.deepEqual(
+    skel.sections.map((s) => ({ number: s.number, title: s.title })),
+    [
+      { number: '1', title: 'Huidige opgave en knelpunten' },
+      { number: '2', title: 'Financiële instrumenten' },
+    ],
+  );
+  assert.equal(skel.bibliography.length, 2);
+  assert.equal(skel.bibliography[0], 'RIGO (2025). Woningmarktonderzoek.');
+});
+
