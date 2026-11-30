@@ -4,6 +4,7 @@ import { parseInlineFormattingSegments } from '../utils/editorialPipeline';
 import {
   buildTableOfContents,
   computeSectionPageStarts,
+  computeTableColumnWidths,
   getMeterBadgeHeader,
   groupItemsIntoSheets,
   isNumericCell,
@@ -12,6 +13,7 @@ import {
 interface A4PreviewProps {
   report: ReportData;
   zoom: number;
+  onPaginationMeasured?: (sync: { totalPages: number; overflowDetected: boolean }) => void;
 }
 
 function InlineFormattedText({ text }: { text: string }) {
@@ -71,10 +73,14 @@ function RunningFooter({
   );
 }
 
-export function A4Preview({ report, zoom }: A4PreviewProps) {
+export function A4Preview({ report, zoom, onPaginationMeasured }: A4PreviewProps) {
   const [pagePerItem, setPagePerItem] = useState<boolean>(true);
   const pagesContainerRef = useRef<HTMLDivElement | null>(null);
   const [pageLayout, setPageLayout] = useState<{ starts: number[]; totalPages: number } | null>(null);
+  const [overflowDetected, setOverflowDetected] = useState<boolean>(false);
+  const latestSyncRef = useRef<{ totalPages: number; overflowDetected: boolean } | null>(null);
+  const onPaginationMeasuredRef = useRef(onPaginationMeasured);
+  onPaginationMeasuredRef.current = onPaginationMeasured;
 
   const toc = buildTableOfContents(report);
   const { sheets: itemSheets, itemToSheetOffset } = groupItemsIntoSheets(report.items, pagePerItem);
@@ -85,7 +91,10 @@ export function A4Preview({ report, zoom }: A4PreviewProps) {
     const container = pagesContainerRef.current;
     if (!container) return;
 
+    let cancelled = false;
+
     const measurePages = () => {
+      if (cancelled) return;
       const sheets = Array.from(container.querySelectorAll<HTMLElement>('.a4-sheet'));
       if (sheets.length === 0) return;
 
@@ -93,7 +102,17 @@ export function A4Preview({ report, zoom }: A4PreviewProps) {
       const pxPerMm = sheetWidthPx > 100 ? sheetWidthPx / 210 : 96 / 25.4;
       const printablePagePx = Math.max(400, 253 * pxPerMm);
 
+      let hasHorizontalOverflow = false;
       const heights = sheets.map((sheet, idx) => {
+        if (sheet.scrollWidth > sheet.clientWidth + 3) {
+          hasHorizontalOverflow = true;
+        }
+        const tables = sheet.querySelectorAll<HTMLElement>('.tufte-table');
+        tables.forEach((tbl) => {
+          if (tbl.scrollWidth > tbl.parentElement!.clientWidth + 3) {
+            hasHorizontalOverflow = true;
+          }
+        });
         if (idx === 0) return printablePagePx;
         const bodyEl = sheet.querySelector<HTMLElement>('[data-sheet-body]');
         if (bodyEl) {
@@ -104,6 +123,7 @@ export function A4Preview({ report, zoom }: A4PreviewProps) {
 
       const nextLayout = computeSectionPageStarts(heights, printablePagePx, printablePagePx);
 
+      setOverflowDetected((prev) => (prev === hasHorizontalOverflow ? prev : hasHorizontalOverflow));
       setPageLayout((prev) => {
         if (
           prev &&
@@ -115,10 +135,29 @@ export function A4Preview({ report, zoom }: A4PreviewProps) {
         }
         return nextLayout;
       });
+
+      const prevReported = latestSyncRef.current;
+      if (
+        !prevReported ||
+        prevReported.totalPages !== nextLayout.totalPages ||
+        prevReported.overflowDetected !== hasHorizontalOverflow
+      ) {
+        const nextSync = {
+          totalPages: nextLayout.totalPages,
+          overflowDetected: hasHorizontalOverflow,
+        };
+        latestSyncRef.current = nextSync;
+        onPaginationMeasuredRef.current?.(nextSync);
+      }
     };
 
     measurePages();
     const rafId = requestAnimationFrame(measurePages);
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      void document.fonts.ready.then(() => {
+        if (!cancelled) measurePages();
+      });
+    }
 
     let observer: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
@@ -130,6 +169,7 @@ export function A4Preview({ report, zoom }: A4PreviewProps) {
     }
 
     return () => {
+      cancelled = true;
       cancelAnimationFrame(rafId);
       observer?.disconnect();
     };
@@ -169,6 +209,11 @@ export function A4Preview({ report, zoom }: A4PreviewProps) {
           <span className="font-mono tabular-nums text-slate-600">
             210 × 297 mm · {totalPages} pagina&apos;s
           </span>
+          {overflowDetected && (
+            <span className="text-xs font-semibold text-red-700">
+              · Breedte-overloop gedetecteerd
+            </span>
+          )}
         </div>
 
         <label className="inline-flex items-center gap-2 text-xs font-medium text-[#143627] cursor-pointer select-none">
@@ -686,48 +731,64 @@ function StandpuntContent({ item }: { item: ReportData['items'][number] }) {
       )}
 
       {/* Volle zetspiegel (172mm) voor rustig Tufte/Few tabelontwerp */}
-      {item.tables.map((table, tIdx) => (
-        <figure
-          key={tIdx}
-          className={`${table.rows.length <= 3 ? 'avoid-break' : ''} space-y-1.5 pt-1 clear-both`}
-        >
-          {table.caption && (
-            <figcaption className="text-[11.5px] font-bold text-[#143627]">
-              <InlineFormattedText text={table.caption} />
-            </figcaption>
-          )}
-          <table className="tufte-table">
-            <thead>
-              <tr>
-                {table.headers.map((header, hIdx) => {
-                  const colIsNum = table.rows.some((r) => isNumericCell(r[hIdx] ?? ''));
-                  return (
-                    <th key={hIdx} className={colIsNum ? 'num' : ''}>
-                      <InlineFormattedText text={header} />
-                    </th>
-                  );
-                })}
-              </tr>
-            </thead>
-            <tbody>
-              {table.rows.map((row, rIdx) => (
-                <tr key={rIdx}>
-                  {row.map((cell, cIdx) => (
-                    <td key={cIdx} className={isNumericCell(cell) ? 'num' : ''}>
-                      <InlineFormattedText text={cell} />
-                    </td>
+      {item.tables.map((table, tIdx) => {
+        const colWidths = computeTableColumnWidths(table.headers, table.rows);
+        return (
+          <figure
+            key={tIdx}
+            className={`${table.rows.length <= 3 ? 'avoid-break' : ''} min-w-0 max-w-full space-y-1.5 pt-1 clear-both`}
+          >
+            {table.caption && (
+              <figcaption className="text-[11.5px] font-bold text-[#143627] [overflow-wrap:anywhere]">
+                <InlineFormattedText text={table.caption} />
+              </figcaption>
+            )}
+            <table className="tufte-table">
+              {colWidths.length > 0 && (
+                <colgroup>
+                  {colWidths.map((width, cIdx) => (
+                    <col key={cIdx} style={{ width }} />
                   ))}
+                </colgroup>
+              )}
+              <thead>
+                <tr>
+                  {table.headers.map((header, hIdx) => {
+                    const colIsNum = table.rows.some((r) => isNumericCell(r[hIdx] ?? ''));
+                    return (
+                      <th key={hIdx} className={colIsNum ? 'num' : '[overflow-wrap:anywhere]'}>
+                        <InlineFormattedText text={header} />
+                      </th>
+                    );
+                  })}
                 </tr>
-              ))}
-            </tbody>
-          </table>
-          {table.unitAndSource && (
-            <div className="text-[10.5px] text-slate-500 pt-0.5">
-              <InlineFormattedText text={table.unitAndSource} />
-            </div>
-          )}
-        </figure>
-      ))}
+              </thead>
+              <tbody>
+                {table.rows.map((row, rIdx) => (
+                  <tr key={rIdx}>
+                    {row.map((cell, cIdx) => {
+                      const numCell = isNumericCell(cell);
+                      return (
+                        <td
+                          key={cIdx}
+                          className={numCell ? 'num' : '[overflow-wrap:anywhere]'}
+                        >
+                          <InlineFormattedText text={cell} />
+                        </td>
+                      );
+                    })}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {table.unitAndSource && (
+              <div className="text-[10.5px] text-slate-500 pt-0.5 [overflow-wrap:anywhere]">
+                <InlineFormattedText text={table.unitAndSource} />
+              </div>
+            )}
+          </figure>
+        );
+      })}
 
       {/* Bewijsvoering & APA-verwijzing */}
       {item.evidenceQuotes.length > 0 && (

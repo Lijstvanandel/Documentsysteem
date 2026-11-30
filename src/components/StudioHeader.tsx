@@ -8,6 +8,7 @@ interface StudioHeaderProps {
   onPrintPdf: () => void;
   onCopyWebHtml: () => void;
   copiedHtml: boolean;
+  qualityIssueCount?: number;
 }
 
 const ZOOM_OPTIONS = [0.5, 0.65, 0.75, 0.85, 1];
@@ -20,6 +21,7 @@ export function StudioHeader({
   onPrintPdf,
   onCopyWebHtml,
   copiedHtml,
+  qualityIssueCount = 0,
 }: StudioHeaderProps) {
   return (
     <header className="print:hidden h-14 bg-white border-b border-[#D9E2DD] px-4 lg:px-6 flex items-center justify-between gap-4 shrink-0 z-20">
@@ -64,6 +66,25 @@ export function StudioHeader({
             ))}
           </select>
         </div>
+
+        <span
+          className="hidden xl:inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 whitespace-nowrap shrink-0 tabular-nums"
+          title={
+            qualityIssueCount > 0
+              ? `${qualityIssueCount} blokkerend(e) kwaliteitspunt(en) gevonden`
+              : 'Alle bron- en structuurcontroles voldaan'
+          }
+        >
+          <span
+            className={`w-2 h-2 rounded-full ${
+              qualityIssueCount > 0 ? 'bg-red-600' : 'bg-emerald-600'
+            }`}
+            aria-hidden="true"
+          />
+          <span>
+            {qualityIssueCount > 0 ? `${qualityIssueCount} aandachtspunten` : 'Kwaliteit ok'}
+          </span>
+        </span>
 
         <button
           type="button"

@@ -1,4 +1,11 @@
-import type { IntegrityCheckResult, ReportData } from '../types/report';
+import type { IntegrityCheckResult, PipelineAuditMetadata, ReportData } from '../types/report';
+import {
+  auditQuoteListAgainstSource,
+  deduplicateBibliographyEntries,
+  isPriorityBulletGrounded,
+  normalizeForSourceMatch,
+  validateSectionSequence,
+} from './groundingRules';
 
 export const AI_CLICHE_BLACKLIST: readonly string[] = [
   'bovendien',
@@ -65,9 +72,12 @@ export function normalizeTypography(input: string): string {
       .replace(/\s*\((?:[FQ]\d{2,4}(?:\s*[,;\-–]\s*[FQ]\d{2,4})*)\)/g, '')
       .replace(/\s*\[(?:[FQ]\d{2,4}(?:\s*[,;\-–]\s*[FQ]\d{2,4})*)\]/g, '');
 
-    // Fix missing space after colon or comma before words outside URLs & decimals
+    // Fix missing space after colon or comma before words/acronyms outside URLs & decimals
     output = output.replace(/([a-zA-ZÀ-ÿ]):([A-ZÀ-ÖØ-Þa-zà-öø-ÿ])/g, '$1: $2');
-    output = output.replace(/([a-zA-ZÀ-ÿ)]),([A-Za-zÀ-ÖØ-Þ][a-zà-öø-ÿ]{2,})/g, '$1, $2');
+    output = output.replace(
+      /([a-zA-ZÀ-ÿ0-9)]),([A-ZÀ-ÖØ-Þ]{2,}\b|[A-Za-zÀ-ÖØ-Þ][a-zà-öø-ÿ]{2,})/g,
+      '$1, $2',
+    );
 
     // Fix unambiguous PDF extraction word-join & bullet-O glitches
     output = output
@@ -224,6 +234,7 @@ export function collectReportProse(report: ReportData): string {
 export function verifyReportIntegrity(
   rawSource: string,
   report: ReportData,
+  auditMeta: PipelineAuditMetadata = {},
 ): IntegrityCheckResult {
   const combinedOutput = collectReportProse(report);
   const blacklistHits = findBlacklistMatches(combinedOutput);
@@ -245,11 +256,41 @@ export function verifyReportIntegrity(
     }
   }
 
+  const liveQuoteAudit = auditQuoteListAgainstSource(report.items, rawSource);
+  const normalizedSource = normalizeForSourceMatch(rawSource);
+  const unverifiedPriorities = report.introduction.prioritiesBox.filter(
+    (p) => !isPriorityBulletGrounded(p, rawSource, normalizedSource),
+  );
+  const seqValidation = validateSectionSequence(report.items);
+
+  const mergedBlockedCitations = [
+    ...(auditMeta.blockedCitations ?? []),
+    ...liveQuoteAudit.blockedCitations,
+  ];
+  const totalTables = report.items.reduce((sum, item) => sum + item.tables.length, 0);
+
   return {
     blacklistHits,
     missingNumbers,
     uniformBurstinessParagraphs,
     totalSourceNumbers: sourceNumbers.length,
+    verifiedQuoteCount: liveQuoteAudit.verifiedQuoteCount,
+    blockedCitations: mergedBlockedCitations,
+    unverifiedPriorities,
+    repairedPriorities: Boolean(auditMeta.repairedPriorities),
+    strippedLeakMarkers: auditMeta.strippedLeakMarkers ?? [],
+    sectionOrderValid:
+      seqValidation.valid && (auditMeta.sectionOrderValid ?? true),
+    sectionOrderIssues:
+      seqValidation.issues.length > 0
+        ? seqValidation.issues
+        : (auditMeta.sectionOrderIssues ?? []),
+    lockedTableCount: auditMeta.lockedTableCount ?? totalTables,
+    intactTableCount: auditMeta.intactTableCount ?? totalTables,
+    captionFixesCount: auditMeta.captionFixesCount ?? 0,
+    autoRepairedClichesCount: auditMeta.autoRepairedClichesCount ?? 0,
+    overflowDetected: auditMeta.paginationSync?.overflowDetected,
+    measuredTotalPages: auditMeta.paginationSync?.totalPages,
   };
 }
 
@@ -595,14 +636,10 @@ function locateBibliographyBlock(rawMarkdown: string): {
     entries.push(currentEntry.trim());
   }
 
-  const seen = new Set<string>();
-  const unique: string[] = [];
-  for (const entry of entries) {
-    const cleaned = entry.replace(/\s{2,}/g, ' ').trim();
-    if (!cleaned || BIB_TABLE_OR_VISUAL_REGEX.test(cleaned) || seen.has(cleaned)) continue;
-    seen.add(cleaned);
-    unique.push(cleaned);
-  }
+  const nonEmptyEntries = entries
+    .map((entry) => entry.replace(/\s{2,}/g, ' ').trim())
+    .filter((cleaned) => cleaned.length > 0 && !BIB_TABLE_OR_VISUAL_REGEX.test(cleaned));
+  const unique = deduplicateBibliographyEntries(nonEmptyEntries);
 
   return {
     lines,

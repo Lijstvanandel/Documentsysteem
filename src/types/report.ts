@@ -88,9 +88,54 @@ export interface TocEntry {
   pageHint: number;
 }
 
+export type CitationBlockReason =
+  | 'no_source_match'
+  | 'meta_narrative'
+  | 'self_citation'
+  | 'invented_year'
+  | 'missing_source';
+
+export interface BlockedCitationRecord {
+  sectionNumber: string;
+  sectionTitle: string;
+  quote: string;
+  apaCitation: string;
+  reason: CitationBlockReason;
+}
+
+export interface PipelineAuditMetadata {
+  lockedTableCount?: number;
+  intactTableCount?: number;
+  captionFixesCount?: number;
+  autoRepairedClichesCount?: number;
+  repairedPriorities?: boolean;
+  strippedLeakMarkers?: string[];
+  blockedCitations?: BlockedCitationRecord[];
+  sectionOrderValid?: boolean;
+  sectionOrderIssues?: string[];
+  paginationSync?: {
+    totalPages: number;
+    overflowDetected: boolean;
+  };
+}
+
 export interface IntegrityCheckResult {
   blacklistHits: string[];
   missingNumbers: string[];
   uniformBurstinessParagraphs: number;
   totalSourceNumbers: number;
+  verifiedQuoteCount: number;
+  blockedCitations: BlockedCitationRecord[];
+  unverifiedPriorities: string[];
+  repairedPriorities: boolean;
+  strippedLeakMarkers: string[];
+  sectionOrderValid: boolean;
+  sectionOrderIssues: string[];
+  lockedTableCount: number;
+  intactTableCount: number;
+  captionFixesCount: number;
+  autoRepairedClichesCount: number;
+  overflowDetected?: boolean;
+  measuredTotalPages?: number;
 }
+

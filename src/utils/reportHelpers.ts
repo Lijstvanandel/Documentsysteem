@@ -11,6 +11,13 @@ import type {
   TocEntry,
 } from '../types/report';
 import { normalizeTypography, parseInlineFormattingSegments } from './editorialPipeline';
+import {
+  deduplicateBibliographyEntries,
+  isCaptionJustHeaderList,
+  META_NARRATIVE_QUOTE_REGEX,
+  sanitizeCoverChapterLabel,
+  SELF_CITATION_REGEX,
+} from './groundingRules';
 
 export const DEFAULT_METADATA: ReportMetadata = {
   title: 'Consensusanalyse 2022–2026',
@@ -215,7 +222,7 @@ function rowSignature(row: string[]): string {
   return row.map((c) => c.trim().toLowerCase().replace(/\s+/g, ' ')).join('|');
 }
 
-function normalizeTables(value: unknown): ReportTable[] {
+function normalizeTables(value: unknown, sectionTitle = ''): ReportTable[] {
   if (!Array.isArray(value)) return [];
   const cleanedTables = value
     .map((table): ReportTable | null => {
@@ -232,7 +239,10 @@ function normalizeTables(value: unknown): ReportTable[] {
             )
             .filter((row) => row.some((cell) => cell.length > 0) && !isChartAxisTickRow(row))
         : [];
-      const caption = asString(obj.caption).trim();
+      let caption = asString(obj.caption).trim();
+      if (isCaptionJustHeaderList(caption, headers)) {
+        caption = sectionTitle ? `${sectionTitle} — kernoverzicht` : '';
+      }
       const unitAndSource = cleanUnitAndSource(asString(obj.unitAndSource));
       if (headers.length === 0 && rows.length === 0) return null;
       if (isUiNoiseTable(caption, headers, rows)) return null;
@@ -306,11 +316,10 @@ function normalizeEvidenceQuotes(value: unknown): EvidenceQuote[] {
         /\b(?:onbekende?\s+bron|auteur\s+onbekend|diverse\s+bronnen|deep\s+research|niet\s+gespecificeerd|eigen\s+analyse)\b/i.test(
           apaCitation,
         );
-      const isSelfCitation =
-        /\bsammy\s+van\s+andel\b|\bonafhankelijksteenwijkerland\.nl\b/i.test(apaCitation) ||
-        (/\bonafhankelijk\s+steenwijkerland\b/i.test(apaCitation) && !hasValidYear);
+      const isSelfCitation = SELF_CITATION_REGEX.test(apaCitation);
+      const isMetaNarrative = quote ? META_NARRATIVE_QUOTE_REGEX.test(quote) : false;
 
-      if (isMissingSubstantiveSource || isSyntheticUndated || isSelfCitation) {
+      if (isMissingSubstantiveSource || isSyntheticUndated || isSelfCitation || isMetaNarrative) {
         return null;
       }
       if (quote && quoteWords < 6 && !hasValidYear) {
@@ -511,15 +520,21 @@ export function normalizeReportData(
   const hasCustomCoverContext =
     'chapterLabel' in fallbackMetadata || 'dossierCode' in fallbackMetadata;
 
+  const fallbackChapter =
+    hasCustomCoverContext ? 'Onderzoeksdossier' : DEFAULT_METADATA.chapterLabel;
+  const rawCoverLabel = sanitizeCoverChapterLabel(
+    asString(rawCover.chapterLabel).trim(),
+    fallbackChapter,
+  );
+
   const cover: ReportMetadata = {
     title:
       fallbackMetadata.title?.trim() ||
       asString(rawCover.title).trim() ||
       DEFAULT_METADATA.title,
     chapterLabel:
-      fallbackMetadata.chapterLabel?.trim() ||
-      asString(rawCover.chapterLabel).trim() ||
-      (hasCustomCoverContext ? 'Onderzoeksdossier' : DEFAULT_METADATA.chapterLabel),
+      sanitizeCoverChapterLabel(fallbackMetadata.chapterLabel?.trim() || '', '') ||
+      rawCoverLabel,
     subtitle:
       fallbackMetadata.subtitle?.trim() ||
       asString(rawCover.subtitle).trim() ||
@@ -559,7 +574,7 @@ export function normalizeReportData(
           if (consensusPercentage !== null && isMultiplierNotRatioContext(consensusContext)) {
             consensusPercentage = null;
           }
-          const tables = normalizeTables(obj.tables);
+          const tables = normalizeTables(obj.tables, title);
           const concreteAction = normalizeConcreteAction(obj.concreteAction);
 
           const defaultArchetype: PageArchetype =
@@ -608,7 +623,7 @@ export function normalizeReportData(
       prev.proseParagraphs = Array.from(
         new Set([...prev.proseParagraphs, ...item.proseParagraphs]),
       );
-      prev.tables = normalizeTables([...prev.tables, ...item.tables]);
+      prev.tables = normalizeTables([...prev.tables, ...item.tables], prev.title);
       prev.evidenceQuotes = normalizeEvidenceQuotes([
         ...prev.evidenceQuotes,
         ...item.evidenceQuotes,
@@ -635,7 +650,7 @@ export function normalizeReportData(
       paragraphs: asStringArray(rawConclusion.paragraphs),
       concreteAction: normalizeConcreteAction(rawConclusion.concreteAction),
     },
-    bibliography: asStringArray(source.bibliography),
+    bibliography: deduplicateBibliographyEntries(asStringArray(source.bibliography)),
   };
 }
 
@@ -837,6 +852,39 @@ export function buildTableOfContents(report: ReportData): TocEntry[] {
   return entries;
 }
 
+/**
+ * Computes balanced proportional column widths (summing to 100%) so fixed-layout
+ * print tables fit 172mm cleanly and wrap long PDOK/API URLs without horizontal overflow.
+ */
+export function computeTableColumnWidths(headers: string[], rows: string[][]): string[] {
+  const colCount = Math.max(headers.length, rows[0]?.length ?? 0);
+  if (colCount <= 0) return [];
+  if (colCount === 1) return ['100%'];
+
+  const weights: number[] = [];
+  for (let c = 0; c < colCount; c++) {
+    const header = headers[c] ?? '';
+    const cellValues = rows.map((r) => (r[c] ?? '').trim());
+    const lengths = [header.length, ...cellValues.map((v) => v.length)].sort((a, b) => a - b);
+    const p80 = lengths[Math.min(lengths.length - 1, Math.floor(lengths.length * 0.8))] ?? header.length;
+    const allNumericOrShort =
+      cellValues.every((v) => !v || (isNumericCell(v) && v.length <= 15)) &&
+      header.length <= 16;
+
+    const minW = allNumericOrShort ? 8 : 14;
+    const w = allNumericOrShort ? Math.max(minW, Math.min(18, p80 + 4)) : Math.max(minW, Math.min(54, p80 + 6));
+    weights.push(w);
+  }
+
+  const total = weights.reduce((acc, w) => acc + w, 0) || colCount;
+  const pcts = weights.map((w) => Math.max(8, Math.round((w / total) * 1000) / 10));
+  const sum = pcts.reduce((acc, p) => acc + p, 0);
+  if (pcts.length > 0 && Math.abs(sum - 100) > 0.05) {
+    pcts[pcts.length - 1] = Math.round((pcts[pcts.length - 1] + (100 - sum)) * 10) / 10;
+  }
+  return pcts.map((p) => `${p}%`);
+}
+
 export function generateStandaloneWebHtml(report: ReportData): string {
   const toc = buildTableOfContents(report);
 
@@ -918,10 +966,16 @@ export function generateStandaloneWebHtml(report: ReportData): string {
           : '';
 
       const tablesHtml = item.tables
-        .map(
-          (table) => `<figure class="os-table-wrap">
+        .map((table) => {
+          const colWidths = computeTableColumnWidths(table.headers, table.rows);
+          const colgroupHtml =
+            colWidths.length > 0
+              ? `<colgroup>${colWidths.map((w) => `<col style="width: ${w};" />`).join('')}</colgroup>`
+              : '';
+          return `<figure class="os-table-wrap">
       ${table.caption ? `<figcaption class="os-table-title">${renderFormattedHtml(table.caption)}</figcaption>` : ''}
       <table class="os-tufte-table">
+        ${colgroupHtml}
         <thead>
           <tr>${table.headers
             .map(
@@ -942,8 +996,8 @@ export function generateStandaloneWebHtml(report: ReportData): string {
         </tbody>
       </table>
       ${table.unitAndSource ? `<div class="os-table-source">${renderFormattedHtml(table.unitAndSource)}</div>` : ''}
-    </figure>`,
-        )
+    </figure>`;
+        })
         .join('\n    ');
 
       const evidenceHtml =
@@ -1207,9 +1261,11 @@ export function generateStandaloneWebHtml(report: ReportData): string {
     .os-table-title { font-family: 'Plus Jakarta Sans', sans-serif; font-size: 0.92rem; font-weight: 700; color: var(--os-green); margin-bottom: 0.5rem; }
     .os-tufte-table {
       width: 100%;
+      table-layout: fixed;
       border-collapse: collapse;
       font-size: 0.88rem;
       font-variant-numeric: lining-nums tabular-nums;
+      overflow-wrap: anywhere;
     }
     .os-tufte-table thead th {
       text-align: left;
@@ -1218,10 +1274,12 @@ export function generateStandaloneWebHtml(report: ReportData): string {
       color: var(--os-green);
       border-top: 2px solid var(--os-green);
       border-bottom: 1.5px solid var(--os-green);
+      overflow-wrap: anywhere;
     }
     .os-tufte-table td {
       padding: 0.55rem 0.75rem;
       border-bottom: 1px solid var(--os-border);
+      overflow-wrap: anywhere;
     }
     .os-tufte-table th.num, .os-tufte-table td.num { text-align: right; white-space: nowrap; }
     .os-tufte-table tbody tr:nth-child(even) { background: var(--os-slate); }

@@ -33,6 +33,7 @@
 
 .a4-sheet {
   width: 210mm;
+  max-width: 210mm;
   min-height: 297mm;
   padding: 20mm 18mm 20mm 20mm;
   background-color: #ffffff;
@@ -41,6 +42,7 @@
   flex-direction: column;
   box-sizing: border-box;
   position: relative;
+  overflow-x: clip;
 }
 
 .dossier-prose {
@@ -51,6 +53,8 @@
   text-rendering: optimizeLegibility;
   font-kerning: normal;
   hyphens: auto;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .dossier-prose p {
@@ -63,6 +67,8 @@
 .asym-flow {
   position: relative;
   padding-right: calc(var(--col-margin) + var(--col-gutter));
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .asym-margin-note {
@@ -80,6 +86,7 @@
   color: var(--os-muted);
   break-inside: avoid;
   page-break-inside: avoid;
+  overflow-wrap: anywhere;
 }
 
 .asym-margin-note.note-quote {
@@ -90,12 +97,14 @@
 /* Tufte / Few calm table design: hairline horizontals, zero vertical borders, right-aligned tabular numbers */
 .tufte-table {
   width: 100%;
+  max-width: 100%;
   border-collapse: collapse;
   font-family: var(--font-sans);
   font-size: 8.25pt;
   line-height: 1.38;
   font-variant-numeric: lining-nums tabular-nums;
-  table-layout: auto;
+  table-layout: fixed;
+  overflow-wrap: anywhere;
 }
 
 .tufte-table thead {
@@ -114,7 +123,8 @@
   border-top: 1.5pt solid var(--os-green);
   border-bottom: 1pt solid var(--os-green);
   padding: 2mm 2mm;
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .tufte-table td {
@@ -122,13 +132,16 @@
   border-bottom: 0.5pt solid var(--os-border);
   vertical-align: top;
   color: var(--os-ink);
-  overflow-wrap: break-word;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .tufte-table th.num,
 .tufte-table td.num {
   text-align: right;
   white-space: nowrap;
+  overflow-wrap: normal;
+  word-break: normal;
 }
 
 .tufte-table tbody tr:nth-child(even) {
@@ -244,12 +257,20 @@
 
   .a4-sheet {
     width: 100% !important;
+    max-width: 172mm !important;
     min-height: auto !important;
     padding: 0 !important;
     margin: 0 !important;
     box-shadow: none !important;
     border: none !important;
     display: block !important;
+    overflow: visible !important;
+  }
+
+  .tufte-table {
+    width: 100% !important;
+    max-width: 172mm !important;
+    table-layout: fixed !important;
   }
 
   .a4-cover {

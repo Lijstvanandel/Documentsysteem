@@ -1,7 +1,6 @@
 import { useState, type Dispatch, type SetStateAction } from 'react';
 import {
   AlertCircle,
-  CheckCircle2,
   ChevronDown,
   ChevronUp,
   FileText,
@@ -20,6 +19,7 @@ import type {
   ReportMetadata,
 } from '../types/report';
 import { normalizeConsensusPercentage, normalizeReportData } from '../utils/reportHelpers';
+import { QualityControlPanel } from './QualityControlPanel';
 
 interface EditorPanelProps {
   report: ReportData;
@@ -31,8 +31,10 @@ interface EditorPanelProps {
   pipelineMode: 'multipass' | 'verbatim' | 'local';
   onChangePipelineMode: (mode: 'multipass' | 'verbatim' | 'local') => void;
   onGenerateReport: () => Promise<void>;
+  onRepairReport: () => Promise<void>;
   onImportFile: (file: File) => Promise<void>;
   isGenerating: boolean;
+  isRepairing: boolean;
   isExtractingPdf: boolean;
   errorMessage: string | null;
   statusMessage: string | null;
@@ -51,8 +53,10 @@ export function EditorPanel({
   pipelineMode,
   onChangePipelineMode,
   onGenerateReport,
+  onRepairReport,
   onImportFile,
   isGenerating,
+  isRepairing,
   isExtractingPdf,
   errorMessage,
   statusMessage,
@@ -418,35 +422,24 @@ export function EditorPanel({
             {/* Pipeline mode selection */}
             <section className="space-y-1.5">
               <span className="block text-xs font-bold text-[#143627]">
-                Conversiepijplijn
+                Conversiemodus
               </span>
               <div className="grid grid-cols-3 gap-1 p-1 bg-[#F2F6F4] border border-[#D9E2DD] rounded-md">
                 <button
                   type="button"
-                  onClick={() => onChangePipelineMode('multipass')}
-                  className={`px-2 py-1.5 text-[11.5px] font-semibold rounded transition-colors ${
-                    pipelineMode === 'multipass'
-                      ? 'bg-white text-[#143627] shadow-xs'
-                      : 'text-slate-600 hover:text-[#143627]'
-                  }`}
-                >
-                  3-Pass (AI)
-                </button>
-                <button
-                  type="button"
                   onClick={() => onChangePipelineMode('verbatim')}
-                  className={`px-2 py-1.5 text-[11.5px] font-semibold rounded transition-colors ${
+                  className={`px-2 py-1.5 text-[11px] font-semibold rounded transition-colors ${
                     pipelineMode === 'verbatim'
                       ? 'bg-white text-[#143627] shadow-xs'
                       : 'text-slate-600 hover:text-[#143627]'
                   }`}
                 >
-                  Direct (AI)
+                  Vormgeven (woordelijk)
                 </button>
                 <button
                   type="button"
                   onClick={() => onChangePipelineMode('local')}
-                  className={`px-2 py-1.5 text-[11.5px] font-semibold rounded transition-colors ${
+                  className={`px-2 py-1.5 text-[11px] font-semibold rounded transition-colors ${
                     pipelineMode === 'local'
                       ? 'bg-white text-[#143627] shadow-xs'
                       : 'text-slate-600 hover:text-[#143627]'
@@ -454,13 +447,24 @@ export function EditorPanel({
                 >
                   Lokaal (geen API)
                 </button>
+                <button
+                  type="button"
+                  onClick={() => onChangePipelineMode('multipass')}
+                  className={`px-2 py-1.5 text-[11px] font-semibold rounded transition-colors ${
+                    pipelineMode === 'multipass'
+                      ? 'bg-white text-[#143627] shadow-xs'
+                      : 'text-slate-600 hover:text-[#143627]'
+                  }`}
+                >
+                  Herschrijven (AI)
+                </button>
               </div>
               <p className="text-[11px] text-slate-500 leading-normal">
-                {pipelineMode === 'local'
-                  ? 'Zet Markdown, tabellen, citaten, partijstandpunten en literatuurlijst direct in de browser om — zonder Gemini API-sleutel.'
-                  : pipelineMode === 'multipass'
-                    ? 'Pass 1 vergrendelt cijfers/citaten/APA; Pass 2 verwijdert AI-clichés & verdeelt archetypen; Pass 3 verifieert typografie en getallen.'
-                    : 'Zet de brontekst rechtstreeks zonder redactionele herschrijving over in het strakke A4-ontwerp.'}
+                {pipelineMode === 'verbatim'
+                  ? 'Zet uw volledige brontekst woordelijk — zonder tekstwijziging — over in de A4-huisstijl; koppen, tabellen en bronnen blijven exact behouden.'
+                  : pipelineMode === 'local'
+                    ? 'Zet Markdown, tabellen, citaten, partijstandpunten en literatuurlijst direct in de browser om — zonder Gemini API-sleutel.'
+                    : 'Optioneel (past tekst aan): herschrijft alinea’s redactioneel voor kortere zinsritmes en voegt archetypen en actiekaders toe.'}
               </p>
             </section>
 
@@ -486,7 +490,7 @@ export function EditorPanel({
             )}
 
             {/* Primary AI Parse CTA */}
-            <div className="pt-1">
+            <div className="pt-1 space-y-3">
               <button
                 type="button"
                 onClick={onGenerateReport}
@@ -496,7 +500,7 @@ export function EditorPanel({
                 {isGenerating ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin text-[#EAB308]" />
-                    <span>Pijplijn draait (Gemini 2.5 Flash)...</span>
+                    <span>Pijplijn draait (Gemini 4 Hydrogen)...</span>
                   </>
                 ) : (
                   <>
@@ -505,56 +509,26 @@ export function EditorPanel({
                   </>
                 )}
               </button>
+
+              {report.items.length > 0 && (
+                <QualityControlPanel
+                  integrityCheck={integrityCheck}
+                  isRepairing={isRepairing}
+                  onRepairReport={onRepairReport}
+                  compact
+                  onOpenRefineTab={() => setActiveTab('refine')}
+                />
+              )}
             </div>
           </>
         ) : (
-          /* Tab 2: Compact Form / JSON Refinement Editor + Deterministic Pass 3 Check */
+          /* Tab 2: Compact Form / JSON Refinement Editor + Quality Control Gate */
           <div className="space-y-4">
-            {/* Deterministic Pass 3 Check Summary */}
-            <div
-              className={`p-3 rounded-md border text-xs space-y-1 ${
-                integrityCheck.blacklistHits.length > 0 ||
-                integrityCheck.missingNumbers.length > 0
-                  ? 'bg-amber-50 border-amber-300 text-amber-950'
-                  : 'bg-[#F2F6F4] border-[#D9E2DD] text-[#143627]'
-              }`}
-            >
-              <div className="flex items-center gap-1.5 font-bold">
-                {integrityCheck.blacklistHits.length === 0 &&
-                integrityCheck.missingNumbers.length === 0 ? (
-                  <>
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
-                    <span>Pass 3 Controle: geen AI-clichés, brondata intact</span>
-                  </>
-                ) : (
-                  <>
-                    <AlertCircle className="w-3.5 h-3.5 text-amber-700 shrink-0" />
-                    <span>Pass 3 Controle: redactionele aandachtspunten</span>
-                  </>
-                )}
-              </div>
-              {integrityCheck.blacklistHits.length > 0 && (
-                <p className="text-[11px]">
-                  Verboden AI-clichés gevonden:{' '}
-                  <span className="font-mono font-semibold">
-                    {integrityCheck.blacklistHits.join(', ')}
-                  </span>
-                </p>
-              )}
-              {integrityCheck.missingNumbers.length > 0 && (
-                <p className="text-[11px]">
-                  Getallen uit ruwe invoer nog niet in rapport:{' '}
-                  <span className="font-mono font-semibold">
-                    {integrityCheck.missingNumbers.slice(0, 8).join(', ')}
-                  </span>
-                </p>
-              )}
-              {integrityCheck.uniformBurstinessParagraphs > 0 && (
-                <p className="text-[11px]">
-                  {integrityCheck.uniformBurstinessParagraphs} alinea(&apos;s) met 5+ zinnen van gelijke lengte (overweeg kortere stootzinnen).
-                </p>
-              )}
-            </div>
+            <QualityControlPanel
+              integrityCheck={integrityCheck}
+              isRepairing={isRepairing}
+              onRepairReport={onRepairReport}
+            />
 
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1 p-1 bg-[#F2F6F4] border border-[#D9E2DD] rounded-md">

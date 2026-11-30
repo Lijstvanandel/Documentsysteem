@@ -401,3 +401,50 @@ test('normalizeReportData rejects bare footnote APA numbers, drops Kolom & axis 
   const html = generateStandaloneWebHtml(report);
   assert.ok(html.includes('padding-left: 2.5rem'));
 });
+
+import { computeTableColumnWidths } from './reportHelpers';
+import { normalizeTypography } from './editorialPipeline';
+
+test('computeTableColumnWidths returns balanced percentages summing to 100% and handles long PDOK URLs', () => {
+  const widths = computeTableColumnWidths(
+    ['Laag', 'Aantal', 'API Endpoint'],
+    [
+      ['BGT Panden', '14.200', 'https://api.pdok.nl/lv/bgt/ogc/v1/collections/pand/items?limit=1000'],
+      ['BAG Verblijfsobjecten', '21.840', 'https://api.pdok.nl/lv/bag/ogc/v1/collections/verblijfsobject/items'],
+    ],
+  );
+  assert.equal(widths.length, 3);
+  const sum = widths.reduce((acc, w) => acc + parseFloat(w), 0);
+  assert.ok(Math.abs(sum - 100) < 0.25, `Expected sum near 100, got ${sum}`);
+  assert.ok(parseFloat(widths[2]) > parseFloat(widths[1]));
+});
+
+test('normalizeReportData replaces header-concatenated table caption and strips leaked chunk chapterLabel', () => {
+  const report = normalizeReportData({
+    cover: { chapterLabel: 'Deel 3 van 8', title: 'Test' },
+    items: [
+      {
+        number: '1',
+        title: 'Mobiliteit Steenwijk',
+        tables: [
+          {
+            caption: 'Traject Reistijd Frequentie',
+            headers: ['Traject', 'Reistijd', 'Frequentie'],
+            rows: [['Steenwijk - Zwolle', '19 min', '2x per uur']],
+          },
+        ],
+      },
+    ],
+  });
+
+  assert.notEqual(report.cover.chapterLabel, 'Deel 3 van 8');
+  assert.equal(report.items[0].tables[0].caption, 'Mobiliteit Steenwijk — kernoverzicht');
+});
+
+test('normalizeTypography inserts missing space after comma before uppercase acronyms without breaking decimals', () => {
+  assert.equal(
+    normalizeTypography('Via PDOK,BGT en BAG stijgt de dekking met 4,2% op https://example.org/a,B.'),
+    'Via PDOK, BGT en BAG stijgt de dekking met 4,2% op https://example.org/a,B.',
+  );
+});
+

@@ -2,10 +2,13 @@ import dotenv from 'dotenv';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { PDFDocument } from 'pdf-lib';
 import {
+  AI_CLICHE_BLACKLIST,
+  checkBurstiness,
   extractBibliographyFromMarkdown,
+  findBlacklistMatches,
   isRateLimitOrServiceError,
   isRetryableGeminiError,
   mergePass1Chunks,
@@ -28,6 +31,17 @@ import {
 } from './src/utils/pdfExtraction.ts';
 import { parseMarkdownLocally } from './src/utils/localMarkdownParser.ts';
 import { AsyncJobStore } from './src/utils/asyncJobs.ts';
+import {
+  extractDocumentSkeleton,
+  sanitizeCoverChapterLabel,
+  type DocumentSkeleton,
+} from './src/utils/documentSkeleton.ts';
+import {
+  auditAndEnforceSourceGrounding,
+  collectRawAuditMarkers,
+  mergeAuditMarkers,
+} from './src/utils/sourceGrounding.ts';
+import type { PipelineAuditMetadata, ReportData } from './src/types/report.ts';
 
 dotenv.config();
 
@@ -36,7 +50,7 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
-const GEMINI_MODEL = 'gemini-2.5-flash';
+const GEMINI_MODEL = 'gemini-4-hydrogen';
 const PASS2_BATCH_SIZE = 3;
 const PDF_PAGES_PER_BATCH = DEFAULT_PDF_PAGES_PER_BATCH;
 const PDF_EXTRACT_CONCURRENCY = 2;
@@ -120,7 +134,7 @@ HARDE BEPERKINGEN (ZERO-HALLUCINATION & COMPACTE JSON):
 6. exactRatioPercentage: vul UITSLUITEND een getal (0-100) in als de brontekst expliciet een echte procentuele verhouding of deel-van-geheel-aandeel geeft (bijv. "20 van 24 raadszetels = 83%" of "57% van ondervraagden is voor"). Gebruik dit NOOIT voor weegfactoren (zoals "factor 1,75 tot 2,0" of "2x"), reistijdmutaties, eurobedragen of willekeurige getallen; laat dit bij twijfel strikt null.
 7. partyManifestoQuote: neem uitsluitend tekst uit TEKSTVAK 2 over wanneer dat partijstandpunt inhoudelijk over exact hetzelfde onderwerp gaat als deze sectie. Is TEKSTVAK 2 leeg of gaat het over een ander beleidsterrein, laat partyManifestoQuote strikt leeg "".
 8. bibliography: neem alle genummerde bronvermeldingen en volledige URL's uit het bronblok (zoals Geciteerd werk / Literatuurlijst / Bronnen) onverkort over; kort de lijst NOOIT in en verzin NOOIT ontbrekende geraadpleegd-datums of nieuwe bronnen.
-9. SECTIENUMMERING & OMSLAG: Behoud uitsluitend de echte doorlopende hoofdstuk- en subsectienummers uit het brondocument (bijv. "1", "1.1", "2", "2.1", ..., "8", "8.1") in strikt oplopende volgorde. Promoveer NOOIT genummerde infographic-kaarten of opsommingskoppen binnen een tekst (zoals "1. Verkiezingsuitslag", "2. Raadsverhouding", "3. ONTWERP-EISEN") tot nieuwe losse secties wanneer zij binnen of direct onder een lopend hoofdstuk vallen (zoals 3.1 of 6); houd die tekst en tabellen onder het lopende (sub)hoofdstuk, verdubbel nooit nummers en sla nooit een bovenliggend hoofdstuknummer over. Als omslag-velden leeg "" zijn, leid titel, ondertitel en dossiercode (bijv. OS-2026) uitsluitend af uit het brondocument — verzin NOOIT "Deel 1 van 8" of "Hoofdstuk 10".`;
+9. SECTIENUMMERING & OMSLAG: Als een vergrendeld sectieskelet is meegegeven, behoud dan EXACT die sectienummers en sectietitels in dezelfde volgorde zonder secties te splitsen, samen te voegen of opnieuw te nummeren. Promoveer NOOIT genummerde infographic-kaarten of opsommingskoppen binnen een tekst (zoals "1. Verkiezingsuitslag", "2. Raadsverhouding", "3. ONTWERP-EISEN", "Concept 3") tot nieuwe losse secties en laat tekst nooit overlopen naar het volgende hoofdstuk. Neem interne verwerkingsblok-aanduidingen NOOIT op in cover.chapterLabel — verzin NOOIT "Deel 1 van 8" of "Hoofdstuk 10".`;
 
 const PASS1_SCHEMA = {
   type: Type.OBJECT,
@@ -229,11 +243,11 @@ STIJL- EN RITMEREGELS (DE-AI-FICATIE):
 1. BURSTINESS & CADANS: Wissel korte, stootkrachtige zinnen (5-9 woorden) bewust af met gelaagde analytische zinnen (20-28 woorden). Voorkom alinea's waarin 3+ opeenvolgende zinnen dezelfde lengte of zinsopening hebben.
 2. VERBODEN AI-WOORDENLIJST (BLACKLIST): Gebruik in GEEN ENKEL veld (ook niet in conclusion of concreteAction) woorden als: bovendien, daarnaast, tevens, enerzijds, anderzijds, in een tijd waarin, het veranderende landschap, fundamenteel, exhaustief, onmiskenbaar, ten diepste, cruciaal, essentieel, diepgaand, de sleutel tot succes, een stap in de goede richting, het is belangrijk om te begrijpen dat, de vraag is niet óf maar hóe.
 3. GEEN ANGELSACHSISME OF SYMMETRIE: Vermijd "onderzoekers suggereren..." en afsluitende deelzin-staarten ("...wat bijdraagt aan"). Schrijf actief en grammaticaal zuiver Nederlands (bijv. "het publiek draagvlak" of "publiek draagvlak", nooit "publieke draagvlak"). Vervang repetitieve bullet-lijsten door lopend proza (proseParagraphs) volgens de drietrap: These -> Bewijs -> Bestuurlijke afweging. Behoud hedges waar het onderzoek onzekerheden kent.
-4. LAYER-CAKE & PRIORITEITEN: Open elke titel met de 2 belangrijkste informatiedragende woorden. Vul prioritiesBox in introduction met exact 3 beknopte beleidskernen die starten met kernwoord of bedrag.
+4. LAYER-CAKE & KERNPRIORITEITEN: Open elke titel met de 2 belangrijkste informatiedragende woorden. Vul prioritiesBox in introduction met maximaal 3 beknopte, LETTERLIJK CONTROLEERBARE beleidskernen of kernfeiten uit introductionText of lockedFacts. Gebruik UITSLUITEND cijfers, bedragen (€), percentages en jaartallen die letterlijk in de brontekst staan — verzin NOOIT een bedrag, getal of niet-bestaande prioriteit!
 
 ARCHETYPEN & CONSENSUSMETER-REGELS:
 1. Kies per sectie het passende archetype voor visueel ritme:
-   - "A4_DATA_EVIDENCE" zodra een tabel 3+ kolommen telt of meerdere kerncijfers groepeert; geef de tabel een actieve, concluderende titel met kerncijfer en een unitAndSource-regel. Behoud ALLE rijen en ALLE kolommen uit Pass 1 volledig en zonder weglatingen!
+   - "A4_DATA_EVIDENCE" zodra een tabel 3+ kolommen telt of meerdere kerncijfers groepeert; geef de tabel een actieve, inhoudelijke titel (kopieer NOOIT simpelweg de kolomkoppen als titel!) en een unitAndSource-regel. Behoud ALLE rijen en ALLE kolommen uit Pass 1 volledig en zonder weglatingen!
    - "A3_ANALYSIS_MARGIN" voor verdiepende analyse met maximaal 2 beknopte marginNotes (max. 25 woorden: "quote", "apa" of "begrip" met inhoudelijke duiding). Herhaal nooit losse termen uit lopende tekst in zowel marginNotes als evidenceQuotes. Wijs nooit meer dan 2 opeenvolgende secties zonder anker toe aan A3.
    - "A5_DECISION_ACTION" als een sectie direct uitmondt in raadswerk, en vul concreteAction aan het einde van conclusie (en relevante actiesecties) met een concreet raadsinstrument (Motie / Amendement / Schriftelijke vragen).
 2. showConsensusMeter: zet dit UITSLUITEND op true als Pass 1 voor die sectie een expliciet exactRatioPercentage (getal 0-100) voor een echte zetelverhouding of peilings-/draagvlakratio heeft vastgesteld. Zet showConsensusMeter NOOIT op true voor weegfactoren ("factor 1,75 tot 2,0"), eurobedragen of reistijdpercentages; bij null of twijfel MOET showConsensusMeter false zijn en consensusPercentage null!
@@ -242,7 +256,7 @@ STRIKTE FEITEN- EN BRONINTEGRITEIT:
 - Vul in lockedFactIdsUsed, lockedQuotesPreserved en lockedApaKeysUsed UITSLUITEND korte ID's/sleutels in (zoals "F001", "Q001", "APA-1"), GEEN volledige geciteerde teksten herhalen!
 - Zet interne sleutels zoals "(F001)", "(Q005)", "[F001]" of "[Q001]" NOOIT tussen haakjes in proseParagraphs, marginNotes, analysisBullets, tabellen of evidenceQuotes — voor de lezer zijn die interne ID's verboden!
 - Elk getal, percentage, bedrag en jaartal uit Pass 1 MOET ongewijzigd behouden blijven.
-- Elke geciteerde uitspraak uit lockedQuotes (min. 6 woorden) blijft karakter-voor-karakter gelijk in evidenceQuotes; plaats NOOIT losse termen van 1-5 woorden, gewone onderzoekszinnen, losse voetnootnummers ("3", "4", "23, 4") of verzonnen "(z.d.)"- / "Sammy van Andel"-verwijzingen in evidenceQuotes of marginNotes.
+- Elke geciteerde uitspraak uit lockedQuotes (min. 6 woorden) blijft karakter-voor-karakter gelijk in evidenceQuotes; plaats NOOIT meta-beschrijvingen ("Deze productie onderbouwt...", "Daarnaast ondersteunt het verhaal..."), gewone onderzoekszinnen, losse voetnootnummers ("3", "4"), "(z.d.)" of verzonnen "Onafhankelijk Steenwijkerland / Lijst van Andel / Sammy van Andel"-verwijzingen in evidenceQuotes of marginNotes. Verzin NOOIT een jaartal bij een citaat.
 - partyManifestoQuote blijft strikt leeg ("") als het in Pass 1 leeg was.`;
 
 const PASS2_ITEM_SCHEMA = {
@@ -439,9 +453,8 @@ async function callGeminiJson<T>({
               systemInstruction,
               responseMimeType: 'application/json',
               responseSchema: schema,
-              temperature: 0.1,
               maxOutputTokens: 65536,
-              thinkingConfig: { thinkingBudget: 0 },
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
               abortSignal,
             },
           }),
@@ -516,6 +529,89 @@ function buildPass2BatchInput(
   });
 }
 
+function splitVerbatimProseAndBullets(rawText: string): {
+  proseParagraphs: string[];
+  analysisBullets: Array<{ boldLead: string; text: string }>;
+} {
+  const lines = String(rawText || '').replace(/\r\n/g, '\n').split('\n');
+  const proseParagraphs: string[] = [];
+  const analysisBullets: Array<{ boldLead: string; text: string }> = [];
+  let paraBuffer: string[] = [];
+  let inCodeFence = false;
+  let fenceLines: string[] = [];
+
+  const flushParagraph = () => {
+    if (paraBuffer.length > 0) {
+      proseParagraphs.push(paraBuffer.join(' ').trim());
+      paraBuffer = [];
+    }
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^(?:```|~~~)/.test(trimmed)) {
+      if (!inCodeFence) {
+        flushParagraph();
+        inCodeFence = true;
+        fenceLines = [line];
+      } else {
+        fenceLines.push(line);
+        proseParagraphs.push(fenceLines.join('\n').trim());
+        inCodeFence = false;
+        fenceLines = [];
+      }
+      continue;
+    }
+    if (inCodeFence) {
+      fenceLines.push(line);
+      continue;
+    }
+
+    if (!trimmed) {
+      flushParagraph();
+      continue;
+    }
+
+    const subheadingMatch = trimmed.match(/^#{2,6}\s+(.+)$/);
+    if (subheadingMatch) {
+      flushParagraph();
+      proseParagraphs.push(`**${subheadingMatch[1].trim()}**`);
+      continue;
+    }
+
+    const boldBulletMatch = trimmed.match(/^[-*•]\s+\*\*(.+?)\*\*\s*[:\-–]?\s*(.+)$/);
+    if (boldBulletMatch) {
+      flushParagraph();
+      analysisBullets.push({
+        boldLead: boldBulletMatch[1].replace(/:$/, '').trim(),
+        text: boldBulletMatch[2].trim(),
+      });
+      continue;
+    }
+
+    const plainBulletMatch = trimmed.match(/^[-*•]\s+(.+)$/);
+    if (plainBulletMatch) {
+      flushParagraph();
+      analysisBullets.push({
+        boldLead: '',
+        text: plainBulletMatch[1].trim(),
+      });
+      continue;
+    }
+
+    paraBuffer.push(trimmed);
+  }
+  if (fenceLines.length > 0) {
+    proseParagraphs.push(fenceLines.join('\n').trim());
+  }
+  flushParagraph();
+
+  return {
+    proseParagraphs: proseParagraphs.filter(Boolean),
+    analysisBullets,
+  };
+}
+
 function mapPass1ToVerbatimReport(pass1Data: Pass1Result) {
   const quoteMap = new Map<string, Pass1Quote>(
     (pass1Data.lockedQuotes ?? []).map((q) => [q.quoteId, q]),
@@ -527,10 +623,7 @@ function mapPass1ToVerbatimReport(pass1Data: Pass1Result) {
       title: 'Inleiding',
       subtitle: '',
       prioritiesBox: [],
-      paragraphs: String(pass1Data.introductionText || '')
-        .split(/\n\s*\n/)
-        .map((p) => p.trim())
-        .filter(Boolean),
+      paragraphs: splitVerbatimProseAndBullets(pass1Data.introductionText || '').proseParagraphs,
     },
     items: Array.isArray(pass1Data.sections)
       ? pass1Data.sections.map((s) => {
@@ -538,6 +631,7 @@ function mapPass1ToVerbatimReport(pass1Data: Pass1Result) {
             .map((qid) => quoteMap.get(qid))
             .filter((q): q is Pass1Quote => Boolean(q))
             .map((q) => ({ quote: q.exactQuote, apaCitation: q.apaCitation }));
+          const parsedBody = splitVerbatimProseAndBullets(s.rawText || '');
           return {
             number: s.number,
             title: s.title,
@@ -551,11 +645,8 @@ function mapPass1ToVerbatimReport(pass1Data: Pass1Result) {
               Number.isFinite(s.exactRatioPercentage),
             consensusPercentage: s.exactRatioPercentage ?? null,
             consensusContext: s.ratioContext || '',
-            proseParagraphs: String(s.rawText || '')
-              .split(/\n\s*\n/)
-              .map((p) => p.trim())
-              .filter(Boolean),
-            analysisBullets: [],
+            proseParagraphs: parsedBody.proseParagraphs,
+            analysisBullets: parsedBody.analysisBullets,
             marginNotes: [],
             tables: Array.isArray(s.tables) ? s.tables : [],
             evidenceQuotes: quotes,
@@ -565,10 +656,7 @@ function mapPass1ToVerbatimReport(pass1Data: Pass1Result) {
       : [],
     conclusion: {
       title: 'Conclusie',
-      paragraphs: String(pass1Data.conclusionText || '')
-        .split(/\n\s*\n/)
-        .map((p) => p.trim())
-        .filter(Boolean),
+      paragraphs: splitVerbatimProseAndBullets(pass1Data.conclusionText || '').proseParagraphs,
       concreteAction: null,
     },
     bibliography: Array.isArray(pass1Data.bibliography) ? pass1Data.bibliography : [],
@@ -673,9 +761,8 @@ async function extractBinaryChunkWithGemini({
             },
             config: {
               systemInstruction: PDF_EXTRACTION_INSTRUCTION,
-              temperature: 0.1,
               maxOutputTokens: 65536,
-              thinkingConfig: { thinkingBudget: 0 },
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
               abortSignal,
             },
           }),
@@ -930,6 +1017,282 @@ async function executePdfExtract(
   });
 }
 
+function buildSkeletonPass1Batches(
+  skeleton: DocumentSkeleton,
+  maxChars = 20000,
+): string[] {
+  if (skeleton.sections.length === 0) {
+    return splitMarkdownIntoChunks(skeleton.bodyMarkdownWithoutBib, maxChars);
+  }
+
+  const batches: string[] = [];
+  let bufferParts: string[] = [];
+  let bufferLen = 0;
+
+  if (skeleton.introductionMarkdown) {
+    const introBlock = `## Inleiding\n${skeleton.introductionMarkdown}`;
+    bufferParts.push(introBlock);
+    bufferLen += introBlock.length;
+  }
+
+  for (const sec of skeleton.sections) {
+    const tableNote =
+      sec.lockedTables.length > 0
+        ? `\n<!-- ${sec.lockedTables.length} tabel(len) vooraf vergrendeld voor sectie ${sec.number} -->`
+        : '';
+    const secBlock = `## ${sec.number} ${sec.title}\n${sec.rawMarkdown}${tableNote}`;
+
+    if (bufferLen > 0 && bufferLen + secBlock.length > maxChars) {
+      batches.push(bufferParts.join('\n\n'));
+      bufferParts = [];
+      bufferLen = 0;
+    }
+
+    if (secBlock.length > maxChars) {
+      const subParts = splitMarkdownIntoChunks(secBlock, maxChars);
+      batches.push(...subParts);
+    } else {
+      bufferParts.push(secBlock);
+      bufferLen += secBlock.length;
+    }
+  }
+
+  if (skeleton.conclusionMarkdown) {
+    const concBlock = `## Conclusie\n${skeleton.conclusionMarkdown}`;
+    if (bufferLen > 0 && bufferLen + concBlock.length > maxChars) {
+      batches.push(bufferParts.join('\n\n'));
+      bufferParts = [concBlock];
+    } else {
+      bufferParts.push(concBlock);
+    }
+  }
+
+  if (bufferParts.length > 0) {
+    batches.push(bufferParts.join('\n\n'));
+  }
+
+  return batches.length > 0 ? batches : [skeleton.bodyMarkdownWithoutBib];
+}
+
+function reconcilePass1WithSkeleton(
+  pass1: Pass1Result,
+  skeleton: DocumentSkeleton,
+  preserveExactProse = false,
+): Pass1Result {
+  if (skeleton.sections.length === 0) {
+    return {
+      ...pass1,
+      cover: {
+        ...pass1.cover,
+        chapterLabel: sanitizeCoverChapterLabel(
+          pass1.cover?.chapterLabel || '',
+          skeleton.cover.chapterLabel,
+        ),
+      },
+      introductionText:
+        preserveExactProse && skeleton.introductionMarkdown.trim()
+          ? skeleton.introductionMarkdown
+          : pass1.introductionText,
+      conclusionText:
+        preserveExactProse && skeleton.conclusionMarkdown.trim()
+          ? skeleton.conclusionMarkdown
+          : pass1.conclusionText,
+    };
+  }
+
+  const aiSections = Array.isArray(pass1.sections) ? pass1.sections : [];
+  const byNumber = new Map<string, Pass1Section>();
+  const byTitle = new Map<string, Pass1Section>();
+  for (const sec of aiSections) {
+    const numKey = String(sec.number ?? '').trim().replace(/\.$/, '').toLowerCase();
+    const titleKey = String(sec.title ?? '').trim().toLowerCase();
+    if (numKey && !byNumber.has(numKey)) byNumber.set(numKey, sec);
+    if (titleKey && !byTitle.has(titleKey)) byTitle.set(titleKey, sec);
+  }
+
+  const lockedSections: Pass1Section[] = skeleton.sections.map((skelSec, idx) => {
+    const numKey = skelSec.number.trim().replace(/\.$/, '').toLowerCase();
+    const titleKey = skelSec.title.trim().toLowerCase();
+    const matched = byNumber.get(numKey) ?? byTitle.get(titleKey) ?? aiSections[idx];
+
+    const mergedTables: Pass1Table[] =
+      skelSec.lockedTables.length > 0
+        ? skelSec.lockedTables.map((lt, tIdx) => {
+            const aiTbl = matched?.tables?.[tIdx];
+            return {
+              caption:
+                aiTbl?.caption && aiTbl.caption.trim()
+                  ? aiTbl.caption.trim()
+                  : lt.caption,
+              headers: [...lt.headers],
+              rows: lt.rows.map((r) => [...r]),
+              unitAndSource: aiTbl?.unitAndSource?.trim() || lt.unitAndSource,
+            };
+          })
+        : Array.isArray(matched?.tables)
+          ? matched.tables
+          : [];
+
+    const exactSourceProse = skelSec.proseMarkdown || skelSec.rawMarkdown;
+    return {
+      number: skelSec.number,
+      title: skelSec.title,
+      partyManifestoQuote: matched?.partyManifestoQuote || '',
+      exactRatioPercentage:
+        typeof matched?.exactRatioPercentage === 'number' &&
+        Number.isFinite(matched.exactRatioPercentage)
+          ? matched.exactRatioPercentage
+          : null,
+      ratioContext: matched?.ratioContext || '',
+      factIds: Array.isArray(matched?.factIds) ? matched.factIds : [],
+      quoteIds: Array.isArray(matched?.quoteIds) ? matched.quoteIds : [],
+      rawText:
+        preserveExactProse && exactSourceProse.trim()
+          ? exactSourceProse
+          : matched?.rawText && matched.rawText.trim().length > 40
+            ? matched.rawText
+            : exactSourceProse,
+      tables: mergedTables,
+    };
+  });
+
+  return {
+    ...pass1,
+    cover: {
+      ...pass1.cover,
+      title: pass1.cover?.title?.trim() || skeleton.cover.title,
+      chapterLabel: sanitizeCoverChapterLabel(
+        pass1.cover?.chapterLabel || '',
+        skeleton.cover.chapterLabel,
+      ),
+      subtitle: pass1.cover?.subtitle?.trim() || skeleton.cover.subtitle,
+      dossierCode: pass1.cover?.dossierCode?.trim() || skeleton.cover.dossierCode,
+    },
+    introductionText:
+      preserveExactProse && skeleton.introductionMarkdown.trim()
+        ? skeleton.introductionMarkdown
+        : pass1.introductionText?.trim() || skeleton.introductionMarkdown,
+    sections: lockedSections,
+    conclusionText:
+      preserveExactProse && skeleton.conclusionMarkdown.trim()
+        ? skeleton.conclusionMarkdown
+        : pass1.conclusionText?.trim() || skeleton.conclusionMarkdown,
+  };
+}
+
+const TARGETED_REPAIR_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    repairs: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          targetId: { type: Type.STRING },
+          paragraphs: { type: Type.ARRAY, items: { type: Type.STRING } },
+        },
+        required: ['targetId', 'paragraphs'],
+      },
+    },
+  },
+  required: ['repairs'],
+};
+
+async function runTargetedStyleRepair(
+  ai: GoogleGenAI,
+  report: ReportData,
+): Promise<{ report: ReportData; repairedCount: number }> {
+  interface RepairCandidate {
+    targetId: string;
+    paragraphs: string[];
+    issues: string[];
+  }
+
+  const candidates: RepairCandidate[] = [];
+
+  const checkBlock = (targetId: string, paragraphs: string[]) => {
+    const joined = paragraphs.join('\n');
+    const hits = findBlacklistMatches(joined);
+    const uniformRuns = paragraphs.filter((p) => checkBurstiness(p).warning).length;
+    if (hits.length > 0 || uniformRuns > 0) {
+      candidates.push({
+        targetId,
+        paragraphs,
+        issues: [
+          ...(hits.length > 0 ? [`Verboden AI-woorden: ${hits.join(', ')}`] : []),
+          ...(uniformRuns > 0 ? [`${uniformRuns} monotone alinea('s) zonder ritmevariatie`] : []),
+        ],
+      });
+    }
+  };
+
+  checkBlock('introduction', report.introduction.paragraphs);
+  report.items.forEach((item, idx) => {
+    checkBlock(`item:${idx}`, item.proseParagraphs);
+  });
+  checkBlock('conclusion', report.conclusion.paragraphs);
+
+  if (candidates.length === 0) {
+    return { report, repairedCount: 0 };
+  }
+
+  const repairInstruction = `Je bent eindredacteur Nederlands. Herschrijf uitsluitend de aangeleverde alinea's zodat:
+1. GEEN ENKEL woord uit deze zwarte lijst voorkomt: ${AI_CLICHE_BLACKLIST.join(', ')}.
+2. Elke alinea natuurlijk afwisselt tussen korte stootzinnen (5-9 woorden) en analytische zinnen (18-26 woorden).
+3. ELK getal, bedrag, percentage, jaartal en elke eigennaam 100% IDENTIEK blijft.`;
+
+  try {
+    const response = await callGeminiJson<{
+      repairs: Array<{ targetId: string; paragraphs: string[] }>;
+    }>({
+      ai,
+      systemInstruction: repairInstruction,
+      contents: JSON.stringify({ candidates }),
+      schema: TARGETED_REPAIR_SCHEMA,
+      label: 'Pass 2 gerichte stijlreparatie',
+    });
+
+    const repairMap = new Map(
+      (response.data.repairs ?? []).map((r) => [r.targetId, r.paragraphs]),
+    );
+    let repairedCount = 0;
+
+    const pickParagraphs = (targetId: string, original: string[]): string[] => {
+      const candidate = repairMap.get(targetId);
+      if (!Array.isArray(candidate) || candidate.length === 0) return original;
+      const beforeHits = findBlacklistMatches(original.join('\n')).length;
+      const afterHits = findBlacklistMatches(candidate.join('\n')).length;
+      if (afterHits < beforeHits || (beforeHits === 0 && afterHits === 0)) {
+        repairedCount += Math.max(1, beforeHits - afterHits);
+        return candidate.map((p) => p.trim()).filter(Boolean);
+      }
+      return original;
+    };
+
+    return {
+      report: {
+        ...report,
+        introduction: {
+          ...report.introduction,
+          paragraphs: pickParagraphs('introduction', report.introduction.paragraphs),
+        },
+        items: report.items.map((item, idx) => ({
+          ...item,
+          proseParagraphs: pickParagraphs(`item:${idx}`, item.proseParagraphs),
+        })),
+        conclusion: {
+          ...report.conclusion,
+          paragraphs: pickParagraphs('conclusion', report.conclusion.paragraphs),
+        },
+      },
+      repairedCount,
+    };
+  } catch (err) {
+    console.warn('Gerichte stijlreparatie overgeslagen na fout:', err);
+    return { report, repairedCount: 0 };
+  }
+}
+
 async function executeParseReport(
   params: {
     apiKey?: string;
@@ -941,18 +1304,37 @@ async function executeParseReport(
   onProgress?: (progress: string) => void,
 ) {
   const keyAvailable = hasValidGeminiApiKey(params.apiKey);
+  const skeleton = extractDocumentSkeleton(
+    params.rawResearch,
+    params.partyManifesto,
+    params.metadata as Parameters<typeof extractDocumentSkeleton>[2],
+  );
 
   if (params.pipelineMode === 'local' || !keyAvailable) {
-    onProgress?.('Rapport wordt lokaal omgezet (zonder API)...');
+    onProgress?.('Rapport wordt lokaal omgezet (met vergrendeld skelet en broncontrole)...');
     const localReport = parseMarkdownLocally(
       params.rawResearch,
       params.partyManifesto,
       params.metadata as Parameters<typeof parseMarkdownLocally>[2],
     );
-    const integrity = verifyReportIntegrity(params.rawResearch, localReport);
+    const grounding = auditAndEnforceSourceGrounding(params.rawResearch, localReport, skeleton, {
+      preserveOriginalOnly: true,
+    });
+    const auditMeta: PipelineAuditMetadata = {
+      lockedTableCount: grounding.lockedTableCount,
+      intactTableCount: grounding.intactTableCount,
+      captionFixesCount: grounding.captionFixesCount,
+      repairedPriorities: grounding.repairedPriorities,
+      strippedLeakMarkers: grounding.strippedLeakMarkers,
+      blockedCitations: grounding.blockedCitations,
+      sectionOrderValid: grounding.sectionOrderValid,
+      sectionOrderIssues: grounding.sectionOrderIssues,
+    };
+    const integrity = verifyReportIntegrity(params.rawResearch, grounding.report, auditMeta);
     return {
-      report: localReport,
+      report: grounding.report,
       integrity,
+      auditMeta,
       modeUsed: 'local' as const,
       fallbackReason: keyAvailable ? undefined : ('no_api_key' as const),
     };
@@ -968,15 +1350,24 @@ async function executeParseReport(
     },
   });
 
-  // Strip deterministische bronnenlijst vooraf zodat 150+ URL's geen Pass 1/2 tokens verspillen
-  const { bodyMarkdown, extractedBibliography } = stripBibliographyForLlmPass(params.rawResearch);
+  const bodyMarkdown = skeleton.bodyMarkdownWithoutBib;
+  const extractedBibliography = skeleton.bibliography;
   const bibHandledExternally = extractedBibliography.length > 0;
+  const lockedOutlineSummary =
+    skeleton.sections.length > 0
+      ? skeleton.sections.map((s) => `${s.number} ${s.title}`).join(' | ')
+      : '';
 
-  const buildPass1Prompt = (markdownChunk: string, chunkInfo?: string) =>
+  const buildPass1Prompt = (markdownChunk: string, internalBlockNote?: string) =>
     [
       '### METADATA VOOR OMSLAG (behoud deze waarden tenzij leeg):',
       JSON.stringify(params.metadata, null, 2),
-      chunkInfo ? `\n### DEELSELECTIE: ${chunkInfo}` : '',
+      lockedOutlineSummary
+        ? `\n### VERGRENDELD HOOFDSTUKSKELET (wijzig deze nummers en titels NOOIT): ${lockedOutlineSummary}`
+        : '',
+      internalBlockNote
+        ? `\n### INTERN VERWERKINGSBLOK (${internalBlockNote} — neem dit label NOOIT op in cover.chapterLabel of titels)`
+        : '',
       bibHandledExternally
         ? `\n### BRONNENLIJST: ${extractedBibliography.length} bronvermeldingen zijn al deterministisch veiliggesteld; laat bibliography in deze tussenstap leeg [].`
         : '',
@@ -991,13 +1382,13 @@ async function executeParseReport(
   const runPass1ChunkWithSplit = async (
     markdownChunk: string,
     label: string,
-    chunkInfo?: string,
+    internalNote?: string,
   ): Promise<Pass1Result[]> => {
     try {
       const single = await callGeminiJson<Pass1Result>({
         ai,
         systemInstruction: PASS1_SYSTEM_INSTRUCTION,
-        contents: buildPass1Prompt(markdownChunk, chunkInfo),
+        contents: buildPass1Prompt(markdownChunk, internalNote),
         schema: PASS1_SCHEMA,
         label,
         rejectOnMaxTokens: markdownChunk.length > 6500,
@@ -1019,7 +1410,7 @@ async function executeParseReport(
         const res = await callGeminiJson<Pass1Result>({
           ai,
           systemInstruction: PASS1_SYSTEM_INSTRUCTION,
-          contents: buildPass1Prompt(sub, `${chunkInfo ?? label} (${idx + 1}/${subChunks.length})`),
+          contents: buildPass1Prompt(sub, `subselectie ${idx + 1}/${subChunks.length}`),
           schema: PASS1_SCHEMA,
           label: `${label}.${idx + 1}`,
         });
@@ -1029,12 +1420,16 @@ async function executeParseReport(
     }
   };
 
-  onProgress?.('Pass 1: bronfeiten, citaten en tabellen verliesvrij extraheren...');
+  onProgress?.(
+    `Pass 1: skelet (${skeleton.sections.length} secties, ${skeleton.lockedTableCount} tabellen) vergrendeld; bronfeiten en citaten extraheren...`,
+  );
   let pass1Data: Pass1Result;
   const chunks =
-    bodyMarkdown.length > 26000
-      ? splitMarkdownIntoChunks(bodyMarkdown, 22000)
-      : [bodyMarkdown];
+    skeleton.sections.length > 0
+      ? buildSkeletonPass1Batches(skeleton, 20000)
+      : bodyMarkdown.length > 26000
+        ? splitMarkdownIntoChunks(bodyMarkdown, 22000)
+        : [bodyMarkdown];
 
   if (chunks.length === 1) {
     try {
@@ -1054,9 +1449,9 @@ async function executeParseReport(
           const resChunk = await callGeminiJson<Pass1Result>({
             ai,
             systemInstruction: PASS1_SYSTEM_INSTRUCTION,
-            contents: buildPass1Prompt(chunk, `Deel ${i + 1} van ${fallbackChunks.length}`),
+            contents: buildPass1Prompt(chunk, `tekstblok ${i + 1}/${fallbackChunks.length}`),
             schema: PASS1_SCHEMA,
-            label: `Pass 1 deel ${i + 1}`,
+            label: `Pass 1 blok ${i + 1}`,
           });
           completedFallback += 1;
           onProgress?.(`Pass 1: ${completedFallback} van ${fallbackChunks.length} brondelen verwerkt...`);
@@ -1067,15 +1462,15 @@ async function executeParseReport(
     }
   } else {
     let completedPass1 = 0;
-    onProgress?.(`Pass 1: ${chunks.length} brondelen parallel extraheren...`);
+    onProgress?.(`Pass 1: ${chunks.length} vergrendelde brondelen parallel extraheren...`);
     const chunkNestedResults = await runWithConcurrency(
       chunks,
       LLM_CONCURRENCY,
       async (chunk, i) => {
         const resParts = await runPass1ChunkWithSplit(
           chunk,
-          `Pass 1 deel ${i + 1}`,
-          `Deel ${i + 1} van ${chunks.length}`,
+          `Pass 1 blok ${i + 1}`,
+          `tekstblok ${i + 1}/${chunks.length}`,
         );
         completedPass1 += 1;
         onProgress?.(`Pass 1: ${completedPass1} van ${chunks.length} brondelen verwerkt...`);
@@ -1084,6 +1479,13 @@ async function executeParseReport(
     );
     pass1Data = mergePass1Chunks(chunkNestedResults.flat());
   }
+
+  // Vergrendel hoofdstukboom, ruwe brontekst (in verbatim-modus) & pipe-tabellen deterministisch
+  pass1Data = reconcilePass1WithSkeleton(
+    pass1Data,
+    skeleton,
+    params.pipelineMode === 'verbatim',
+  );
 
   // Deterministische manifesto-guard na Pass 1: leeg Tekstvak 2 = altijd lege partyManifestoQuote
   if (!params.partyManifesto.trim() && Array.isArray(pass1Data.sections)) {
@@ -1119,7 +1521,6 @@ async function executeParseReport(
     onProgress?.('Pass 2: redactionele de-AI-ficatie en pagina-archetypen opbouwen...');
     const allSections = Array.isArray(pass1Data.sections) ? pass1Data.sections : [];
     const firstBatch = allSections.slice(0, PASS2_BATCH_SIZE);
-    // Geef geen 150+ bibliografie-URL's mee in Pass 2 als ze al deterministisch zijn vastgelegd
     const pass1ForPass2: Pass1Result =
       reconciledPass1Bib.length > 0 ? { ...pass1Data, bibliography: [] } : pass1Data;
 
@@ -1203,23 +1604,40 @@ async function executeParseReport(
       }
     }
 
-    // Bescherm tabellen deterministisch tegen afkapping of kolommenverlies in Pass 2
+    // Bescherm volgorde, nummers en tabellen deterministisch tegen wijzigingen in Pass 2
     const pass1ByNumber = new Map<string, Pass1Section>(
       allSections.map((sec) => [String(sec.number ?? '').trim(), sec]),
     );
-    const reconciledItems = enrichedItems.map((rawItem, idx) => {
-      if (!rawItem || typeof rawItem !== 'object') return rawItem;
-      const itemObj = rawItem as Record<string, unknown>;
-      const itemNum = String(itemObj.number ?? '').trim();
-      const p1Match = pass1ByNumber.get(itemNum) ?? allSections[idx];
+    const reconciledItems = allSections.map((p1Match, idx) => {
+      const rawCandidate =
+        (enrichedItems[idx] as Record<string, unknown> | undefined) ??
+        (enrichedItems.find(
+          (entry) =>
+            entry &&
+            typeof entry === 'object' &&
+            String((entry as Record<string, unknown>).number ?? '').trim() === p1Match.number,
+        ) as Record<string, unknown> | undefined);
+
+      const itemObj =
+        rawCandidate && typeof rawCandidate === 'object'
+          ? rawCandidate
+          : {
+              number: p1Match.number,
+              title: p1Match.title,
+              proseParagraphs: p1Match.rawText.split(/\n\s*\n/).filter(Boolean),
+              tables: p1Match.tables,
+            };
+
+      const matchedByNum = pass1ByNumber.get(String(itemObj.number ?? '').trim()) ?? p1Match;
       const safeManifestoQuote =
-        !params.partyManifesto.trim() || !p1Match?.partyManifestoQuote?.trim()
+        !params.partyManifesto.trim() || !matchedByNum.partyManifestoQuote?.trim()
           ? ''
           : itemObj.partyManifestoQuote;
 
-      if (!p1Match || !Array.isArray(p1Match.tables) || p1Match.tables.length === 0) {
+      if (!matchedByNum.tables || matchedByNum.tables.length === 0) {
         return {
           ...itemObj,
+          number: p1Match.number,
           partyManifestoQuote: safeManifestoQuote,
         };
       }
@@ -1227,7 +1645,7 @@ async function executeParseReport(
       const p2Tables = Array.isArray(itemObj.tables)
         ? (itemObj.tables as Array<Record<string, unknown>>)
         : [];
-      const mergedTables = p1Match.tables.map((p1Table, tIdx) => {
+      const mergedTables = matchedByNum.tables.map((p1Table, tIdx) => {
         const p2Table = p2Tables[tIdx];
         if (!p2Table || typeof p2Table !== 'object') {
           return p1Table;
@@ -1255,6 +1673,7 @@ async function executeParseReport(
 
       return {
         ...itemObj,
+        number: p1Match.number,
         partyManifestoQuote: safeManifestoQuote,
         tables: mergedTables,
       };
@@ -1273,18 +1692,44 @@ async function executeParseReport(
     };
   }
 
-  onProgress?.('Pass 3: typografie, tabellen, bronnen en getallen controleren...');
-  const guardedReport = normalizeReportData(
+  onProgress?.('Pass 3: broncheck, quarantaine van nep-citaten en stijlherstel...');
+  const preAudit = collectRawAuditMarkers(finalReportRaw, params.rawResearch);
+  let guardedReport = normalizeReportData(
     finalReportRaw,
     params.metadata as Record<string, string>,
     { hasPartyManifesto: Boolean(params.partyManifesto.trim()) },
   );
-  const normalizedTypography = normalizeReportTypography(guardedReport);
-  const integrity = verifyReportIntegrity(params.rawResearch, normalizedTypography);
+
+  // Begrensde gerichte herstelronde als Pass 2 toch verboden AI-clichés of monotone zinslengtes bevat
+  let autoRepairedClichesCount = 0;
+  if (params.pipelineMode !== 'verbatim') {
+    const styleRepair = await runTargetedStyleRepair(ai, guardedReport);
+    guardedReport = styleRepair.report;
+    autoRepairedClichesCount = styleRepair.repairedCount;
+  }
+
+  const grounding = auditAndEnforceSourceGrounding(params.rawResearch, guardedReport, skeleton, {
+    preserveOriginalOnly: params.pipelineMode === 'verbatim',
+  });
+  const mergedMarkers = mergeAuditMarkers(preAudit, grounding);
+  const normalizedTypography = normalizeReportTypography(grounding.report);
+  const auditMeta: PipelineAuditMetadata = {
+    lockedTableCount: grounding.lockedTableCount,
+    intactTableCount: grounding.intactTableCount,
+    captionFixesCount: mergedMarkers.captionFixesCount,
+    autoRepairedClichesCount,
+    repairedPriorities: grounding.repairedPriorities,
+    strippedLeakMarkers: mergedMarkers.strippedLeakMarkers,
+    blockedCitations: mergedMarkers.blockedCitations,
+    sectionOrderValid: grounding.sectionOrderValid,
+    sectionOrderIssues: grounding.sectionOrderIssues,
+  };
+  const integrity = verifyReportIntegrity(params.rawResearch, normalizedTypography, auditMeta);
 
   return {
     report: normalizedTypography,
     integrity,
+    auditMeta,
     modeUsed: params.pipelineMode,
   };
 }
@@ -1499,6 +1944,79 @@ async function startServer() {
     } catch (err: unknown) {
       console.error('Gemini parse error:', err);
       const mapped = mapGeminiHttpError(err, 'Gemini-verwerking');
+      res.status(mapped.statusCode).json({ error: mapped.error });
+    }
+  });
+
+  app.post('/api/repair-report', async (req, res) => {
+    try {
+      const parsedBody = (req.body ?? {}) as {
+        rawResearch?: unknown;
+        report?: unknown;
+        pipelineMode?: unknown;
+      };
+      const rawResearch =
+        typeof parsedBody.rawResearch === 'string' ? parsedBody.rawResearch : '';
+      const pipelineMode =
+        parsedBody.pipelineMode === 'multipass'
+          ? 'multipass'
+          : parsedBody.pipelineMode === 'local'
+            ? 'local'
+            : 'verbatim';
+      if (!parsedBody.report || typeof parsedBody.report !== 'object') {
+        res.status(400).json({ error: 'Rapportgegevens ontbreken voor herstel.' });
+        return;
+      }
+
+      const skeleton = rawResearch.trim()
+        ? extractDocumentSkeleton(rawResearch)
+        : undefined;
+      const preAudit = collectRawAuditMarkers(parsedBody.report, rawResearch);
+      let candidate = normalizeReportData(parsedBody.report);
+      let autoRepairedClichesCount = 0;
+
+      const apiKey = process.env.GEMINI_API_KEY;
+      if (pipelineMode === 'multipass' && hasValidGeminiApiKey(apiKey)) {
+        const ai = new GoogleGenAI({
+          apiKey,
+          httpOptions: {
+            timeout: GEMINI_CALL_TIMEOUT_MS,
+            headers: {
+              'User-Agent': 'aistudio-build',
+            },
+          },
+        });
+        const styleRepair = await runTargetedStyleRepair(ai, candidate);
+        candidate = styleRepair.report;
+        autoRepairedClichesCount = styleRepair.repairedCount;
+      }
+
+      const grounding = auditAndEnforceSourceGrounding(rawResearch, candidate, skeleton, {
+        preserveOriginalOnly: pipelineMode !== 'multipass',
+      });
+      const mergedMarkers = mergeAuditMarkers(preAudit, grounding);
+      const normalizedTypography = normalizeReportTypography(grounding.report);
+      const auditMeta: PipelineAuditMetadata = {
+        lockedTableCount: grounding.lockedTableCount,
+        intactTableCount: grounding.intactTableCount,
+        captionFixesCount: mergedMarkers.captionFixesCount,
+        autoRepairedClichesCount,
+        repairedPriorities: grounding.repairedPriorities,
+        strippedLeakMarkers: mergedMarkers.strippedLeakMarkers,
+        blockedCitations: mergedMarkers.blockedCitations,
+        sectionOrderValid: grounding.sectionOrderValid,
+        sectionOrderIssues: grounding.sectionOrderIssues,
+      };
+      const integrity = verifyReportIntegrity(rawResearch, normalizedTypography, auditMeta);
+
+      res.json({
+        report: normalizedTypography,
+        integrity,
+        auditMeta,
+      });
+    } catch (err: unknown) {
+      console.error('Report repair error:', err);
+      const mapped = mapGeminiHttpError(err, 'Automatisch herstel');
       res.status(mapped.statusCode).json({ error: mapped.error });
     }
   });

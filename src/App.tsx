@@ -1,14 +1,17 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { A4Preview } from './components/A4Preview';
 import { EditorPanel } from './components/EditorPanel';
+import { getBlockingIssuesCount } from './components/QualityControlPanel';
 import { StudioHeader } from './components/StudioHeader';
 import {
   DEMO_PARTY_MANIFESTO,
   DEMO_RAW_RESEARCH,
   DEMO_REPORT_DATA,
 } from './data/demoReport';
-import type { ReportData } from './types/report';
-import { verifyReportIntegrity } from './utils/editorialPipeline';
+import type { PipelineAuditMetadata, ReportData } from './types/report';
+import { normalizeReportTypography, verifyReportIntegrity } from './utils/editorialPipeline';
+import { extractDocumentSkeleton } from './utils/documentSkeleton';
+import { auditAndEnforceSourceGrounding } from './utils/sourceGrounding';
 import {
   generateStandaloneWebHtml,
   normalizeReportData,
@@ -24,20 +27,41 @@ export default function App() {
   const [report, setReport] = useState<ReportData>(DEMO_REPORT_DATA);
   const [rawResearch, setRawResearch] = useState<string>(DEMO_RAW_RESEARCH);
   const [partyManifesto, setPartyManifesto] = useState<string>(DEMO_PARTY_MANIFESTO);
-  const [pipelineMode, setPipelineMode] = useState<'multipass' | 'verbatim' | 'local'>('multipass');
+  const [pipelineMode, setPipelineMode] = useState<'multipass' | 'verbatim' | 'local'>('verbatim');
   const [zoom, setZoom] = useState<number>(0.75);
   const [showEditor, setShowEditor] = useState<boolean>(true);
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
+  const [isRepairing, setIsRepairing] = useState<boolean>(false);
   const [isExtractingPdf, setIsExtractingPdf] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [copiedHtml, setCopiedHtml] = useState<boolean>(false);
   const [htmlFallbackModal, setHtmlFallbackModal] = useState<string | null>(null);
+  const [exportConfirmOpen, setExportConfirmOpen] = useState<boolean>(false);
+  const [auditMeta, setAuditMeta] = useState<PipelineAuditMetadata | null>(null);
+  const [paginationSync, setPaginationSync] = useState<
+    { totalPages: number; overflowDetected: boolean } | undefined
+  >(undefined);
 
-  const integrityCheck = useMemo(
-    () => verifyReportIntegrity(rawResearch, report),
-    [rawResearch, report],
+  const handlePaginationMeasured = useCallback(
+    (sync: { totalPages: number; overflowDetected: boolean }) => {
+      setPaginationSync(sync);
+    },
+    [],
   );
+
+  const integrityCheck = useMemo(() => {
+    const mergedMeta: PipelineAuditMetadata | undefined =
+      auditMeta || paginationSync
+        ? {
+            ...(auditMeta ?? {}),
+            ...(paginationSync ? { paginationSync } : {}),
+          }
+        : undefined;
+    return verifyReportIntegrity(rawResearch, report, mergedMeta);
+  }, [rawResearch, report, auditMeta, paginationSync]);
+
+  const blockingIssuesCount = getBlockingIssuesCount(integrityCheck);
 
   const pollAsyncJob = async <T,>(
     jobId: string,
@@ -150,6 +174,7 @@ export default function App() {
     if (wasDemo && nextValue.trim() && nextValue.trim() !== DEMO_RAW_RESEARCH.trim()) {
       resetDemoDefaultsOnCustomInput();
     }
+    setAuditMeta(null);
     setRawResearch(nextValue);
   };
 
@@ -172,16 +197,32 @@ export default function App() {
         : partyManifesto;
 
     if (pipelineMode === 'local') {
+      const skeleton = extractDocumentSkeleton(rawResearch);
       const localReport = parseMarkdownLocally(rawResearch, effectiveManifesto, fallbackCover);
       const normalized = normalizeReportData(localReport, fallbackCover, {
         hasPartyManifesto: Boolean(effectiveManifesto.trim()),
       });
-      setReport(normalized);
-      const meterCount = normalized.items.filter(
+      const grounding = auditAndEnforceSourceGrounding(rawResearch, normalized, skeleton, {
+        preserveOriginalOnly: true,
+      });
+      const finalLocal = normalizeReportTypography(grounding.report);
+      setReport(finalLocal);
+      setAuditMeta({
+        lockedTableCount: grounding.lockedTableCount,
+        intactTableCount: grounding.intactTableCount,
+        captionFixesCount: grounding.captionFixesCount,
+        autoRepairedClichesCount: 0,
+        repairedPriorities: grounding.repairedPriorities,
+        strippedLeakMarkers: grounding.strippedLeakMarkers,
+        blockedCitations: grounding.blockedCitations,
+        sectionOrderValid: grounding.sectionOrderValid,
+        sectionOrderIssues: grounding.sectionOrderIssues,
+      });
+      const meterCount = finalLocal.items.filter(
         (item) => item.showConsensusMeter && item.consensusPercentage !== null,
       ).length;
       setStatusMessage(
-        `Rapport lokaal opgebouwd (zonder API-key): ${normalized.items.length} standpunten, ${meterCount} datagebonden meter(s) en ${normalized.bibliography.length} bronnen.`,
+        `Rapport lokaal opgebouwd (zonder API-key): ${finalLocal.items.length} standpunten, ${meterCount} datagebonden meter(s) en ${finalLocal.bibliography.length} bronnen.`,
       );
       return;
     }
@@ -204,6 +245,7 @@ export default function App() {
         immediate?: boolean;
         jobId?: string;
         report?: unknown;
+        auditMeta?: PipelineAuditMetadata;
         modeUsed?: string;
         fallbackReason?: string;
         error?: string;
@@ -225,6 +267,7 @@ export default function App() {
 
       type ParseResultPayload = {
         report: unknown;
+        auditMeta?: PipelineAuditMetadata;
         modeUsed?: string;
         fallbackReason?: string;
       };
@@ -233,6 +276,7 @@ export default function App() {
       if (startPayload.immediate && startPayload.report) {
         finalPayload = {
           report: startPayload.report,
+          auditMeta: startPayload.auditMeta,
           modeUsed: startPayload.modeUsed,
           fallbackReason: startPayload.fallbackReason,
         };
@@ -252,17 +296,22 @@ export default function App() {
         hasPartyManifesto: Boolean(effectiveManifesto.trim()),
       });
       setReport(normalized);
+      setAuditMeta(finalPayload.auditMeta ?? null);
       const meterCount = normalized.items.filter(
         (item) => item.showConsensusMeter && item.consensusPercentage !== null,
       ).length;
 
       if (finalPayload.modeUsed === 'local' && finalPayload.fallbackReason === 'no_api_key') {
         setStatusMessage(
-          `Geen Gemini API-sleutel op server: rapport automatisch lokaal verwerkt (zonder AI) met ${normalized.items.length} standpunten, ${meterCount} datagebonden meter(s) en ${normalized.bibliography.length} bronnen.`,
+          `Geen Gemini API-sleutel op server: rapport automatisch lokaal vormgegeven (zonder AI) met ${normalized.items.length} hoofdstukken, ${meterCount} datagebonden meter(s) en ${normalized.bibliography.length} bronnen.`,
+        );
+      } else if (pipelineMode === 'verbatim') {
+        setStatusMessage(
+          `Rapport woordelijk vormgegeven in huisstijl: ${normalized.items.length} hoofdstukken, ${meterCount} datagebonden meter(s) en ${normalized.bibliography.length} APA-bronnen.`,
         );
       } else {
         setStatusMessage(
-          `Rapport verwerkt (${pipelineMode === 'multipass' ? '3-pass de-AI-ficatie' : 'directe extractie'}): ${normalized.items.length} standpunten, ${meterCount} datagebonden meter(s) en ${normalized.bibliography.length} APA-bronnen.`,
+          `Rapport redactioneel verwerkt (optionele AI-herschrijving): ${normalized.items.length} standpunten, ${meterCount} datagebonden meter(s) en ${normalized.bibliography.length} APA-bronnen.`,
         );
       }
     } catch (err) {
@@ -273,6 +322,85 @@ export default function App() {
       );
     } finally {
       setIsGenerating(false);
+    }
+  };
+
+  const applyDeterministicLocalRepair = () => {
+    const skeleton = rawResearch.trim() ? extractDocumentSkeleton(rawResearch) : undefined;
+    const grounding = auditAndEnforceSourceGrounding(rawResearch, report, skeleton, {
+      preserveOriginalOnly: pipelineMode !== 'multipass',
+    });
+    const repaired = normalizeReportTypography(grounding.report);
+    setReport(repaired);
+    setAuditMeta({
+      lockedTableCount: grounding.lockedTableCount,
+      intactTableCount: grounding.intactTableCount,
+      captionFixesCount: grounding.captionFixesCount,
+      autoRepairedClichesCount: auditMeta?.autoRepairedClichesCount ?? 0,
+      repairedPriorities: grounding.repairedPriorities,
+      strippedLeakMarkers: grounding.strippedLeakMarkers,
+      blockedCitations: grounding.blockedCitations,
+      sectionOrderValid: grounding.sectionOrderValid,
+      sectionOrderIssues: grounding.sectionOrderIssues,
+    });
+    return grounding;
+  };
+
+  const handleRepairReport = async () => {
+    setErrorMessage(null);
+    setStatusMessage(null);
+    setIsRepairing(true);
+    try {
+      if (pipelineMode === 'local') {
+        const grounding = applyDeterministicLocalRepair();
+        setStatusMessage(
+          `Kwaliteitsherstel afgerond: ${grounding.blockedCitations.length} ongegronde citaatvermelding(en) geblokkeerd en typografie/tabellen genormaliseerd.`,
+        );
+        return;
+      }
+
+      const response = await fetch('/api/repair-report', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          rawResearch,
+          report,
+          pipelineMode,
+        }),
+      });
+      const rawText = await response.text();
+      let payload: {
+        report?: unknown;
+        auditMeta?: PipelineAuditMetadata;
+        error?: string;
+      } = {};
+      try {
+        payload = rawText ? (JSON.parse(rawText) as typeof payload) : {};
+      } catch {
+        payload = {};
+      }
+
+      if (!response.ok || !payload.report) {
+        const grounding = applyDeterministicLocalRepair();
+        setStatusMessage(
+          `Lokaal kwaliteitsherstel toegepast (${grounding.blockedCitations.length} blokkades, ${grounding.captionFixesCount} tabeltitels hersteld).`,
+        );
+        return;
+      }
+
+      const normalized = normalizeReportData(payload.report, report.cover);
+      setReport(normalized);
+      setAuditMeta(payload.auditMeta ?? null);
+      setStatusMessage(
+        'Kwaliteitscontrole opnieuw uitgevoerd en herstelbare knelpunten bijgewerkt.',
+      );
+    } catch {
+      const grounding = applyDeterministicLocalRepair();
+      setStatusMessage(
+        `Lokaal kwaliteitsherstel toegepast (${grounding.blockedCitations.length} blokkades verwerkt).`,
+      );
+    } finally {
+      setIsRepairing(false);
     }
   };
 
@@ -387,6 +515,10 @@ export default function App() {
   };
 
   const handlePrintPdf = () => {
+    if (blockingIssuesCount > 0) {
+      setExportConfirmOpen(true);
+      return;
+    }
     window.print();
   };
 
@@ -394,6 +526,7 @@ export default function App() {
     setRawResearch(DEMO_RAW_RESEARCH);
     setPartyManifesto(DEMO_PARTY_MANIFESTO);
     setReport(DEMO_REPORT_DATA);
+    setAuditMeta(null);
     setErrorMessage(null);
     setStatusMessage('Voorbeeldrapport en brontekst opnieuw geladen.');
   };
@@ -405,6 +538,7 @@ export default function App() {
       ...prev,
       cover: stripUntouchedDemoCover(prev.cover, ''),
     }));
+    setAuditMeta(null);
     setErrorMessage(null);
     setStatusMessage(null);
   };
@@ -419,6 +553,7 @@ export default function App() {
         onPrintPdf={handlePrintPdf}
         onCopyWebHtml={handleCopyWebHtml}
         copiedHtml={copiedHtml}
+        qualityIssueCount={blockingIssuesCount}
       />
 
       <div className="flex-1 flex flex-col lg:flex-row min-h-0 print-reset-layout">
@@ -433,8 +568,10 @@ export default function App() {
             pipelineMode={pipelineMode}
             onChangePipelineMode={setPipelineMode}
             onGenerateReport={handleGenerateReport}
+            onRepairReport={handleRepairReport}
             onImportFile={handleImportPdfFile}
             isGenerating={isGenerating}
+            isRepairing={isRepairing}
             isExtractingPdf={isExtractingPdf}
             errorMessage={errorMessage}
             statusMessage={statusMessage}
@@ -444,8 +581,97 @@ export default function App() {
           />
         )}
 
-        <A4Preview report={report} zoom={zoom} />
+        <A4Preview
+          report={report}
+          zoom={zoom}
+          onPaginationMeasured={handlePaginationMeasured}
+        />
       </div>
+
+      {/* Pre-export quality gate modal when blocking issues remain */}
+      {exportConfirmOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="export-gate-title"
+          className="print:hidden fixed inset-0 z-50 bg-black/45 flex items-center justify-center p-4"
+        >
+          <div className="bg-white border border-[#D9E2DD] rounded-md shadow-xl max-w-lg w-full p-5 space-y-4">
+            <div className="space-y-1">
+              <h2 id="export-gate-title" className="text-sm font-bold text-[#143627]">
+                Kwaliteitscontrole vóór A4 PDF-export ({blockingIssuesCount} knelpunt(en))
+              </h2>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Er staan nog openstaande aandachtspunten in het rapport. Herstel deze eerst of
+                controleer of ze bewust zijn toegestaan voordat u de A4 PDF exporteert.
+              </p>
+            </div>
+
+            <ul className="space-y-1.5 text-xs text-slate-800 bg-[#F8FAFC] border border-[#E2E8F0] rounded p-3">
+              {integrityCheck.missingNumbers.length > 0 && (
+                <li>
+                  • <strong className="font-semibold">Ontbrekende broncijfers:</strong>{' '}
+                  {integrityCheck.missingNumbers.slice(0, 6).join(', ')}
+                </li>
+              )}
+              {integrityCheck.unverifiedPriorities.length > 0 && (
+                <li>
+                  • <strong className="font-semibold">Kernprioriteiten:</strong>{' '}
+                  {integrityCheck.unverifiedPriorities.length} niet-brongebonden punt(en)
+                </li>
+              )}
+              {!integrityCheck.sectionOrderValid && (
+                <li>
+                  • <strong className="font-semibold">Hoofdstukvolgorde:</strong>{' '}
+                  {integrityCheck.sectionOrderIssues[0]}
+                </li>
+              )}
+              {integrityCheck.blacklistHits.length > 0 && (
+                <li>
+                  • <strong className="font-semibold">Verboden AI-clichés:</strong>{' '}
+                  {integrityCheck.blacklistHits.join(', ')}
+                </li>
+              )}
+              {integrityCheck.overflowDetected && (
+                <li>
+                  • <strong className="font-semibold">Printbreedte:</strong> horizontale
+                  tabel-overloop gedetecteerd (verkleint schaal in PDF).
+                </li>
+              )}
+            </ul>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setExportConfirmOpen(false)}
+                className="px-3 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900"
+              >
+                Annuleren
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setExportConfirmOpen(false);
+                  void handleRepairReport();
+                }}
+                className="px-3 py-1.5 text-xs font-semibold text-[#143627] bg-[#F2F6F4] border border-[#143627] rounded hover:bg-[#E7EEEA]"
+              >
+                Eerst herstellen
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setExportConfirmOpen(false);
+                  setTimeout(() => window.print(), 60);
+                }}
+                className="px-3.5 py-1.5 text-xs font-semibold text-white bg-[#143627] rounded hover:bg-[#0e281d]"
+              >
+                Toch exporteren als PDF
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Fallback dialog if browser blocks clipboard access */}
       {htmlFallbackModal !== null && (

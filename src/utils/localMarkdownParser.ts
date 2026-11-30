@@ -13,6 +13,8 @@ import {
   normalizeReportTypography,
 } from './editorialPipeline.ts';
 import { normalizeReportData } from './reportHelpers.ts';
+import { extractDocumentSkeleton } from './documentSkeleton.ts';
+import { auditAndEnforceSourceGrounding } from './sourceGrounding.ts';
 
 function parsePartyManifestoMap(partyManifesto: string): Map<string, string> {
   const map = new Map<string, string>();
@@ -260,32 +262,7 @@ function parseSectionBody(bodyLines: string[], fallbackTitle: string): ParsedSec
   };
 }
 
-function parseBibliographyLines(lines: string[]): string[] {
-  const entries: string[] = [];
-  let current = '';
 
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) {
-      if (current) {
-        entries.push(current);
-        current = '';
-      }
-      continue;
-    }
-    const numbered = trimmed.match(/^(?:\d+\.|[-*•])\s+(.+)$/);
-    if (numbered) {
-      if (current) entries.push(current);
-      current = numbered[1].trim();
-    } else if (current) {
-      current = `${current} ${trimmed}`;
-    } else {
-      entries.push(trimmed);
-    }
-  }
-  if (current) entries.push(current);
-  return entries.filter(Boolean);
-}
 
 function chooseArchetype(
   title: string,
@@ -303,140 +280,45 @@ export function parseMarkdownLocally(
   partyManifesto = '',
   metadata: Partial<ReportMetadata> = {},
 ): ReportData {
-  const lines = rawMarkdown.replace(/\r\n/g, '\n').split('\n');
+  const skeleton = extractDocumentSkeleton(rawMarkdown, partyManifesto, metadata);
   const manifestoMap = parsePartyManifestoMap(partyManifesto);
 
-  let inferredTitle = '';
-  let inferredChapter = '';
-
-  interface RawSection {
-    heading: string;
-    lines: string[];
-  }
-
-  const preambleLines: string[] = [];
-  const sections: RawSection[] = [];
-  let currentSection: RawSection | null = null;
-  let inCodeFence = false;
-
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (/^(?:```|~~~)/.test(trimmed)) {
-      inCodeFence = !inCodeFence;
-      if (currentSection) {
-        currentSection.lines.push(line);
-      } else {
-        preambleLines.push(line);
-      }
-      continue;
-    }
-
-    if (inCodeFence) {
-      if (currentSection) {
-        currentSection.lines.push(line);
-      } else {
-        preambleLines.push(line);
-      }
-      continue;
-    }
-
-    const h1 = line.match(/^#\s+(.+)$/);
-    if (h1 && !inferredTitle && sections.length === 0 && !currentSection) {
-      const h1Text = h1[1].trim();
-      const chapterMatch = h1Text.match(/^(Hoofdstuk\s+\d+)\s*[:\-–]\s*(.+)$/i);
-      if (chapterMatch) {
-        inferredChapter = chapterMatch[1].trim();
-        inferredTitle = chapterMatch[2].trim();
-      } else {
-        inferredTitle = h1Text;
-      }
-      continue;
-    }
-
-    const h2 = line.match(/^##\s+(.+)$/);
-    if (h2) {
-      if (currentSection) sections.push(currentSection);
-      currentSection = { heading: h2[1].trim(), lines: [] };
-      continue;
-    }
-
-    // Support top-level numbered section headings when no `##` is used (e.g. `10.1 Titel`)
-    const bareNumberedHeading: RegExpMatchArray | null =
-      !line.includes('|') && !line.trim().endsWith('.')
-        ? line.match(/^(\d+\.\d+\s+[A-ZÀ-ÖØ-Þ][^\n]{3,90})$/)
-        : null;
-    if (bareNumberedHeading) {
-      if (currentSection) sections.push(currentSection);
-      currentSection = { heading: bareNumberedHeading[1].trim(), lines: [] };
-      continue;
-    }
-
-    if (currentSection) {
-      currentSection.lines.push(line);
-    } else {
-      preambleLines.push(line);
-    }
-  }
-  if (currentSection) sections.push(currentSection);
-
-  let introTitle = 'Inleiding';
-  let introSubtitle = '';
   let introParagraphs: string[] = [];
   let prioritiesBox: string[] = [];
-  let conclusionTitle = 'Conclusie';
-  let conclusionParagraphs: string[] = [];
-  let bibliography: string[] = [];
-  const items: ReportItem[] = [];
-
-  if (preambleLines.some((l) => l.trim().length > 0)) {
-    const preParsed = parseSectionBody(preambleLines, 'Inleiding');
-    if (preParsed.proseParagraphs.length > 0) {
-      introParagraphs = preParsed.proseParagraphs;
+  if (skeleton.introductionMarkdown) {
+    const parsedIntro = parseSectionBody(skeleton.introductionMarkdown.split('\n'), 'Inleiding');
+    introParagraphs = parsedIntro.proseParagraphs;
+    if (parsedIntro.analysisBullets.length > 0) {
+      prioritiesBox = parsedIntro.analysisBullets
+        .slice(0, 3)
+        .map((b) => `${b.boldLead}: ${b.text}`);
     }
   }
 
-  let autoItemCounter = 1;
+  let conclusionParagraphs: string[] = [];
+  if (skeleton.conclusionMarkdown) {
+    const parsedConc = parseSectionBody(skeleton.conclusionMarkdown.split('\n'), 'Conclusie');
+    conclusionParagraphs = parsedConc.proseParagraphs;
+  }
 
-  for (const sec of sections) {
-    const headingLower = sec.heading.toLowerCase();
+  const items: ReportItem[] = skeleton.sections.map((sec) => {
+    const parsed = parseSectionBody(sec.rawMarkdown.split('\n'), sec.title);
+    const tables: ReportTable[] =
+      sec.lockedTables.length > 0
+        ? sec.lockedTables.map((lt, idx) => ({
+            caption: parsed.tables[idx]?.caption || lt.caption,
+            headers: [...lt.headers],
+            rows: lt.rows.map((r) => [...r]),
+            unitAndSource: parsed.tables[idx]?.unitAndSource || lt.unitAndSource,
+          }))
+        : parsed.tables;
 
-    if (/^(?:\d+\.?\s*)?(?:inleiding|introductie|samenvatting|managementsamenvatting)\b/.test(headingLower)) {
-      introTitle = sec.heading.replace(/^\d+\.?\s*/, '').trim() || 'Inleiding';
-      const parsed = parseSectionBody(sec.lines, introTitle);
-      introParagraphs = [...introParagraphs, ...parsed.proseParagraphs];
-      if (parsed.analysisBullets.length > 0 && prioritiesBox.length === 0) {
-        prioritiesBox = parsed.analysisBullets
-          .slice(0, 3)
-          .map((b) => `${b.boldLead}: ${b.text}`);
-      }
-      continue;
-    }
+    const partyQuote = manifestoMap.get(sec.number) ?? '';
 
-    if (/^(?:\d+\.?\s*)?(?:conclusie|aanbevelingen|slotbeschouwing)\b/.test(headingLower)) {
-      conclusionTitle = sec.heading.replace(/^\d+\.?\s*/, '').trim() || 'Conclusie';
-      const parsed = parseSectionBody(sec.lines, conclusionTitle);
-      conclusionParagraphs = parsed.proseParagraphs;
-      continue;
-    }
-
-    if (/^(?:\d+\.?\s*)?(?:literatuurlijst|bronnen|bronvermelding|geciteerd werk|referenties)\b/.test(headingLower)) {
-      bibliography = [...bibliography, ...parseBibliographyLines(sec.lines)];
-      continue;
-    }
-
-    // Standpunt / sectie
-    const numMatch = sec.heading.match(/^(\d+(?:\.\d+)*)[.:)]?\s+(.+)$/);
-    const number = numMatch ? numMatch[1].trim() : String(autoItemCounter);
-    const title = numMatch ? numMatch[2].trim() : sec.heading.trim();
-    autoItemCounter++;
-
-    const parsed = parseSectionBody(sec.lines, title);
-    const partyQuote = manifestoMap.get(number) ?? '';
-
-    items.push({
-      number,
-      title,
-      archetype: chooseArchetype(title, parsed),
+    return {
+      number: sec.number,
+      title: sec.title,
+      archetype: chooseArchetype(sec.title, { ...parsed, tables }),
       partyManifestoQuote: partyQuote,
       showConsensusMeter: parsed.showConsensusMeter,
       consensusPercentage: parsed.consensusPercentage,
@@ -444,33 +326,12 @@ export function parseMarkdownLocally(
       proseParagraphs: parsed.proseParagraphs,
       analysisBullets: parsed.analysisBullets,
       marginNotes: parsed.marginNotes,
-      tables: parsed.tables,
+      tables,
       evidenceQuotes: parsed.evidenceQuotes,
       concreteAction: null,
-    });
-  }
+    };
+  });
 
-  // Fallback if raw text had no ## sections at all
-  if (items.length === 0 && introParagraphs.length === 0) {
-    const fullParsed = parseSectionBody(lines, inferredTitle || 'Analyse');
-    items.push({
-      number: '1',
-      title: inferredTitle || 'Kernanalyse',
-      archetype: chooseArchetype(inferredTitle, fullParsed),
-      partyManifestoQuote: manifestoMap.get('1') ?? '',
-      showConsensusMeter: fullParsed.showConsensusMeter,
-      consensusPercentage: fullParsed.consensusPercentage,
-      consensusContext: fullParsed.consensusContext,
-      proseParagraphs: fullParsed.proseParagraphs,
-      analysisBullets: fullParsed.analysisBullets,
-      marginNotes: fullParsed.marginNotes,
-      tables: fullParsed.tables,
-      evidenceQuotes: fullParsed.evidenceQuotes,
-      concreteAction: null,
-    });
-  }
-
-  // Build up to 3 automatic priority takeaways if none provided explicitly
   if (prioritiesBox.length === 0 && items.length > 0) {
     prioritiesBox = items
       .slice(0, 3)
@@ -482,32 +343,31 @@ export function parseMarkdownLocally(
   }
 
   const fallbackBib = extractBibliographyFromMarkdown(rawMarkdown);
-  if (fallbackBib.length > bibliography.length) {
-    bibliography = fallbackBib;
-  }
+  const bibliography =
+    skeleton.bibliography.length >= fallbackBib.length ? skeleton.bibliography : fallbackBib;
 
   const rawReport: ReportData = {
     cover: {
-      title: metadata.title?.trim() || inferredTitle || 'Onderzoeksrapport',
-      chapterLabel: metadata.chapterLabel?.trim() || inferredChapter || 'Dossier',
-      subtitle: metadata.subtitle?.trim() || 'Onafhankelijk Steenwijkerland',
+      title: metadata.title?.trim() || skeleton.cover.title,
+      chapterLabel: metadata.chapterLabel?.trim() || skeleton.cover.chapterLabel || 'Dossier',
+      subtitle: metadata.subtitle?.trim() || skeleton.cover.subtitle || 'Onafhankelijk Steenwijkerland',
       author: metadata.author?.trim() || 'Sammy van Andel',
       locationDate: metadata.locationDate?.trim() || 'Steenwijkerland',
       website: metadata.website?.trim() || 'Onafhankelijksteenwijkerland.nl',
-      dossierCode: metadata.dossierCode?.trim() || 'OS-2026',
+      dossierCode: metadata.dossierCode?.trim() || skeleton.cover.dossierCode || 'OS-2026',
       colofon:
         metadata.colofon?.trim() ||
         'Samengesteld en inhoudelijk geverifieerd door de fractie Onafhankelijk Steenwijkerland.',
     },
     introduction: {
-      title: introTitle,
-      subtitle: introSubtitle,
+      title: 'Inleiding',
+      subtitle: '',
       prioritiesBox,
       paragraphs: introParagraphs,
     },
     items,
     conclusion: {
-      title: conclusionTitle,
+      title: 'Conclusie',
       paragraphs: conclusionParagraphs,
       concreteAction: null,
     },
@@ -518,5 +378,6 @@ export function parseMarkdownLocally(
     hasPartyManifesto: Boolean(partyManifesto.trim()),
   });
 
-  return normalizeReportTypography(guarded);
+  const grounded = auditAndEnforceSourceGrounding(rawMarkdown, guarded, skeleton);
+  return normalizeReportTypography(grounded.report);
 }
