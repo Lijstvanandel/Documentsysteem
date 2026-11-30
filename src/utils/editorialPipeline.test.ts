@@ -786,4 +786,66 @@ test('protectCodeBlocksForLlm and restoreCodeBlocksInReport mask large code bloc
   assert.equal(restored.items[0].proseParagraphs[2], geoJsonBlock);
 });
 
+test('cleanDeepResearchArtifacts unescapes \\=/\\~/\\* without creating false italics, fences Codefragment CSV, and protects RD coords & tech codes while stripping footnotes', () => {
+  const raw = [
+    '# **Technisch & Beleidsonderzoek**',
+    'De kernen liggen op Steenwijk (52.7875, 6.1200 / RD 204435, 533608), Giethoorn (RD 201734, 528296), Vollenhove (RD 193343, 521646), Blokzijl (RD 193770, 526746\\) en Oldemarkt (RD 194624, 537202\\)24 naast [185649, 517040, 212765, 542324]24.',
+    'Sensoren SCD40 en SCD41 met GeoJSON CRS84 via proj4 op \\*.knmi.nl met Access-Control-Allow-Origin: \\* en (\\*) zonder extra kosten (~105 km², Cat. B \\= NEE).',
+    'Bronnen melden € 19,0531., 115,2 km20., 5×5 km44, 8–18u155., {wsi}63, {INSTANCE\\_ID}37, Instance ID37, @odata.nextLink47, /Paspoort\\_aanvragen162., BE/DE251., BE en DE31., code NL10818)6, OCO-334., rewet\\_he3., icoscp\\_core117), productpagina\'s63 en API\'s2.',
+    'Endpoint https\\://service.pdok.nl/cbs/wijkenbuurten/2025/wfs/v1\\_054 blijft intact.',
+    '',
+    'Codefragment  ',
+    'CBS\\_code;Gemeente;Tarief  ',
+    'GM0358;Aalsmeer;€ 4,95  ',
+    'GM0482;Alblasserdam;€ 4,95  ',
+    '',
+    '#### **Geciteerd werk**',
+    '> 1. Eerste bron https\\://example.org/1',
+    '> 260. Tweehonderdzestigste bron https\\://example.org/260',
+  ].join('\n');
+
+  const cleaned = normalizeTypography(cleanDeepResearchArtifacts(raw));
+
+  // Preserved RD coordinates & tech codes
+  for (const keep of ['RD 204435, 533608', 'RD 201734, 528296', 'RD 193343, 521646', 'RD 193770, 526746', 'RD 194624, 537202', '[185649, 517040, 212765, 542324]', 'SCD40', 'SCD41', 'CRS84', 'proj4', 'NL10818)']) {
+    assert.ok(cleaned.includes(keep), `Expected preserved token ${keep} in:\n${cleaned}`);
+  }
+
+  // Escapes unwrapped and wildcard asterisks do not trigger <em>
+  assert.ok(cleaned.includes('*.knmi.nl'));
+  assert.ok(cleaned.includes('Access-Control-Allow-Origin: *'));
+  assert.ok(cleaned.includes('(*)'));
+  assert.ok(cleaned.includes('(~105 km²') || cleaned.includes('(\~105 km²') === false);
+  assert.ok(cleaned.includes('Cat. B = NEE'));
+  assert.ok(!cleaned.includes('\\=') && !cleaned.includes('\\~') && !cleaned.includes('\\*'));
+
+  const segs = parseInlineFormattingSegments('CORS staat uitsluitend *.knmi.nl toe (*).');
+  assert.equal(segs.some((s) => s.type === 'italic'), false, 'Wildcard asterisks must not open italic spans');
+
+  // Stripped glued footnotes while keeping base values
+  assert.ok(cleaned.includes('€ 19,05.'));
+  assert.ok(cleaned.includes('115,2 km.'));
+  assert.ok(cleaned.includes('5×5 km,') || cleaned.includes('5×5 km'));
+  assert.ok(!cleaned.includes('km20') && !cleaned.includes('km44'));
+  assert.ok(cleaned.includes('8–18u.'));
+  assert.ok(cleaned.includes('{wsi},'));
+  assert.ok(cleaned.includes('{INSTANCE_ID},'));
+  assert.ok(cleaned.includes('Instance ID,') && !cleaned.includes('Instance ID37'));
+  assert.ok(cleaned.includes('@odata.nextLink,') && !cleaned.includes('nextLink47'));
+  assert.ok(cleaned.includes('/Paspoort_aanvragen.') && !cleaned.includes('Paspoort_aanvragen162'));
+  assert.ok(cleaned.includes('BE/DE.') && !cleaned.includes('BE/DE251'));
+  assert.ok(cleaned.includes('BE en DE.') && !cleaned.includes('BE en DE31'));
+  assert.ok(cleaned.includes('OCO-3.'));
+  assert.ok(cleaned.includes('rewet_he.'));
+  assert.ok(cleaned.includes('icoscp_core)'));
+  assert.ok(cleaned.includes('productpagina’s') || cleaned.includes("productpagina's"));
+  assert.ok(cleaned.includes('API’s') || cleaned.includes("API's"));
+  assert.ok(cleaned.includes('https://service.pdok.nl/cbs/wijkenbuurten/2025/wfs/v1_0 '));
+  assert.ok(!cleaned.includes('v1_054'));
+
+  // Codefragment fenced as CSV block
+  assert.ok(cleaned.includes('```csv\nCBS_code;Gemeente;Tarief\nGM0358;Aalsmeer;€ 4,95'));
+});
+
+
 

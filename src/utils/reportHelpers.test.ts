@@ -692,4 +692,149 @@ test('computeTableColumnWidths gives 5-column Dutch compound tables generous wid
   assert.ok(col0Pct >= 18, `Expected Maatregel column >= 18% to fit Dutch compound words, got ${col0Pct}%`);
 });
 
+import { parseInlineBulletBlock, renderProseParagraphHtml } from './reportHelpers';
+
+test('computeTableColumnWidths distributes 7-col and 9-col wide tables cleanly without negative widths or crushed prose/URL columns', () => {
+  const nineColWidths = computeTableColumnWidths(
+    [
+      'CBS-code',
+      'Gemeente',
+      'Provincie',
+      'Cat. A',
+      'Cat. B',
+      'Uitvoerder / vorm',
+      'Tarief 2026 (inwoner)',
+      'Belangrijkste kenmerken & nuances 2026',
+      'Primaire bron-URL',
+    ],
+    [
+      [
+        'GM0358',
+        'Aalsmeer',
+        'Noord-Holland',
+        'JA',
+        'NEE',
+        'AMP Groep',
+        '€ 4,95 per document',
+        'Paspoort, ID-kaart, zaken- en 2e paspoort; excl. Waddeneilanden en spoed.',
+        'https://www.aalsmeer.nl/identiteitskaart-aanvragen',
+      ],
+      [
+        'GM0482',
+        'Alblasserdam',
+        'Zuid-Holland',
+        'JA',
+        'NEE',
+        'AMP Groep',
+        '€ 4,95 per document',
+        'Werkdagen 8–22u, za 8:30–17u; excl. spoed, vermissing, visum, adresonderzoek.',
+        'https://www.alblasserdam.nl/Inwoners/Alle_onderwerpen/Paspoort_en_ID_kaart/Bezorgen_paspoort_of_identiteitskaart',
+      ],
+      [
+        'GM1911',
+        'Hollands Kroon',
+        'Noord-Holland',
+        'JA',
+        'JA',
+        'AMP Groep + eigen ambtenaren/avondlocaties',
+        'Geen bezorgtoeslag vermeld',
+        'A + B: aanvraag aan huis/werk voor alle inwoners + avondlocaties (Hippolytushoef, Lutjewinkel, Wieringerwerf) + standaard AMP-bezorging.',
+        'https://www.hollandskroon.nl/direct-regelen/paspoort-rijbewijs-id-en-uittreksels/paspoort-of-id-kaart/paspoort-aanvragen-of-verlengen/',
+      ],
+    ],
+  );
+
+  assert.equal(nineColWidths.length, 9);
+  const nums9 = nineColWidths.map((w) => parseFloat(w));
+  const sum9 = nums9.reduce((a, b) => a + b, 0);
+  assert.ok(Math.abs(sum9 - 100) < 0.3, `Expected 9-col sum ~100, got ${sum9}`);
+  assert.ok(nums9[0] >= 7.5, `Expected CBS-code column >= 7.5% for single-line GM0358, got ${nums9[0]}%`);
+  assert.ok(nums9[3] >= 4.5 && nums9[4] >= 4.5, `Expected JA/NEE flag columns >= 4.5%, got ${nums9[3]}%, ${nums9[4]}%`);
+  for (let i = 0; i < nums9.length; i++) {
+    assert.ok(nums9[i] >= 4.5, `Col ${i} too narrow (${nums9[i]}%): ${nineColWidths.join(', ')}`);
+  }
+  assert.ok(nums9[7] >= 20, `Expected Belangrijkste kenmerken column >= 20%, got ${nums9[7]}%`);
+  assert.ok(nums9[8] >= 11.5, `Expected Primaire bron-URL column >= 11.5%, got ${nums9[8]}%`);
+
+  const sevenColWidths = computeTableColumnWidths(
+    [
+      'Bron & Beheerder',
+      'Type meting / data',
+      'Dekking Steenwijkerland (GM1708)',
+      'Latentie & Update',
+      'CORS-status (browser)',
+      'Auth & Rate Limit',
+      'Geverifieerd Endpoint / Toegang',
+    ],
+    [
+      [
+        '**PDOK BRK Bestuurlijke Gebieden** (Kadaster)',
+        'Gemeentegrens GM1708 (GeoJSON CRS84)',
+        '100% exact (GM1708, definitief 2026)',
+        'Jaarlijks',
+        '**Direct mogelijk** (OGC API CORS actief)',
+        'Geen auth; open (CC BY 4.0); fair use',
+        'https://api.pdok.nl/kadaster/brk-bestuurlijke-gebieden/ogc/v1/collections/gemeentegebied/items?identificatie=GM1708&f=json',
+      ],
+      [
+        '**KNMI EDR API v1** (KNMI Data Platform)',
+        '10-min wind (dd, ff), temp (t10), zonnestraling (qg)',
+        'Regionaal direct rondom: Marknesse (11,5 km), Hoogeveen (36,3 km)',
+        '**Realtime** (enkele min na 10-min interval)',
+        '**Geblokkeerd (Proxy verplicht)**: CORS staat uitsluitend *.knmi.nl toe',
+        'Gratis geregistreerde EDR-key; 200 req/s',
+        'https://api.dataplatform.knmi.nl/edr/v1/collections/10-minute-in-situ-meteorological-observations/locations/{wsi}',
+      ],
+    ],
+  );
+
+  assert.equal(sevenColWidths.length, 7);
+  const nums7 = sevenColWidths.map((w) => parseFloat(w));
+  const sum7 = nums7.reduce((a, b) => a + b, 0);
+  assert.ok(Math.abs(sum7 - 100) < 0.3, `Expected 7-col sum ~100, got ${sum7}`);
+  for (let i = 0; i < nums7.length; i++) {
+    assert.ok(nums7[i] >= 8, `7-col Col ${i} too narrow (${nums7[i]}%): ${sevenColWidths.join(', ')}`);
+  }
+});
+
+test('parseInlineBulletBlock, renderProseParagraphHtml, and generateStandaloneWebHtml render nested inline bullet trees and wide-table class cleanly', () => {
+  const bulletParagraph = [
+    '- **Meetstations, Veenfluxtorens & Windvectoren:**',
+    '  - Drie markertypen voor ICOS, NOBV en KNMI.',
+    '  - Klikken op een station opent twee grafieken.',
+    '- **Methodologie & Leeswijzer**',
+  ].join('\n');
+
+  const parsedTree = parseInlineBulletBlock(bulletParagraph);
+  assert.ok(parsedTree && parsedTree.length === 2);
+  assert.equal(parsedTree[0].children.length, 2);
+
+  const htmlBlock = renderProseParagraphHtml(bulletParagraph);
+  assert.ok(htmlBlock.includes('<ul class="os-inline-bullets">'));
+  assert.ok(htmlBlock.includes('<ul class="os-subbullets">'));
+  assert.ok(htmlBlock.includes('<strong>Meetstations, Veenfluxtorens &amp; Windvectoren:</strong>'));
+
+  const report = normalizeReportData({
+    cover: { title: 'Wide Table & Inline Bullets' },
+    items: [
+      {
+        number: '1',
+        title: 'Architectuur',
+        proseParagraphs: [bulletParagraph, '[[OS_TABLE_0]]'],
+        tables: [
+          {
+            caption: '7-koloms overzicht',
+            headers: ['A', 'B', 'C', 'D', 'E', 'F', 'G'],
+            rows: [['1', '2', '3', '4', '5', '6', '7']],
+          },
+        ],
+      },
+    ],
+  });
+  const standalone = generateStandaloneWebHtml(report);
+  assert.ok(standalone.includes('os-tufte-table os-tufte-table-wide'));
+  assert.ok(standalone.includes('os-inline-bullets'));
+});
+
+
 

@@ -362,5 +362,155 @@ test('end-to-end Hittestress en Verkoeling Steenwijkerland renders Deel sections
   );
 });
 
+test('end-to-end Realtime CO2-Kaartarchitectuur Steenwijkerland keeps Masterprompt bullets inline, preserves RD coords & SCD40/41/CRS84/proj4, and strips 120+ Docs footnotes', () => {
+  const fixturePath = path.resolve(
+    process.cwd(),
+    'public/assets/aistudio/Realtime_CO_-Kaartarchitectuur_Steenwijkerland_b5f33bbf.md',
+  );
+  const rawMd = fs.readFileSync(fixturePath, 'utf8');
+  const report = parseMarkdownLocally(rawMd);
+  const integrity = verifyReportIntegrity(rawMd, report);
+
+  assert.equal(
+    report.cover.title,
+    'Technisch Onderzoeksrapport & Data-architectuur voor Realtime CO₂-kaart Steenwijkerland',
+  );
+  assert.deepEqual(
+    report.items.map((i) => i.number),
+    ['2', '3', '4', '5'],
+  );
+  assert.ok(report.introduction.paragraphs.some((p) => p.includes('SCD40')));
+
+  // Sections 4 (including 4.3) & 5 must keep bullets inline instead of dumping them into an Onderbouwing list
+  const sec4 = report.items.find((i) => i.number === '4');
+  const sec5 = report.items.find((i) => i.number === '5');
+  assert.ok(sec4 && sec5);
+  assert.equal(sec4.analysisBullets.length, 0);
+  assert.equal(sec5.analysisBullets.length, 0);
+  assert.ok(sec4.proseParagraphs.some((p) => p.includes('4.3 Wetenschappelijke')));
+  assert.ok(sec4.proseParagraphs.some((p) => p.includes('Concentratie (ppm) versus Emissie')));
+
+  const techIdx = sec5.proseParagraphs.findIndex((p) => p.includes('1. TECH STACK & DEPENDENCIES'));
+  const bulletAfterTech = sec5.proseParagraphs.findIndex(
+    (p, idx) => idx > techIdx && p.includes('React + TypeScript + Tailwind CSS'),
+  );
+  assert.ok(techIdx >= 0 && bulletAfterTech === techIdx + 1, 'Expected TECH STACK bullets immediately after heading');
+
+  // Verify RD coordinates, tech codes, and wildcards preserved; Docs escapes & glued footnotes cleaned
+  const serialized = JSON.stringify(report);
+  for (const intact of [
+    'RD 204435, 533608',
+    'RD 201734, 528296',
+    'RD 193343, 521646',
+    'RD 193770, 526746',
+    'RD 194624, 537202',
+    '185649, 517040',
+    'SCD40',
+    'SCD41',
+    'CRS84',
+    'proj4',
+    '*.knmi.nl',
+    'Access-Control-Allow-Origin: *',
+    'icoscp_core',
+    'OCO-3',
+    'Instance ID',
+    '@odata.nextLink',
+    'NL10818)',
+  ]) {
+    assert.ok(serialized.includes(intact), `Missing intact domain token: ${intact}`);
+  }
+
+  for (const leaked of [
+    '\\=',
+    '\\~',
+    '\\*',
+    'km20',
+    'km44',
+    '{wsi}63',
+    '{INSTANCE_ID}37',
+    'Instance ID37',
+    'nextLink47',
+    'OCO-334',
+    'rewet_he3',
+    'icoscp_core117',
+    'v1_054',
+    'API’s2',
+    "API's2",
+  ]) {
+    assert.ok(!serialized.includes(leaked), `Found leaked artifact token: ${leaked}`);
+  }
+
+  // 7-col comparison table in Section 2 intact
+  const sec2 = report.items.find((i) => i.number === '2');
+  assert.ok(sec2 && sec2.tables.length === 1);
+  assert.equal(sec2.tables[0].headers.length, 7);
+  assert.equal(sec2.tables[0].rows.length, 12);
+
+  // Zero missing numbers
+  assert.equal(
+    integrity.missingNumbers.length,
+    0,
+    `Missing numbers in Realtime CO2 integrity check: ${JSON.stringify(integrity.missingNumbers)}`,
+  );
+});
+
+test('end-to-end Decentrale Reisdocumenten 2026 preserves 9-col 62-row table, fences Codefragment CSV, and strips 265+ Docs footnotes cleanly', () => {
+  const fixturePath = path.resolve(
+    process.cwd(),
+    'public/assets/aistudio/Decentrale_en_Thuisbezorgde_Reisdocumenten_2026_b20a94f4.md',
+  );
+  const rawMd = fs.readFileSync(fixturePath, 'utf8');
+  const report = parseMarkdownLocally(rawMd);
+  const integrity = verifyReportIntegrity(rawMd, report);
+
+  assert.deepEqual(
+    report.items.map((i) => i.number),
+    ['1', '2', '3', '4', '5', '6'],
+  );
+
+  // Section 5 has the 9-col 62-row overview table and fenced CSV code block
+  const sec5 = report.items.find((i) => i.number === '5');
+  assert.ok(sec5);
+  assert.equal(sec5.tables.length, 1);
+  assert.equal(sec5.tables[0].headers.length, 9);
+  assert.equal(sec5.tables[0].rows.length, 62);
+
+  const csvFence = sec5.proseParagraphs.find((p) => p.startsWith('```csv'));
+  assert.ok(csvFence, 'Expected fenced CSV block in Section 5');
+  assert.ok(csvFence.includes('CBS_code;Gemeente;Provincie;Cat_A_Thuisbezorging'));
+  assert.ok(csvFence.includes('GM0358;Aalsmeer;Noord-Holland;JA;NEE;AMP Groep'));
+  assert.ok(csvFence.includes('https://www.aalsmeer.nl/identiteitskaart-aanvragen'));
+  assert.ok(!csvFence.includes('https\\://') && !csvFence.includes('CBS\\_code'));
+
+  const serialized = JSON.stringify(report);
+  for (const leaked of [
+    '€ 19,0531',
+    '€ 19,00104',
+    '8–18u155',
+    'pagina’s58',
+    'productpagina’s63',
+    'Cat. B \\=',
+    '\\~',
+    'Paspoort_aanvragen162',
+    'BE/DE251',
+    'BE en DE31',
+  ]) {
+    assert.ok(!serialized.includes(leaked), `Found leaked token in Decentrale report: ${leaked}`);
+  }
+  assert.ok(serialized.includes('€ 19,05'));
+  assert.ok(serialized.includes('€ 19,00'));
+  assert.ok(serialized.includes('8–18u'));
+  assert.ok(serialized.includes('/Paspoort_aanvragen.'));
+  assert.ok(serialized.includes('BE/DE.'));
+  assert.ok(serialized.includes('BE en DE.'));
+
+  assert.equal(
+    integrity.missingNumbers.length,
+    0,
+    `Missing numbers in Decentrale integrity check: ${JSON.stringify(integrity.missingNumbers)}`,
+  );
+});
+
+
 
 

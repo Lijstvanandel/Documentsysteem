@@ -76,6 +76,61 @@ function stripFencedCodeDelimitersHtml(rawBlock: string): string {
   return lines.join('\n');
 }
 
+export interface InlineBulletNode {
+  indent: number;
+  lines: string[];
+  children: InlineBulletNode[];
+}
+
+export function parseInlineBulletBlock(paragraph: string): InlineBulletNode[] | null {
+  const trimmed = paragraph.trim();
+  if (!trimmed || /^(?:```|~~~)/.test(trimmed)) return null;
+  const rawLines = paragraph.split('\n');
+  if (!/^\s*[-*•]\s+/.test(rawLines[0] ?? '')) return null;
+
+  const roots: InlineBulletNode[] = [];
+  const stack: InlineBulletNode[] = [];
+
+  for (const rawLine of rawLines) {
+    if (!rawLine.trim()) continue;
+    const bulletMatch = rawLine.match(/^(\s*)[-*•]\s+(.+)$/);
+    if (bulletMatch) {
+      const indent = bulletMatch[1].replace(/\t/g, '  ').length;
+      const node: InlineBulletNode = {
+        indent,
+        lines: [bulletMatch[2].trim()],
+        children: [],
+      };
+      while (stack.length > 0 && stack[stack.length - 1].indent >= indent) {
+        stack.pop();
+      }
+      if (stack.length === 0) {
+        roots.push(node);
+      } else {
+        stack[stack.length - 1].children.push(node);
+      }
+      stack.push(node);
+    } else if (stack.length > 0) {
+      stack[stack.length - 1].lines.push(rawLine.trim());
+    } else if (roots.length > 0) {
+      roots[roots.length - 1].lines.push(rawLine.trim());
+    }
+  }
+
+  return roots.length > 0 ? roots : null;
+}
+
+function renderInlineBulletNodesHtml(nodes: InlineBulletNode[], isNested = false): string {
+  const cls = isNested ? ' class="os-subbullets"' : ' class="os-inline-bullets"';
+  return `<ul${cls}>${nodes
+    .map((node) => {
+      const linesHtml = node.lines.map((l) => renderFormattedHtml(l)).join('<br />');
+      const childHtml = node.children.length > 0 ? renderInlineBulletNodesHtml(node.children, true) : '';
+      return `<li>${linesHtml}${childHtml}</li>`;
+    })
+    .join('')}</ul>`;
+}
+
 export function renderProseParagraphHtml(paragraph: string): string {
   const trimmed = paragraph.trim();
   if (!trimmed) return '';
@@ -98,6 +153,11 @@ export function renderProseParagraphHtml(paragraph: string): string {
     /^data:image\/[a-z0-9.+-]+;base64,/i.test(trimmed)
   ) {
     return '';
+  }
+
+  const inlineBullets = parseInlineBulletBlock(paragraph);
+  if (inlineBullets) {
+    return renderInlineBulletNodesHtml(inlineBullets);
   }
 
   const boldHeadingMatch = trimmed.match(/^\*\*([^*]{2,140})\*\*$/);
@@ -961,7 +1021,7 @@ export function hasConclusionContent(report: ReportData): boolean {
 }
 
 export function hasLongUnbrokenToken(text: string): boolean {
-  return /https?:\/\/\S+|[^\s]{23,}/i.test(text);
+  return /https?:\/\/\S+|[^\s]{16,}|[A-Za-z0-9]+_[A-Za-z0-9_]+/i.test(text);
 }
 
 export function buildTableOfContents(
@@ -1001,8 +1061,15 @@ export function buildTableOfContents(
   return entries;
 }
 
+function stripMarkdownFormattingForMeasure(text: string): string {
+  return text
+    .replace(/\*\*/g, '')
+    .replace(/(^|\s)[*_](?=\S)|(?<=\S)[*_](?=\s|$|[.,;:!?])/g, '$1')
+    .trim();
+}
+
 function getLongestWordLength(text: string): number {
-  const withoutUrls = text.replace(/https?:\/\/\S+/gi, '');
+  const withoutUrls = stripMarkdownFormattingForMeasure(text).replace(/https?:\/\/\S+/gi, '');
   const words = withoutUrls.split(/[\s/\-–—]+/).filter(Boolean);
   let maxLen = 0;
   for (const w of words) {
@@ -1013,9 +1080,9 @@ function getLongestWordLength(text: string): number {
 }
 
 /**
- * Computes balanced proportional column widths (summing to 100%) so fixed-layout
- * print tables fit 172mm cleanly, never collide multi-word headers or crush
- * adjacent words into single letters, and still wrap long PDOK/API URLs cleanly.
+ * Computes balanced proportional column widths (summing to 100%) using iterative
+ * water-filling so fixed-layout print tables fit 172mm cleanly, short code/flag columns
+ * stay compact on 7–9 column tables, and rich description columns never collapse.
  */
 export function computeTableColumnWidths(headers: string[], rows: string[][]): string[] {
   const colCount = Math.max(headers.length, rows[0]?.length ?? 0);
@@ -1026,12 +1093,12 @@ export function computeTableColumnWidths(headers: string[], rows: string[][]): s
   const floors: number[] = [];
 
   for (let c = 0; c < colCount; c++) {
-    const header = (headers[c] ?? '').trim();
-    const cellValues = rows.map((r) => (r[c] ?? '').trim());
+    const header = stripMarkdownFormattingForMeasure(headers[c] ?? '');
+    const cellValues = rows.map((r) => stripMarkdownFormattingForMeasure(r[c] ?? ''));
     const effectiveLengths = [
       Math.max(header.length, 4),
       ...cellValues.map((v) => {
-        if (/https?:\/\//i.test(v)) return Math.min(48, Math.max(24, v.length * 0.65));
+        if (/https?:\/\//i.test(v)) return Math.min(44, Math.max(20, v.length * 0.55));
         return v.length;
       }),
     ].sort((a, b) => a - b);
@@ -1046,50 +1113,129 @@ export function computeTableColumnWidths(headers: string[], rows: string[][]): s
     const allNumericOrShort =
       cellValues.every((v) => !v || (isNumericCell(v) && v.length <= 16)) &&
       header.length <= 18;
+    const isUrlCol = cellValues.some((v) => /https?:\/\//i.test(v));
+    const isCompactCodeOrFlag =
+      !allNumericOrShort &&
+      !isUrlCol &&
+      colCount >= 6 &&
+      p80 <= 10 &&
+      maxDataWord <= 10 &&
+      header.length <= 14;
+    const isTinyFlagCol =
+      isCompactCodeOrFlag && p80 <= 4 && maxDataWord <= 4 && maxHeaderWord <= 5;
 
-    const maxColFloor = colCount >= 4 ? Math.min(24, Math.floor(100 / colCount) + 4) : Math.floor(92 / colCount);
-    const minPct = Math.min(
-      maxColFloor,
-      Math.max(
-        allNumericOrShort ? (header.length >= 10 ? 10 : 9) : 13,
-        Math.round(Math.max(maxHeaderWord * 1.15, maxDataWord * 0.90)),
-      ),
-    );
+    const maxColFloor =
+      colCount >= 6
+        ? Math.min(18, Math.floor(86 / colCount) + 4)
+        : colCount >= 4
+          ? Math.min(24, Math.floor(100 / colCount) + 4)
+          : Math.floor(92 / colCount);
+
+    let minPct: number;
+    if (colCount <= 5) {
+      minPct = Math.min(
+        maxColFloor,
+        Math.max(
+          allNumericOrShort ? (header.length >= 10 ? 10 : 9) : 13,
+          Math.round(Math.max(maxHeaderWord * 1.15, maxDataWord * 0.90)),
+        ),
+      );
+    } else {
+      const baseFloor = isTinyFlagCol
+        ? 4.6
+        : isCompactCodeOrFlag
+          ? Math.max(7.8, maxDataWord * 1.28)
+          : allNumericOrShort
+            ? 6.5
+            : isUrlCol
+              ? 11.5
+              : 9;
+      const wordFloor =
+        isCompactCodeOrFlag && !isTinyFlagCol
+          ? Math.max(maxHeaderWord * 0.95, maxDataWord * 1.28)
+          : Math.max(
+              maxHeaderWord * (colCount >= 8 ? 0.78 : 0.92),
+              maxDataWord * (colCount >= 8 ? 0.65 : 0.78),
+            );
+      minPct = Math.min(maxColFloor, Math.max(baseFloor, Math.round(wordFloor * 10) / 10));
+    }
     floors.push(minPct);
 
-    const rawWeight = allNumericOrShort
-      ? Math.max(minPct, Math.min(22, Math.max(p80 + 4, header.length * 0.95)))
-      : Math.max(minPct, Math.min(76, Math.round(p80 * 0.55 + maxDataWord * 0.9 + 4)));
+    let rawWeight: number;
+    if (allNumericOrShort) {
+      rawWeight = Math.max(minPct, Math.min(colCount >= 6 ? 16 : 22, Math.max(p80 + 3.5, header.length * 0.9)));
+    } else if (isTinyFlagCol) {
+      rawWeight = Math.max(minPct, Math.min(7.5, Math.max(p80 + 1.2, header.length * 0.65)));
+    } else if (isCompactCodeOrFlag) {
+      rawWeight = Math.max(minPct, Math.min(11, Math.max(p80 + 2.5, header.length * 0.9)));
+    } else if (isUrlCol) {
+      rawWeight = Math.max(minPct, Math.min(colCount >= 8 ? 19 : 24, Math.round(p80 * 0.45 + 5)));
+    } else {
+      rawWeight = Math.max(minPct, Math.min(76, Math.round(p80 * 0.58 + maxDataWord * 0.82 + 4)));
+    }
     weights.push(rawWeight);
   }
 
-  const total = weights.reduce((acc, w) => acc + w, 0) || colCount;
-  const pcts = weights.map((w, idx) =>
-    Math.max(floors[idx], Math.round((w / total) * 1000) / 10),
-  );
+  // Cap total floors at 88% so iterative water-filling always has positive slack
+  const floorSum = floors.reduce((acc, f) => acc + f, 0);
+  if (floorSum > 88) {
+    const scale = 88 / floorSum;
+    for (let c = 0; c < colCount; c++) {
+      floors[c] = Math.max(4.5, Math.round(floors[c] * scale * 10) / 10);
+      if (weights[c] < floors[c]) weights[c] = floors[c];
+    }
+  }
 
-  // Rebalance excess above 100% proportionally from columns above their floor
-  let sum = pcts.reduce((acc, p) => acc + p, 0);
-  if (Math.abs(sum - 100) > 0.05) {
-    const adjustableIndices = pcts
-      .map((p, idx) => ({ idx, slack: Math.max(0, p - floors[idx]) }))
-      .filter((x) => (sum > 100 ? x.slack > 0.2 : true));
-    const totalSlack = adjustableIndices.reduce((acc, x) => acc + (sum > 100 ? x.slack : pcts[x.idx]), 0);
-    if (totalSlack > 0) {
-      const diff = sum - 100;
-      for (const x of adjustableIndices) {
-        const share = (sum > 100 ? x.slack : pcts[x.idx]) / totalSlack;
-        pcts[x.idx] = Math.round((pcts[x.idx] - diff * share) * 10) / 10;
+  // Iterative water-filling distribution
+  const pcts = new Array<number>(colCount).fill(0);
+  const locked = new Array<boolean>(colCount).fill(false);
+  let remainingBudget = 100;
+
+  while (true) {
+    let unlockedWeight = 0;
+    let unlockedCount = 0;
+    for (let c = 0; c < colCount; c++) {
+      if (!locked[c]) {
+        unlockedWeight += weights[c];
+        unlockedCount++;
       }
-      sum = pcts.reduce((acc, p) => acc + p, 0);
     }
-    if (Math.abs(sum - 100) > 0.05) {
-      let widestIdx = 0;
-      for (let idx = 1; idx < pcts.length; idx++) {
-        if (pcts[idx] > pcts[widestIdx]) widestIdx = idx;
+    if (unlockedCount === 0) break;
+    if (unlockedWeight <= 0) {
+      const equalShare = remainingBudget / unlockedCount;
+      for (let c = 0; c < colCount; c++) {
+        if (!locked[c]) pcts[c] = Math.max(floors[c], equalShare);
       }
-      pcts[widestIdx] = Math.round((pcts[widestIdx] + (100 - sum)) * 10) / 10;
+      break;
     }
+
+    let newlyLocked = false;
+    for (let c = 0; c < colCount; c++) {
+      if (locked[c]) continue;
+      const share = (weights[c] / unlockedWeight) * remainingBudget;
+      if (share < floors[c]) {
+        pcts[c] = floors[c];
+        locked[c] = true;
+        remainingBudget -= floors[c];
+        newlyLocked = true;
+      } else {
+        pcts[c] = share;
+      }
+    }
+    if (!newlyLocked) break;
+  }
+
+  for (let c = 0; c < colCount; c++) {
+    pcts[c] = Math.max(floors[c], Math.round(pcts[c] * 10) / 10);
+  }
+
+  const sum = pcts.reduce((acc, p) => acc + p, 0);
+  if (Math.abs(sum - 100) > 0.01) {
+    let widestIdx = 0;
+    for (let c = 1; c < colCount; c++) {
+      if (pcts[c] > pcts[widestIdx]) widestIdx = c;
+    }
+    pcts[widestIdx] = Math.max(floors[widestIdx], Math.round((pcts[widestIdx] + (100 - sum)) * 10) / 10);
   }
 
   return pcts.map((p) => `${p}%`);
@@ -1097,6 +1243,7 @@ export function computeTableColumnWidths(headers: string[], rows: string[][]): s
 
 function renderHtmlTable(table: ReportTable): string {
   const colWidths = computeTableColumnWidths(table.headers, table.rows);
+  const isWideTable = table.headers.length >= 7;
   const colgroupHtml =
     colWidths.length > 0
       ? `<colgroup>${colWidths.map((w) => `<col style="width: ${w};" />`).join('')}</colgroup>`
@@ -1108,7 +1255,7 @@ function renderHtmlTable(table: ReportTable): string {
   );
   return `<figure class="os-table-wrap">
       ${table.caption ? `<figcaption class="os-table-title">${renderFormattedHtml(table.caption)}</figcaption>` : ''}
-      <table class="os-tufte-table">
+      <table class="os-tufte-table${isWideTable ? ' os-tufte-table-wide' : ''}">
         ${colgroupHtml}
         <thead>
           <tr>${table.headers
@@ -1544,6 +1691,10 @@ export function generateStandaloneWebHtml(report: ReportData): string {
     .os-bar-fill { height: 100%; background: linear-gradient(90deg, var(--os-green), var(--os-gold)); }
     .os-consensus-context { margin: 0.5rem 0 0; font-size: 0.85rem; color: var(--os-muted); }
     .os-bullets { padding-left: 1.25rem; display: grid; gap: 0.65rem; max-width: 66ch; }
+    .os-inline-bullets { padding-left: 1.35rem; margin: 0.65rem 0 0.85rem; display: grid; gap: 0.45rem; overflow-wrap: break-word; }
+    .os-inline-bullets li::marker { color: var(--os-gold); }
+    .os-subbullets { padding-left: 1.15rem; margin: 0.35rem 0 0.25rem; display: grid; gap: 0.3rem; list-style-type: circle; }
+    .os-subbullets li::marker { color: var(--os-muted); }
     .os-table-wrap { margin: 1.75rem 0; overflow-x: auto; }
     .os-table-title { font-family: 'Plus Jakarta Sans', sans-serif; font-size: 0.92rem; font-weight: 700; color: var(--os-green); margin-bottom: 0.5rem; }
     .os-tufte-table {
@@ -1555,6 +1706,9 @@ export function generateStandaloneWebHtml(report: ReportData): string {
       overflow-wrap: break-word;
       word-break: normal;
     }
+    .os-tufte-table.os-tufte-table-wide { font-size: 0.75rem; line-height: 1.32; }
+    .os-tufte-table.os-tufte-table-wide thead th { padding: 0.4rem 0.35rem; }
+    .os-tufte-table.os-tufte-table-wide td { padding: 0.38rem 0.35rem; }
     .os-tufte-table thead th {
       text-align: left;
       padding: 0.6rem 0.75rem;

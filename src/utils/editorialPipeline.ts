@@ -139,8 +139,23 @@ const KNOWN_TECH_ALPHANUMERIC_STEMS = new Set([
   'wms',
   'wmts',
   'wfs',
+  'edr',
+  'ogc',
+  'stac',
+  'scd',
+  'crs',
+  'proj',
+  'oco',
+  'sds',
+  'sen',
+  'esp',
+  'cvdr',
+  'lv',
+  'gm',
+  'nl',
   'esri',
   'v',
+  'l',
   'k',
   'd',
   'g',
@@ -149,6 +164,7 @@ const KNOWN_TECH_ALPHANUMERIC_STEMS = new Set([
   'f',
   'q',
   's',
+  't',
 ]);
 
 const SAFE_SHORT_DUTCH_WORDS_WITH_FOOTNOTE = new Set([
@@ -212,9 +228,11 @@ function resolveAndStripReferenceImages(input: string): string {
 }
 
 const CODE_LANG_LINE_REGEX =
-  /^(?:\*\*)?(JavaScript|TypeScript|JSON|GeoJSON|SQL|Python|HTML|CSS|Bash|Shell|YAML|XML)(?:\*\*)?\s*$/i;
+  /^(?:\*\*)?(JavaScript|TypeScript|JSON|GeoJSON|SQL|Python|HTML|CSS|Bash|Shell|YAML|XML|CSV|TSV|Codefragment)(?:\*\*)?\s*$/i;
+const CSV_SEMICOLON_ROW_REGEX = /^[^;\n]{1,120}(?:;[^;\n]*){2,}$/;
+const CSV_COMMA_HEADER_REGEX = /^[A-Za-z_][A-Za-z0-9_.-]*(?:,[A-Za-z_][A-Za-z0-9_.-]*){2,}$/;
 const CODE_START_HINT_REGEX =
-  /^(?:\{|\[|\/\/|\/\*|const\s+|let\s+|var\s+|function\s+|async\s+|import\s+|export\s+|class\s+|CREATE\s+|SELECT\s+|"[^"]+"\s*:|<[a-zA-Z!])/;
+  /^(?:\{|\[|\/\/|\/\*|const\s+|let\s+|var\s+|function\s+|async\s+|import\s+|export\s+|class\s+|CREATE\s+|SELECT\s+|"[^"]+"\s*:|<[a-zA-Z!]|[^;\n]{1,60}(?:;[^;\n]*){2,})/;
 
 function unescapeDocsCodeLine(rawLine: string): string {
   const withoutTrailingPad = rawLine.replace(/[ \t]+$/, '');
@@ -285,10 +303,20 @@ function wrapUnfencedDocsCodeBlocks(input: string): string {
       }
       if (nextIdx < lines.length) {
         const peekClean = unescapeDocsCodeLine(lines[nextIdx]).trim();
-        if (CODE_START_HINT_REGEX.test(peekClean)) {
-          const rawLang = langMatch[1].toLowerCase();
-          const fenceLang = rawLang === 'geojson' ? 'json' : rawLang;
+        const rawLang = langMatch[1].toLowerCase();
+        const isCsvHint = CSV_SEMICOLON_ROW_REGEX.test(peekClean) || CSV_COMMA_HEADER_REGEX.test(peekClean);
+        if (CODE_START_HINT_REGEX.test(peekClean) || (rawLang === 'codefragment' && isCsvHint)) {
+          const fenceLang =
+            rawLang === 'geojson'
+              ? 'json'
+              : rawLang === 'codefragment'
+                ? isCsvHint
+                  ? 'csv'
+                  : 'text'
+                : rawLang;
           const isJsonLike = fenceLang === 'json';
+          const isCsvLike = fenceLang === 'csv';
+          const csvDelim = peekClean.includes(';') ? ';' : ',';
           const codeLines: string[] = [];
           let depth = 0;
           let j = nextIdx;
@@ -319,7 +347,9 @@ function wrapUnfencedDocsCodeBlocks(input: string): string {
               if (/^#{1,6}\s+\S/.test(lookClean) || CODE_LANG_LINE_REGEX.test(lookClean)) {
                 break;
               }
-              if (depth <= 0) {
+              if (isCsvLike) {
+                if (!lookClean.includes(csvDelim)) break;
+              } else if (depth <= 0) {
                 const looksLikeContinuation = isJsonLike
                   ? /^(?:\{|\[|\]|\}|"[^"]+"\s*:)/.test(lookClean)
                   : /^(?:\/\/|\/\*|const\s+|let\s+|var\s+|function\s+|async\s+|import\s+|export\s+|class\s+|if\s*\(|for\s*\(|while\s*\(|return\b|[A-Za-z_$][\w$]*\.[A-Za-z_$]|\)|\}|\])/.test(
@@ -335,6 +365,9 @@ function wrapUnfencedDocsCodeBlocks(input: string): string {
             }
 
             const cleanedCodeLine = unescapeDocsCodeLine(candidateRaw);
+            if (isCsvLike && !cleanedCodeLine.includes(csvDelim)) {
+              break;
+            }
             codeLines.push(cleanedCodeLine);
             depth = updateCodeBraceDepth(cleanedCodeLine, depth);
             j++;
@@ -363,23 +396,29 @@ function wrapUnfencedDocsCodeBlocks(input: string): string {
 }
 
 function unwrapGoogleDocsMarkdownLinks(line: string): string {
-  // 1. Unwrap Docs URL links like `[https\://example.org/a](https://example.org/a)` keeping the clean URL in parens
+  // 1. Unwrap Docs URL links like `[https\://example.org/a](https://example.org/a)` keeping the clean URL
   let out = line.replace(
     /(?<!!)\[https?(?:\\?:)\/\/[^\]\n]+\]\((https?:\/\/[^)\s]+)\)/gi,
     '$1',
   );
   // 2. Unwrap titled Markdown links `[Label](https://url)` outside images -> `Label (https://url)`
   out = out.replace(/(?<!!)\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g, (_m, rawLabel: string, url: string) => {
-    const cleanLabel = rawLabel.replace(/\\([.\\&()!+_\[\]:\-/|*])/g, '$1').trim();
+    const cleanLabel = rawLabel.replace(/\\([.\\&()!+_\[\]:\-/|*~=])/g, '$1').trim();
     if (!cleanLabel) return url;
     if (cleanLabel === url || cleanLabel.includes(url)) return cleanLabel;
     return `${cleanLabel} (${url})`;
   });
+  // 3. Unescape bare Google Docs escaped URLs (`https\://www\.example\.nl/...\_id`) so mapOutsideUrls protects them intact
+  out = out.replace(/https?(?:\\?:)\/\/[^\s<>)"\]]+/gi, (rawUrl) =>
+    rawUrl.replace(/\\([.\\&()!+_\[\]:\-/#*=<>{}|?`~$])/g, '$1'),
+  );
   return out;
 }
 
 function unescapeGoogleDocsPunctuation(segment: string, isPipeTableLine = false): string {
-  let s = segment.replace(/\\([.\\&()!+_\[\]:\-/#<>])/g, '$1');
+  let s = segment
+    .replace(/\\([.\\&()!+_\[\]:\-/#<>~=])/g, '$1')
+    .replace(/\\\*/g, '*');
   if (!isPipeTableLine) {
     s = s.replace(/\\\|/g, '|');
   }
@@ -405,19 +444,19 @@ function stripGoogleDocsPlainFootnoteDigits(
 
   let s = segment;
 
-  // Existing punctuation-glued footnote chips + Unicode superscripts
+  // Existing punctuation-glued footnote chips (including closing braces `{wsi}63`) + Unicode superscripts
   s = s
     .replace(
       /([^\d\s]|(?:19|20)\d{2})\.([1-9]\d{0,2}(?:\s*,\s*[1-9]\d{0,2})*)(?=\s*$|\s+[A-ZÀ-ÖØ-Þ"”’)]|[A-ZÀ-ÖØ-Þ"”’)])/g,
       (m, pre: string, nums: string) => (areValidBibList(nums) ? `${pre}.` : m),
     )
-    .replace(/([!?…”")\]])([1-9]\d{0,2}(?:\s*,\s*[1-9]\d{0,2})*)(?=\s|$|[.,;:])/g, (m, pre: string, nums: string) =>
+    .replace(/([!?…”")\]\}])([1-9]\d{0,2}(?:\s*,\s*[1-9]\d{0,2})*)(?=\s|$|[.,;:])/g, (m, pre: string, nums: string) =>
       areValidBibList(nums) ? pre : m,
     )
-    .replace(/([.!?…”")\]])\s+([1-9]\d{0,2})(?=\s*$)/g, (m, pre: string, num: string) =>
+    .replace(/([.!?…”")\]\}])\s+([1-9]\d{0,2})(?=\s*$)/g, (m, pre: string, num: string) =>
       isValidBibNum(num) ? pre : m,
     )
-    .replace(/([.,;:!?…”")\]])\s*[¹²³⁴⁵⁶⁷⁸⁹⁰]+(?:\s*[,;\-–]\s*[¹²³⁴⁵⁶⁷⁸⁹⁰]+)*/g, '$1')
+    .replace(/([.,;:!?…”")\]\}])\s*[¹²³⁴⁵⁶⁷⁸⁹⁰]+(?:\s*[,;\-–]\s*[¹²³⁴⁵⁶⁷⁸⁹⁰]+)*/g, '$1')
     .replace(/(?<=\S)[¹⁴⁵⁶⁷⁸⁹⁰]+(?:\s*[,;\-–]\s*[¹⁴⁵⁶⁷⁸⁹⁰]+)*(?=\s|$|[.,;:!?)”"])/g, '')
     .replace(/\s+[¹²³⁴⁵⁶⁷⁸⁹⁰]+(?:\s*[,;\-–]\s*[¹²³⁴⁵⁶⁷⁸⁹⁰]+)*(?=\s*$)/g, '');
 
@@ -426,14 +465,14 @@ function stripGoogleDocsPlainFootnoteDigits(
     .replace(/([a-zA-ZÀ-ÿ)"”’][*_]{1,2})([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/g, (m, pre: string, num: string) =>
       isValidBibNum(num) ? pre : m,
     )
-    .replace(/((?:19\d{2}|20[0-4]\d)[*_]{1,2})([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/g, (m, pre: string, num: string) =>
+    .replace(/((?:19\d{2}|20[0-3]\d)[*_]{1,2})([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/g, (m, pre: string, num: string) =>
       isValidBibNum(num) ? pre : m,
     )
     .replace(/(\*\*(?:€\s*)?\d[\d.,]*\*\*)([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/g, (m, pre: string, num: string) =>
       isValidBibNum(num) ? pre : m,
     );
 
-  // Temperature (°C), 65+/75+, Dutch/common web domains, Percentage, Euro thousand-grouped amount, Natura 2000
+  // Temperature (°C), 65+/75+, Dutch/common web domains, Percentage, Euro thousand-grouped and 2-decimal amounts, units, Natura 2000
   s = s
     .replace(/(°C)([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/g, (m, deg: string, num: string) =>
       isValidBibNum(num) ? deg : m,
@@ -444,37 +483,69 @@ function stripGoogleDocsPlainFootnoteDigits(
     .replace(/(\.(?:nl|com|org|net|eu|de|be))([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/gi, (m, tld: string, num: string) =>
       isValidBibNum(num) ? tld : m,
     )
+    .replace(/(€\s*\d{1,3}(?:\.\d{3})*,\d{2})([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/g, (m, euro: string, num: string) =>
+      isValidBibNum(num) ? euro : m,
+    )
     .replace(/(€\s*\d{1,3}(?:\.\d{3})+)([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/g, (m, euro: string, num: string) =>
       isValidBibNum(num) ? euro : m,
     )
     .replace(/(\d+(?:[.,]\d+)?%)([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/g, (m, pct: string, num: string) =>
       isValidBibNum(num) ? pct : m,
     )
+    .replace(
+      /(\b\d[\d.,×x–-]*\s*(?:km|cm|mm|m))([4-9]|[1-9]\d{1,2})(?=[.,;:!?)\]\s"”’]|$)/gi,
+      (m, unit: string, num: string) => (hasNumberedBib && isValidBibNum(num) ? unit : m),
+    )
+    .replace(
+      /(\b\d+(?:[–-]\d+)?u)([1-9]\d{1,2})(?=[.,;:!?)\]\s"”’]|$)/gi,
+      (m, timeUnit: string, num: string) => (hasNumberedBib && isValidBibNum(num) ? timeUnit : m),
+    )
     .replace(/\b(Natura\s+2000)([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/gi, (m, nat: string, num: string) =>
       isValidBibNum(num) ? nat : m,
+    )
+    .replace(/\b([A-Z]{2,5}-[1-9])([1-9]\d)(?=[.,;:!?)\]\s"”’]|$)/g, (m, code: string, num: string) =>
+      hasNumberedBib && isValidBibNum(num) ? code : m,
     );
 
-  // Malformed 5-7 digit years produced when Docs glues footnote numbers onto a year (`20311`, `203041`, `2026193`)
+  // Malformed 5-7 digit years produced when Docs glues footnote numbers onto a calendar year (1950–2035),
+  // while strictly protecting Rijksdriehoek (RD) coordinates and coordinate arrays.
   s = s.replace(
-    /(?<!(?:nr\.?|nummer|zaak|kenmerk|code|id|kvk|iban|tel)\s*)\b((?:19\d{2}|20[0-4]\d))([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/gi,
-    (m, year: string, num: string) => {
+    /(?<!(?:nr\.?|nummer|zaak|kenmerk|code|id|kvk|iban|tel|rd)\s*)\b((?:19[5-9]\d|20[0-2]\d|203[0-5]))([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/gi,
+    (m, year: string, num: string, offset: number, fullStr: string) => {
       if (!hasNumberedBib && Number(num) > 45) return m;
+      const before = fullStr.slice(Math.max(0, offset - 24), offset);
+      const after = fullStr.slice(offset + m.length, offset + m.length + 18);
+      if (/^\s*,\s*\d{5,6}/.test(after) || /(?:\bRD\b|\[)\s*(?:\d{5,6}\s*,\s*)*$/i.test(before)) {
+        return m;
+      }
       return isValidBibNum(num) ? year : m;
     },
   );
 
-  // Words (including CamelCase/PascalCase like GetCapabilities26) ending directly in footnote digits
+  // Snake_case technical/slug identifiers glued with footnote digits (e.g. `rewet_he3.`, `icoscp_core117)`, `Paspoort_aanvragen162.`)
   s = s.replace(
-    /\b([a-zà-öø-ÿ]{2,}|[A-Z]{3,5}|[A-Z][a-zà-öø-ÿ]+(?:[A-Z][a-zà-öø-ÿ]+)+|[A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ]{2,}(?:-[A-ZÀ-ÖØ-Þa-zà-öø-ÿ]{2,})*)([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/g,
-    (m, stem: string, num: string) => {
+    /\b([A-Za-zÀ-ÖØ-öø-ÿ]{2,}(?:_[a-zà-öø-ÿ]{2,})+)([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/g,
+    (m, ident: string, num: string) => (isValidBibNum(num) ? ident : m),
+  );
+
+  // Words (incl. 's plurals like `pagina's63`, `API's2`, CamelCase/lowerCamelCase like `GetCapabilities26`/`nextLink47`, and `ID`/`BE`/`DE`) ending directly in footnote digits
+  s = s.replace(
+    /\b([a-zà-öø-ÿ]{2,}(?:-[a-zà-öø-ÿ]{2,})*(?:['’]s)?|[a-zà-öø-ÿ]+(?:[A-Z][a-zà-öø-ÿ]+)+(?:['’]s)?|[A-Z]{2,5}['’]s|[A-Z]{3,5}|ID|DE|BE|EU|VS|VK|[A-Z][a-zà-öø-ÿ]+(?:[A-Z][a-zà-öø-ÿ]+)+(?:['’]s)?|[A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ]{2,}(?:-[A-ZÀ-ÖØ-Þa-zà-öø-ÿ]{2,})*(?:['’]s)?|[a-z]+-[A-Z]{2,5}['’]s)([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/g,
+    (m, stem: string, num: string, offset: number, fullStr: string) => {
       if (!isValidBibNum(num)) return m;
-      const lowerStem = stem.toLowerCase();
-      if (KNOWN_TECH_ALPHANUMERIC_STEMS.has(lowerStem)) return m;
-      if (/^(?:base|sha|utf|crc|ipv|http|html|css|win)$/i.test(stem)) return m;
-      if (stem.length === 2) {
-        return hasNumberedBib && SAFE_SHORT_DUTCH_WORDS_WITH_FOOTNOTE.has(lowerStem) ? stem : m;
+      const hasPluralS = /['’]s$/i.test(stem);
+      const bareStem = hasPluralS ? stem.slice(0, -2) : stem;
+      const lowerBare = bareStem.toLowerCase();
+      if (!hasPluralS && KNOWN_TECH_ALPHANUMERIC_STEMS.has(lowerBare)) return m;
+      if (!hasPluralS && /^(?:base|sha|utf|crc|ipv|http|html|css|win)$/i.test(bareStem)) return m;
+      if (!hasPluralS && /^(?:ID|DE|BE|EU|VS|VK)$/.test(stem)) {
+        const prevChar = offset > 0 ? fullStr[offset - 1] : '';
+        return hasNumberedBib && (offset === 0 || /[\s/(\[]/.test(prevChar)) ? stem : m;
       }
-      if (/^[A-Z]+$/.test(stem)) {
+      if (!hasPluralS && stem.length === 2) {
+        return hasNumberedBib && SAFE_SHORT_DUTCH_WORDS_WITH_FOOTNOTE.has(lowerBare) ? stem : m;
+      }
+      if (!hasPluralS && /^[A-Z]+$/.test(stem)) {
         return hasNumberedBib ? stem : m;
       }
       return stem;
@@ -545,10 +616,20 @@ export function cleanDeepResearchArtifacts(rawMarkdown: string): string {
         return '';
       }
 
-      // Unwrap Google Docs Markdown links before URL preservation so clean URLs stay intact
+      // Unwrap Google Docs Markdown links & bare escaped URLs before URL preservation so clean URLs stay intact
       out = unwrapGoogleDocsMarkdownLinks(out);
+      if (hasNumberedBib && !insideBibSection) {
+        const maxUrlBib = maxBibNumber > 0 ? Math.max(maxBibNumber, 15) : 99;
+        out = out.replace(/(https?:\/\/[^\s<>)"\]]+)/gi, (urlStr) =>
+          urlStr.replace(
+            /(\{[A-Za-z0-9_]+\}|=json|\.(?:png|jpe?g|svg|pdf|html?|xml|json|csv|zip)|\/api\/|\/Things|\/rewet_he|\/v1_0|(?:^|[\/-])(?:19[5-9]\d|20[0-2]\d|203[0-5]))([1-9]\d{0,2})([.,;:!?]?)$/i,
+            (m, stem: string, num: string, punct: string) =>
+              Number(num) <= maxUrlBib ? `${stem}${punct}` : m,
+          ),
+        );
+      }
 
-      const cleanCheckHeading = out.trim().replace(/\\([.\\&()!+_\[\]:\-/#<>])/g, '$1');
+      const cleanCheckHeading = out.trim().replace(/\\([.\\&()!+_\[\]:\-/#<>~=])/g, '$1');
       if (BIB_HEADING_REGEX.test(cleanCheckHeading)) {
         insideBibSection = true;
       } else if (insideBibSection && /^#{1,3}\s+\S/.test(cleanCheckHeading) && !BIB_HEADING_REGEX.test(cleanCheckHeading)) {
@@ -1101,7 +1182,7 @@ export function parseInlineFormattingSegments(input: string): InlineFormatSegmen
     urlRanges.some((range) => start < range.end && end > range.start);
 
   const tokenRegex =
-    /\*\*([^\s*](?:(?!(?:\*\*))[^\n])*?[^\s*]|[^\s*])\*\*|(?<![\p{L}\p{N}*])\*([^\s*](?:[^*\n]*?[^\s*])?)\*(?![\p{L}\p{N}*])/gu;
+    /\*\*([^\s*](?:(?!(?:\*\*))[^\n])*?[^\s*]|[^\s*])\*\*|(?<![\p{L}\p{N}*])\*([^\s*.)](?:[^*\n]*?[^\s*])?)\*(?![\p{L}\p{N}*])/gu;
 
   const segments: InlineFormatSegment[] = [];
   let cursor = 0;

@@ -11,6 +11,8 @@ import {
   hasIntroductionContent,
   hasLongUnbrokenToken,
   isNumericCell,
+  parseInlineBulletBlock,
+  type InlineBulletNode,
 } from '../utils/reportHelpers';
 
 interface A4PreviewProps {
@@ -49,6 +51,51 @@ function stripFencedCodeDelimiters(rawBlock: string): string {
     lines.pop();
   }
   return lines.join('\n');
+}
+
+function InlineBulletTree({
+  nodes,
+  measureClass = '',
+  nested = false,
+}: {
+  nodes: InlineBulletNode[];
+  measureClass?: string;
+  nested?: boolean;
+}) {
+  return (
+    <ul
+      className={
+        nested
+          ? 'list-[circle] pl-4 mt-1.5 space-y-1 text-[11.5px] leading-[1.52] text-slate-700 marker:text-slate-500'
+          : `list-disc pl-5 space-y-1.5 dossier-prose marker:text-[#EAB308] ${measureClass}`
+      }
+    >
+      {nodes.map((node, idx) => {
+        const isShortLeaf = node.children.length === 0 && node.lines.join(' ').length < 220;
+        return (
+          <li key={idx} className={isShortLeaf ? 'avoid-break' : ''}>
+            {node.lines.map((line, lIdx) => (
+              <span
+                key={lIdx}
+                className={
+                  hasLongUnbrokenToken(line)
+                    ? 'block [overflow-wrap:anywhere]'
+                    : lIdx > 0
+                      ? 'block mt-0.5'
+                      : 'inline'
+                }
+              >
+                <InlineFormattedText text={line} />
+              </span>
+            ))}
+            {node.children.length > 0 && (
+              <InlineBulletTree nodes={node.children} nested={true} />
+            )}
+          </li>
+        );
+      })}
+    </ul>
+  );
 }
 
 function ProseParagraphList({
@@ -113,6 +160,17 @@ function ProseParagraphList({
           /^data:image\/[a-z0-9.+-]+;base64,/i.test(trimmed)
         ) {
           return null;
+        }
+
+        const inlineBullets = parseInlineBulletBlock(paragraph);
+        if (inlineBullets) {
+          return (
+            <InlineBulletTree
+              key={idx}
+              nodes={inlineBullets}
+              measureClass={measureClass}
+            />
+          );
         }
 
         const boldHeadingMatch = trimmed.match(/^\*\*([^*]{2,140})\*\*$/);
@@ -191,6 +249,7 @@ function BulletList({
 
 function ReportTableFigure({ table }: { table: ReportTable }) {
   const colWidths = computeTableColumnWidths(table.headers, table.rows);
+  const isWideCols = table.headers.length >= 7;
   const isDenseCols = table.headers.length >= 5;
   const colNumericFlags = table.headers.map(
     (_header, hIdx) =>
@@ -206,7 +265,9 @@ function ReportTableFigure({ table }: { table: ReportTable }) {
           <InlineFormattedText text={table.caption} />
         </figcaption>
       )}
-      <table className={`tufte-table ${isDenseCols ? 'tufte-table-dense' : ''}`}>
+      <table
+        className={`tufte-table ${isWideCols ? 'tufte-table-wide' : isDenseCols ? 'tufte-table-dense' : ''}`}
+      >
         {colWidths.length > 0 && (
           <colgroup>
             {colWidths.map((width, cIdx) => (

@@ -154,6 +154,19 @@
   padding: 1.5mm 1.5mm;
 }
 
+.tufte-table.tufte-table-wide {
+  font-size: 7pt;
+  line-height: 1.3;
+}
+
+.tufte-table.tufte-table-wide thead th {
+  padding: 1.2mm 1.1mm;
+}
+
+.tufte-table.tufte-table-wide td {
+  padding: 1.1mm 1.1mm;
+}
+
 .tufte-table td.break-url {
   overflow-wrap: anywhere;
   word-break: break-word;
