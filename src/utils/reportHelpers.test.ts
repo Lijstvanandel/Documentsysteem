@@ -305,4 +305,99 @@ test('groupItemsIntoSheets bundles stub parent section with its first child sect
   assert.equal(grouped.sheets[1].items[1].item.number, '2.1');
 });
 
+test('normalizeReportData rejects bare footnote APA numbers, drops Kolom & axis tick rows, cleans (z.d.), and deduplicates tables across sections', () => {
+  const report = normalizeReportData({
+    items: [
+      {
+        number: '3',
+        title: 'Concurrentiescan',
+        proseParagraphs: ['Vergelijking met andere partijen (Q001).'],
+        marginNotes: [
+          { kind: 'apa', text: 'Kiesraad. (z.d.).' },
+          { kind: 'begrip', text: 'Merkrecht: Benelux-merkregistratie (F002) (z.d.)' },
+        ],
+        tables: [
+          {
+            caption: 'Lege tabel',
+            headers: ['Kolom', 'Kolom 2'],
+            rows: [['Waarde', '']],
+          },
+          {
+            caption: 'Verkiezingsuitslag Steenwijkerland 2026',
+            headers: ['Partij', 'Stemmen'],
+            rows: [
+              ['BGL', '4.777'],
+              ['OS', '409'],
+              ['0', '1.000', '2.000', '3.000', '4.000', '5.000 stemmen'],
+            ],
+            unitAndSource: 'Eigen analyse op basis van (z.d.)',
+          },
+          {
+            caption: 'Dwingende ontwerpcriteria (snippet)',
+            headers: ['Criterium', 'Eis'],
+            rows: [
+              ['Contrast', 'WCAG AA'],
+              ['Schaal', '16px'],
+            ],
+          },
+        ],
+        evidenceQuotes: [
+          { quote: 'Dit is slechts een gewone rapportzin met een voetnootnummer.', apaCitation: '4' },
+          { quote: 'Nog een rapportzin met dubbele voetnootcijfers als bron.', apaCitation: '23, 4' },
+          {
+            quote: 'De kiezers in kleine kernen vragen om directe en herkenbare lokale taal.',
+            apaCitation: 'Kiesraad. (2026). Verkiezingsevaluatie Steenwijkerland.',
+          },
+        ],
+      },
+      {
+        number: '5',
+        title: 'Naamrichtingen Ontwikkeling',
+        proseParagraphs: [
+          'Dit hoofdstuk opent de vier voorgestelde naamrichtingen voor Onafhankelijk Steenwijkerland en licht toe hoe de toetsing op merkonderscheid, kiezersherkenning en juridische houdbaarheid in de komende subsecties wordt uitgewerkt.',
+        ],
+      },
+      {
+        number: '5.1',
+        title: 'Richting A',
+        proseParagraphs: ['Uitgebreide toelichting van richting A. '.repeat(12)],
+        tables: [
+          {
+            caption: 'Dwingende ontwerpcriteria volledig',
+            headers: ['Criterium', 'Eis'],
+            rows: [
+              ['Contrast', 'WCAG AA'],
+              ['Schaal', '16px'],
+              ['Bestand', 'SVG'],
+            ],
+          },
+        ],
+      },
+    ],
+    bibliography: Array.from({ length: 105 }, (_, i) => `Bron ${i + 1} (2026).`),
+  });
 
+  // Margin notes stripped of (z.d.) and (F002)
+  assert.equal(report.items[0].marginNotes[0].text, 'Kiesraad.');
+  assert.equal(report.items[0].marginNotes[1].text, 'Merkrecht: Benelux-merkregistratie');
+
+  // Evidence quotes: bare footnote "4" and "23, 4" dropped; real 2026 quote kept
+  assert.equal(report.items[0].evidenceQuotes.length, 1);
+  assert.ok(report.items[0].evidenceQuotes[0].apaCitation.includes('Kiesraad. (2026)'));
+
+  // Tables: Kolom stub dropped; chart X-axis tick row dropped; unitAndSource "(z.d.)" cleaned; duplicate snippet in 3 replaced by richer copy in 5.1
+  assert.equal(report.items[0].tables.length, 1);
+  assert.equal(report.items[0].tables[0].rows.length, 2);
+  assert.equal(report.items[0].tables[0].unitAndSource, 'Eigen analyse');
+  assert.equal(report.items[2].tables.length, 1);
+  assert.equal(report.items[2].tables[0].rows.length, 3);
+
+  // Near-empty chapter opener "5" (around 225–300 chars) directly preceding "5.1" bundles with "5.1"
+  const sheets = groupItemsIntoSheets(report.items, true);
+  assert.equal(sheets.sheets.length, 2);
+  assert.deepEqual(sheets.itemToSheetOffset, [0, 1, 1]);
+
+  // Standalone HTML bibliography uses wider left padding for 3-digit numbers
+  const html = generateStandaloneWebHtml(report);
+  assert.ok(html.includes('padding-left: 2.5rem'));
+});

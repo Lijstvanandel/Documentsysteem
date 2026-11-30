@@ -81,14 +81,25 @@ function normalizeBullets(value: unknown): AnalysisBullet[] {
     .filter((entry): entry is AnalysisBullet => entry !== null);
 }
 
+function stripLeakedCitationArtifacts(input: string): string {
+  return input
+    .replace(/\s*\((?:[FQ]\d{2,4}(?:\s*[,;\-–]\s*[FQ]\d{2,4})*)\)/g, '')
+    .replace(/\s*\[(?:[FQ]\d{2,4}(?:\s*[,;\-–]\s*[FQ]\d{2,4})*)\]/g, '')
+    .replace(/\s*\(\s*z\.?\s*d\.?\s*\)/gi, '')
+    .replace(/\s+([.,;:!?])/g, '$1')
+    .replace(/(?<!\.)\.\.(?!\.)/g, '.')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
 function normalizeMarginNotes(value: unknown): MarginNote[] {
   if (!Array.isArray(value)) return [];
   return value
     .map((note): MarginNote | null => {
       if (!note || typeof note !== 'object') return null;
       const obj = note as Record<string, unknown>;
-      const text = asString(obj.text).trim();
-      if (!text) return null;
+      const text = stripLeakedCitationArtifacts(asString(obj.text));
+      if (!text || text.length < 4) return null;
       const rawKind = asString(obj.kind);
       const kind: MarginNote['kind'] =
         rawKind === 'quote' || rawKind === 'apa' || rawKind === 'begrip' ? rawKind : 'apa';
@@ -99,14 +110,76 @@ function normalizeMarginNotes(value: unknown): MarginNote[] {
       if (kind === 'quote' && wordCount < 4) {
         return null;
       }
+      if (kind === 'apa') {
+        const alphaCount = (text.match(/[a-zA-ZÀ-ÿ]/g) ?? []).length;
+        if (alphaCount < 4 || /^(?:z\.?\s*d\.?|onbekend|eigen\s+analyse)\.?$/i.test(text)) {
+          return null;
+        }
+      }
       return { kind, text };
     })
     .filter((entry): entry is MarginNote => entry !== null)
     .slice(0, 2);
 }
 
+function isChartAxisTickRow(row: string[]): boolean {
+  const nonEmpty = row.map((c) => c.trim()).filter(Boolean);
+  if (nonEmpty.length < 3) return false;
+
+  const tickValues: number[] = [];
+  for (let idx = 0; idx < nonEmpty.length; idx++) {
+    const cell = nonEmpty[idx];
+    const tickMatch = cell.match(
+      /^(\d{1,3}(?:\.\d{3})*(?:,\d+)?)(?:\s*(?:stemmen|procent|%|zetels|punten))?$/i,
+    );
+    if (tickMatch) {
+      const numeric = Number(tickMatch[1].replace(/\./g, '').replace(',', '.'));
+      if (!Number.isFinite(numeric)) return false;
+      tickValues.push(numeric);
+      continue;
+    }
+    if (
+      idx === nonEmpty.length - 1 &&
+      /^(?:stemmen|procent|%|zetels|punten|aantal)$/i.test(cell)
+    ) {
+      continue;
+    }
+    return false;
+  }
+
+  if (tickValues.length < 3) return false;
+  for (let i = 1; i < tickValues.length; i++) {
+    if (tickValues[i] <= tickValues[i - 1]) return false;
+  }
+  const firstVal = tickValues[0];
+  const step = tickValues[1] - firstVal;
+  return firstVal === 0 || (step >= 5 && tickValues.every((v) => v % 5 === 0));
+}
+
+function cleanUnitAndSource(raw: string): string | undefined {
+  let cleaned = stripLeakedCitationArtifacts(raw);
+  if (!cleaned) return undefined;
+  cleaned = cleaned
+    .replace(/\s+op\s+basis\s+van\s*$/i, '')
+    .replace(/\bop\s+basis\s+van\s*(?=[.,]|$)/gi, '')
+    .replace(/^(?:bron|eenheid)\s*:\s*(?:z\.?\s*d\.?|onbekend|diverse\s+bronnen)\.?$/i, '')
+    .replace(/^(?:z\.?\s*d\.?|onbekend)\.?$/i, '')
+    .replace(/\s+([.,;:])/g, '$1')
+    .trim();
+  if (!cleaned || /^(?:bron|eenheid)\s*:?\s*$/i.test(cleaned)) {
+    return undefined;
+  }
+  return cleaned;
+}
+
 function isUiNoiseTable(caption: string, headers: string[], rows: string[][]): boolean {
   if (rows.length === 0) return true;
+  if (
+    headers.length > 0 &&
+    headers.every((h) => !h.trim() || /^(?:kolom|column)(?:\s*\d+)?$/i.test(h.trim()))
+  ) {
+    return true;
+  }
   const totalCells = rows.reduce((sum, row) => sum + row.length, 0);
   if (totalCells === 0) return true;
   const nonEmptyCells = rows.reduce(
@@ -157,10 +230,10 @@ function normalizeTables(value: unknown): ReportTable[] {
             .map((row) =>
               row.map((cell) => (typeof cell === 'string' ? cell.trim() : String(cell ?? '').trim())),
             )
-            .filter((row) => row.some((cell) => cell.length > 0))
+            .filter((row) => row.some((cell) => cell.length > 0) && !isChartAxisTickRow(row))
         : [];
       const caption = asString(obj.caption).trim();
-      const unitAndSource = asString(obj.unitAndSource).trim() || undefined;
+      const unitAndSource = cleanUnitAndSource(asString(obj.unitAndSource));
       if (headers.length === 0 && rows.length === 0) return null;
       if (isUiNoiseTable(caption, headers, rows)) return null;
       return { caption, headers, rows, unitAndSource };
@@ -212,22 +285,32 @@ function normalizeEvidenceQuotes(value: unknown): EvidenceQuote[] {
     .map((q): EvidenceQuote | null => {
       if (!q || typeof q !== 'object') return null;
       const obj = q as Record<string, unknown>;
-      const quote = asString(obj.quote).trim();
-      const apaCitation = asString(obj.apaCitation).trim();
+      const quote = stripLeakedCitationArtifacts(asString(obj.quote));
+      const apaCitation = stripLeakedCitationArtifacts(asString(obj.apaCitation));
       if (!quote && !apaCitation) return null;
 
       const quoteWords = quote.split(/\s+/).filter(Boolean).length;
       const hasValidYear = /\b(?:18|19|20)\d{2}\b/.test(apaCitation);
+      const isPureFootnoteRef = /^\s*(?:\[\d+\]|\d+)(?:\s*[,;\-–.]\s*(?:\[\d+\]|\d+))*\s*$/.test(
+        apaCitation,
+      );
+      const apaAlphaChars = (apaCitation.match(/[a-zA-ZÀ-ÿ]/g) ?? []).length;
+      const hasUrl = /https?:\/\//i.test(apaCitation);
+      const isMissingSubstantiveSource =
+        !apaCitation ||
+        apaCitation.length < 4 ||
+        isPureFootnoteRef ||
+        (!hasUrl && apaAlphaChars < 4);
       const isSyntheticUndated =
         /\bz\.?\s*d\.?\b/i.test(apaCitation) ||
-        /\b(?:onbekende?\s+bron|auteur\s+onbekend|diverse\s+bronnen|deep\s+research)\b/i.test(
+        /\b(?:onbekende?\s+bron|auteur\s+onbekend|diverse\s+bronnen|deep\s+research|niet\s+gespecificeerd|eigen\s+analyse)\b/i.test(
           apaCitation,
         );
       const isSelfCitation =
         /\bsammy\s+van\s+andel\b|\bonafhankelijksteenwijkerland\.nl\b/i.test(apaCitation) ||
         (/\bonafhankelijk\s+steenwijkerland\b/i.test(apaCitation) && !hasValidYear);
 
-      if (isSyntheticUndated || isSelfCitation) {
+      if (isMissingSubstantiveSource || isSyntheticUndated || isSelfCitation) {
         return null;
       }
       if (quote && quoteWords < 6 && !hasValidYear) {
@@ -296,10 +379,17 @@ function isMultiplierNotRatioContext(context: string): boolean {
   return false;
 }
 
-export function isStubParentSection(item: ReportItem): boolean {
+function isDirectChildNumber(parentNumber: string, childNumber: string): boolean {
+  const cleanParent = parentNumber.trim().replace(/\.$/, '');
+  const cleanChild = childNumber.trim().replace(/\.$/, '');
+  return Boolean(cleanParent && cleanChild.startsWith(`${cleanParent}.`));
+}
+
+export function isStubParentSection(item: ReportItem, nextItem?: ReportItem): boolean {
   const totalProseChars = item.proseParagraphs.join(' ').trim().length;
+  const threshold = nextItem && isDirectChildNumber(item.number, nextItem.number) ? 450 : 240;
   return (
-    totalProseChars < 240 &&
+    totalProseChars < threshold &&
     item.tables.length === 0 &&
     item.analysisBullets.length === 0 &&
     item.evidenceQuotes.length === 0 &&
@@ -307,6 +397,96 @@ export function isStubParentSection(item: ReportItem): boolean {
     !(item.showConsensusMeter && item.consensusPercentage !== null) &&
     !item.concreteAction
   );
+}
+
+function deduplicateTablesAcrossSections(items: ReportItem[]): void {
+  interface KeptTableRef {
+    sectionIdx: number;
+    tableIdx: number;
+    hdrSig: string;
+    rowsSig: string;
+    rowSet: Set<string>;
+    rowCount: number;
+  }
+
+  const kept: KeptTableRef[] = [];
+  const dropped = new Set<string>();
+
+  for (let sIdx = 0; sIdx < items.length; sIdx++) {
+    const tables = items[sIdx].tables;
+    for (let tIdx = 0; tIdx < tables.length; tIdx++) {
+      const tbl = tables[tIdx];
+      const hdrSig = tableSignature(tbl.headers);
+      const rowSigs = tbl.rows.map(rowSignature);
+      const rowsSig = rowSigs.join('\n');
+      const rowSet = new Set(rowSigs);
+      if (rowSigs.length === 0) continue;
+
+      let matchedRefIdx = -1;
+      for (let k = 0; k < kept.length; k++) {
+        const ref = kept[k];
+        if (dropped.has(`${ref.sectionIdx}:${ref.tableIdx}`)) continue;
+
+        if (ref.rowsSig === rowsSig) {
+          matchedRefIdx = k;
+          break;
+        }
+        if (hdrSig && ref.hdrSig === hdrSig) {
+          let shared = 0;
+          for (const r of rowSet) {
+            if (ref.rowSet.has(r)) shared++;
+          }
+          const minRows = Math.min(ref.rowSet.size, rowSet.size);
+          if (minRows > 0 && shared / minRows >= 0.7) {
+            matchedRefIdx = k;
+            break;
+          }
+        }
+      }
+
+      if (matchedRefIdx === -1) {
+        kept.push({
+          sectionIdx: sIdx,
+          tableIdx: tIdx,
+          hdrSig,
+          rowsSig,
+          rowSet,
+          rowCount: tbl.rows.length,
+        });
+        continue;
+      }
+
+      const existing = kept[matchedRefIdx];
+      const existingTbl = items[existing.sectionIdx].tables[existing.tableIdx];
+      if (tbl.rows.length > existing.rowCount) {
+        if (!tbl.unitAndSource && existingTbl.unitAndSource) {
+          tbl.unitAndSource = existingTbl.unitAndSource;
+        }
+        dropped.add(`${existing.sectionIdx}:${existing.tableIdx}`);
+        kept[matchedRefIdx] = {
+          sectionIdx: sIdx,
+          tableIdx: tIdx,
+          hdrSig,
+          rowsSig,
+          rowSet,
+          rowCount: tbl.rows.length,
+        };
+      } else {
+        if (!existingTbl.unitAndSource && tbl.unitAndSource) {
+          existingTbl.unitAndSource = tbl.unitAndSource;
+        }
+        dropped.add(`${sIdx}:${tIdx}`);
+      }
+    }
+  }
+
+  if (dropped.size === 0) return;
+
+  for (let sIdx = 0; sIdx < items.length; sIdx++) {
+    items[sIdx].tables = items[sIdx].tables.filter(
+      (_, tIdx) => !dropped.has(`${sIdx}:${tIdx}`),
+    );
+  }
 }
 
 export function normalizeReportData(
@@ -437,6 +617,9 @@ export function normalizeReportData(
     }
     items.push(item);
   }
+
+  // Deduplicate identical or near-identical infographic tables accidentally emitted across different sections
+  deduplicateTablesAcrossSections(items);
 
   return {
     cover,
@@ -600,7 +783,7 @@ export function groupItemsIntoSheets(
 
   for (let i = 0; i < items.length; i++) {
     const entry = { item: items[i], originalIdx: i };
-    if (isStubParentSection(items[i]) && i < items.length - 1) {
+    if (isStubParentSection(items[i], items[i + 1]) && i < items.length - 1) {
       pendingStubs.push(entry);
       continue;
     }
@@ -1069,7 +1252,7 @@ export function generateStandaloneWebHtml(report: ReportData): string {
     }
     .os-action-box h4 { margin: 0.35rem 0; font-size: 1rem; color: var(--os-green); }
     .os-action-box p { margin: 0; font-size: 0.92rem; color: var(--os-ink); }
-    .os-bib-list { padding-left: 1.35rem; display: grid; gap: 0.6rem; font-size: 0.9rem; max-width: 66ch; }
+    .os-bib-list { padding-left: 2.5rem; display: grid; gap: 0.6rem; font-size: 0.9rem; max-width: 66ch; }
     .os-colofon {
       margin-top: 2.5rem;
       padding-top: 1.25rem;

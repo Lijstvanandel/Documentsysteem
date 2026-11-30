@@ -280,8 +280,8 @@ export function A4Preview({ report, zoom }: A4PreviewProps) {
             >
               <RunningHeader chapterTitle={report.cover.chapterLabel || report.cover.title} />
 
-              <div data-sheet-body className="space-y-4">
-                <div className="border-b border-[#D9E2DD] pb-3">
+              <div data-sheet-body className="space-y-3.5">
+                <div className="border-b border-[#D9E2DD] pb-2.5">
                   <div className="text-xs font-bold tracking-wide text-[#A16207] mb-1">
                     {report.cover.chapterLabel}
                   </div>
@@ -297,11 +297,11 @@ export function A4Preview({ report, zoom }: A4PreviewProps) {
 
                 {/* Prioriteiten-samenvattingsbox (A2 Systeem-1 anker) */}
                 {report.introduction.prioritiesBox.length > 0 && (
-                  <div className="avoid-break bg-[#F2F6F4] border-l-4 border-[#143627] px-5 py-4 space-y-2">
+                  <div className="avoid-break bg-[#F2F6F4] border-l-4 border-[#143627] px-5 py-3 space-y-1.5">
                     <div className="text-[11px] font-bold tracking-wide uppercase text-[#143627]">
                       Kernprioriteiten in dit hoofdstuk
                     </div>
-                    <ul className="list-disc pl-4 space-y-1.5 text-[12.5px] leading-snug text-slate-800 marker:text-[#EAB308]">
+                    <ul className="list-disc pl-4 space-y-1 text-[12.5px] leading-snug text-slate-800 marker:text-[#EAB308]">
                       {report.introduction.prioritiesBox.map((point, idx) => (
                         <li key={idx}>
                           <InlineFormattedText text={point} />
@@ -508,9 +508,12 @@ export function A4Preview({ report, zoom }: A4PreviewProps) {
                 </div>
 
                 {report.bibliography.length > 0 ? (
-                  <ol className="list-decimal pl-5 space-y-2.5 text-[11.5px] leading-[1.55] text-slate-800 [overflow-wrap:anywhere]">
+                  <ol
+                    data-testid="bibliography-list"
+                    className="list-decimal pl-10 space-y-2.5 text-[11.5px] leading-[1.55] text-slate-800 [overflow-wrap:anywhere]"
+                  >
                     {report.bibliography.map((entry, idx) => (
-                      <li key={idx} className="pl-1">
+                      <li key={idx} className="pl-1.5">
                         <InlineFormattedText text={entry} />
                       </li>
                     ))}

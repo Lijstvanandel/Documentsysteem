@@ -60,18 +60,37 @@ export function normalizeTypography(input: string): string {
     output = output.replace(/([a-zA-Z0-9À-ÿ])'([a-zA-Z0-9À-ÿ])/g, '$1’$2');
     output = output.replace(/(^|\s)'([a-zA-ZÀ-ÿ])/g, '$1‘$2');
 
-    // Fix missing space after colon before a word outside URLs (e.g. "Data:Juridisch" -> "Data: Juridisch")
+    // Strip leaked internal Pass-1 reference markers like "(Q005)", "(F006, F007)", "[F001]"
+    output = output
+      .replace(/\s*\((?:[FQ]\d{2,4}(?:\s*[,;\-–]\s*[FQ]\d{2,4})*)\)/g, '')
+      .replace(/\s*\[(?:[FQ]\d{2,4}(?:\s*[,;\-–]\s*[FQ]\d{2,4})*)\]/g, '');
+
+    // Fix missing space after colon or comma before words outside URLs & decimals
     output = output.replace(/([a-zA-ZÀ-ÿ]):([A-ZÀ-ÖØ-Þa-zà-öø-ÿ])/g, '$1: $2');
+    output = output.replace(/([a-zA-ZÀ-ÿ)]),([A-Za-zÀ-ÖØ-Þ][a-zà-öø-ÿ]{2,})/g, '$1, $2');
 
     // Fix unambiguous PDF extraction word-join & bullet-O glitches
     output = output
       .replace(/\bvoldoetjuridisch\b/gi, 'voldoet juridisch')
       .replace(/\bdirectte\b/gi, 'direct te')
       .replace(/\bdeBlesse\b/g, 'De Blesse')
+      .replace(/\boffractienaam\b/gi, 'of fractienaam')
+      .replace(/\bverifieerttekenbevoegdheid\b/gi, 'verifieert tekenbevoegdheid')
+      .replace(/\bnietlouter\b/gi, 'niet louter')
+      .replace(/\bMetingang\b/g, 'Met ingang')
+      .replace(/\bmetingang\b/g, 'met ingang')
+      .replace(/\bnietin\b/gi, 'niet in')
+      .replace(/\bDirectrealiseerbaar\b/g, 'Direct realiseerbaar')
+      .replace(/\bdirectrealiseerbaar\b/g, 'direct realiseerbaar')
+      .replace(/\btotregistratie\b/gi, 'tot registratie')
+      .replace(/\bvierlokale\b/gi, 'vier lokale')
+      .replace(/\bhetBOIP\b/gi, 'het BOIP')
       .replace(/\bOQ([1-4]\s+20\d{2})\b/g, 'Q$1');
 
-    // Collapse accidental double spaces (preserving leading indentation/newlines)
-    output = output.replace(/([^\n ]) {2,}/g, '$1 ');
+    // Clean leftover space before sentence punctuation (after marker removal) & collapse double spaces
+    output = output
+      .replace(/\s+([.,;:!?])/g, '$1')
+      .replace(/([^\n ]) {2,}/g, '$1 ');
 
     return output;
   });
@@ -266,7 +285,13 @@ export function normalizeReportTypography(report: ReportData): ReportData {
       tables: item.tables.map((t) => ({
         ...t,
         caption: normalizeTypography(t.caption),
+        headers: t.headers.map(normalizeTypography),
+        rows: t.rows.map((row) => row.map(normalizeTypography)),
         unitAndSource: t.unitAndSource ? normalizeTypography(t.unitAndSource) : undefined,
+      })),
+      evidenceQuotes: item.evidenceQuotes.map((eq) => ({
+        quote: normalizeTypography(eq.quote),
+        apaCitation: normalizeTypography(eq.apaCitation),
       })),
       concreteAction: item.concreteAction
         ? {

@@ -278,4 +278,15 @@ test('splitMarkdownIntoChunks carries active headings and mergePass1Chunks merge
   assert.equal(merged.conclusionText, 'Slotconclusie.');
 });
 
+test('normalizeTypography strips leaked Pass-1 IDs (Q005)/(F006), repairs comma spacing and OCR word joins without touching decimals or URLs', () => {
+  const input =
+    'De partij won 21,8% (Q005) op grond van de Kieswet),Juridische kaders (F006, F007) en directte toepassing offractienaam Metingang 2026 via https://example.org/a,b.';
+  const out = normalizeTypography(input);
 
+  assert.ok(!out.includes('(Q005)'));
+  assert.ok(!out.includes('(F006'));
+  assert.ok(out.includes('21,8%'));
+  assert.ok(out.includes('Kieswet), Juridische kaders'));
+  assert.ok(out.includes('direct te toepassing of fractienaam Met ingang 2026'));
+  assert.ok(out.includes('https://example.org/a,b'));
+});
