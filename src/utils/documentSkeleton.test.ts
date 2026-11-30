@@ -107,3 +107,110 @@ Bron: CBS StatLine (2025)
   assert.equal(lockedTables[0].unitAndSource, 'Bron: CBS StatLine (2025)');
   assert.ok(computeTableChecksum(lockedTables[0].headers, lockedTables[0].rows).length > 5);
 });
+
+test('extractDocumentSkeleton handles raw Gemini Deep Research dossiers (plain title, intro table, wrapper banner, 1: Standpunt, bottom-row Tabel 1 caption, De Hoofdconclusie)', () => {
+  const raw = `Hoofdstuk 1: Toekomstbestendig Wonen in Steenwijkerland
+
+Methodologisch en Bestuurskundig Kader
+Dit hoofdstuk onderzoekt de woonopgave in Steenwijkerland met harde kerncijfers.
+
+| Kern | Bouwopgave | Aandeel |
+| :--- | :---: | :---: |
+| Steenwijk | 650 | 45% |
+| Vollenhove | 140 | 10% |
+| Tabel 1: Woningbouwopgave per kern | | |
+
+**Systematische Analyse per Standpunt**
+
+1: Betaalbare Starterswoningen in Kleine Kernen
+Consensus: 56.7% (gematigd / verdeeld draagvlak)
+De raad stelde extra middelen beschikbaar.
+
+| Fractie | Zetels |
+| :--- | :---: |
+| BGL | 8 |
+Tabel 2: Raadszetels per fractie
+
+**De Hoofdconclusie van Hoofdstuk 1**
+- **Prioriteit 1:** Bouwen voor eigen jongeren in alle kernen.
+- **Prioriteit 2:** Snellere procedures via bindende locatiekeuze.
+
+## Geciteerd werk
+1. CBS (2025). Woningvoorraad Steenwijkerland. https://cbs.nl/wonen`;
+
+  const skel = extractDocumentSkeleton(raw);
+  assert.equal(skel.cover.chapterLabel, 'Hoofdstuk 1');
+  assert.equal(skel.cover.title, 'Toekomstbestendig Wonen in Steenwijkerland');
+  assert.equal(skel.introLockedTables.length, 1);
+  assert.equal(skel.introLockedTables[0].caption, 'Tabel 1: Woningbouwopgave per kern');
+  assert.equal(skel.introLockedTables[0].rows.length, 2);
+
+  assert.equal(skel.sections.length, 1);
+  assert.equal(skel.sections[0].number, '1');
+  assert.equal(skel.sections[0].title, 'Betaalbare Starterswoningen in Kleine Kernen');
+  assert.equal(skel.sections[0].lockedTables.length, 1);
+  assert.equal(skel.sections[0].lockedTables[0].caption, 'Tabel 2: Raadszetels per fractie');
+
+  assert.ok(skel.conclusionMarkdown.includes('Prioriteit 1'));
+  assert.equal(skel.bibliography.length, 1);
+});
+
+test('extractDocumentSkeleton treats multiple Hoofdstuk N headings as top-level chapters of one handbook', () => {
+  const md = `# Integraal Verkiezingshandboek Steenwijkerland
+
+Inleiding over het volledige handboek.
+
+## Hoofdstuk 1: Wonen en Leefomgeving
+Analyse over woningbouw in alle 32 kernen.
+
+## Hoofdstuk 2: Openbaar Vervoer en Bereikbaarheid
+Analyse over spoor en nachtbus.`;
+
+  const skel = extractDocumentSkeleton(md);
+  assert.equal(skel.cover.title, 'Integraal Verkiezingshandboek Steenwijkerland');
+  assert.equal(skel.sections.length, 2);
+  assert.deepEqual(
+    skel.sections.map((s) => ({ number: s.number, title: s.title })),
+    [
+      { number: '1', title: 'Wonen en Leefomgeving' },
+      { number: '2', title: 'Openbaar Vervoer en Bereikbaarheid' },
+    ],
+  );
+});
+
+test('extractDocumentSkeleton detects bare N. Titel headings while ignoring consecutive numbered list items', () => {
+  const md = `# Technisch Onderzoek Steenwijkerland
+
+## Inleiding
+Korte inleiding over de aanpak.
+
+1. Vliegradar & Ruimtelijke Open Data
+Consensus: 56.7%
+De raad hanteert onderstaande ontwerpstappen:
+
+1. Eerste stap in de query
+2. Tweede stap in de uitvoering
+
+2. Geluidshinder in Kleine Kernen
+Consensus: Onbekend
+Nadere meting nodig.
+
+## De Hoofdconclusie van Hoofdstuk 1
+1. Eerste aanbeveling
+2. Tweede aanbeveling`;
+
+  const skel = extractDocumentSkeleton(md);
+  assert.ok(skel.introductionMarkdown.includes('Korte inleiding'));
+  assert.deepEqual(
+    skel.sections.map((s) => ({ number: s.number, title: s.title })),
+    [
+      { number: '1', title: 'Vliegradar & Ruimtelijke Open Data' },
+      { number: '2', title: 'Geluidshinder in Kleine Kernen' },
+    ],
+  );
+  assert.ok(skel.sections[0].rawMarkdown.includes('1. Eerste stap in de query'));
+  assert.ok(skel.sections[0].rawMarkdown.includes('2. Tweede stap in de uitvoering'));
+  assert.ok(skel.conclusionMarkdown.includes('1. Eerste aanbeveling'));
+});
+
+

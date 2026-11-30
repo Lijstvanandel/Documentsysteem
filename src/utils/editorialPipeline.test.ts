@@ -366,3 +366,62 @@ test('splitMarkdownIntoChunks and stripBibliographyForLlmPass ignore headings in
   assert.ok(chunks.some((c) => c.includes('CREATE TABLE flights (id uuid primary key);')));
 });
 
+import { cleanDeepResearchArtifacts } from './editorialPipeline';
+
+test('cleanDeepResearchArtifacts cleans HTML comments, bullet glyphs, disclaimers, $CO_2$, U+FFFD hyphenation, and superscript chips without altering decimals or code blocks', () => {
+  const raw = [
+    '<!-- Pagina 2 -->',
+    'De uitstoot van $CO_2$ en $NO_x$ in woon\uFFFDen leefomgeving steeg met 4.1% in 2024.1',
+    'This is for informational purposes only. For medical advice or diagnosis, consult a professional.',
+    '1, 2',
+    '● **Pijler 1:** Vergroening van de binnenstad.',
+    '○ Subpunt zonder ruis',
+    '```sql',
+    '<!-- comment inside code stays -->',
+    'SELECT * FROM emissions WHERE co2 > 4.1;',
+    '```',
+  ].join('\n');
+
+  const cleaned = cleanDeepResearchArtifacts(raw);
+  assert.ok(!cleaned.includes('<!-- Pagina 2 -->'));
+  assert.ok(!cleaned.includes('This is for informational purposes only'));
+  assert.ok(!cleaned.includes('\n1, 2\n'));
+  assert.ok(cleaned.includes('CO₂'));
+  assert.ok(cleaned.includes('NOₓ'));
+  assert.ok(cleaned.includes('woon- en leefomgeving'));
+  assert.ok(cleaned.includes('4.1% in 2024.'));
+  assert.ok(!cleaned.includes('2024.1'));
+  assert.ok(cleaned.includes('- **Pijler 1:** Vergroening van de binnenstad.'));
+  assert.ok(cleaned.includes('  - Subpunt zonder ruis'));
+  assert.ok(cleaned.includes('<!-- comment inside code stays -->'));
+});
+
+test('normalizeTypography inserts spaces around glued parentheses without breaking URLs', () => {
+  const out = normalizeTypography(
+    '(IceBear)Jarenlang bleef Baarlingerpolder(Blokzijl) achter bij https://example.org/test(1)a.',
+  );
+  assert.ok(out.includes('(IceBear) Jarenlang'));
+  assert.ok(out.includes('Baarlingerpolder (Blokzijl)'));
+  assert.ok(out.includes('https://example.org/test(1)a'));
+});
+
+test('extractBibliographyFromMarkdown merges dual trailing bibliographies, splits inline numbered citations, and captures unnumbered APA lines', () => {
+  const md = `# Rapport
+## 1. Analyse
+Tekst.
+
+## Geconsolideerde Literatuurlijst
+1. Kadaster (2024). BGT Overzicht. https://kadaster.nl/bgt 2. CBS (2025). Kerncijfers Steenwijkerland. https://cbs.nl/kerncijfers
+
+## Geciteerd werk
+CBS (2025). Kerncijfers Steenwijkerland. https://cbs.nl/kerncijfers
+Gemeente Steenwijkerland (2026). Omgevingsvisie 2040. https://steenwijkerland.nl/visie`;
+
+  const refs = extractBibliographyFromMarkdown(md);
+  assert.equal(refs.length, 3);
+  assert.ok(refs[0].includes('Kadaster (2024)'));
+  assert.ok(refs[1].includes('CBS (2025)'));
+  assert.ok(refs[2].includes('Gemeente Steenwijkerland (2026)'));
+});
+
+

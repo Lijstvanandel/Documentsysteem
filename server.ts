@@ -7,6 +7,7 @@ import { PDFDocument } from 'pdf-lib';
 import {
   AI_CLICHE_BLACKLIST,
   checkBurstiness,
+  cleanDeepResearchArtifacts,
   extractBibliographyFromMarkdown,
   findBlacklistMatches,
   isRateLimitOrServiceError,
@@ -16,6 +17,7 @@ import {
   runWithConcurrency,
   splitMarkdownIntoChunks,
   stripBibliographyForLlmPass,
+  stripHtmlComments,
   verifyReportIntegrity,
   withRetry,
   withTimeout,
@@ -529,11 +531,18 @@ function buildPass2BatchInput(
   });
 }
 
-function splitVerbatimProseAndBullets(rawText: string): {
+const VERBATIM_LABEL_PREFIX_REGEX =
+  /^(?:\*\*|#{2,6}\s*)?(?:onderbouwing(?:\s*\([^)]+\))?|bewijsvoering(?:\s*(?:&|en)\s*(?:apa-?verwijzing|bronvermelding|bronnen))?|bronvermelding)(?:\*\*)?\s*:\s*(.*)$/i;
+
+function splitVerbatimProseAndBullets(
+  rawText: string,
+  stripNumericConsensus = false,
+): {
   proseParagraphs: string[];
   analysisBullets: Array<{ boldLead: string; text: string }>;
 } {
-  const lines = String(rawText || '').replace(/\r\n/g, '\n').split('\n');
+  const cleaned = cleanDeepResearchArtifacts(String(rawText || ''));
+  const lines = cleaned.replace(/\r\n/g, '\n').split('\n');
   const proseParagraphs: string[] = [];
   const analysisBullets: Array<{ boldLead: string; text: string }> = [];
   let paraBuffer: string[] = [];
@@ -567,15 +576,48 @@ function splitVerbatimProseAndBullets(rawText: string): {
       continue;
     }
 
-    if (!trimmed) {
+    if (!trimmed || /^<!--[\s\S]*-->$/.test(trimmed)) {
       flushParagraph();
+      continue;
+    }
+
+    if (
+      stripNumericConsensus &&
+      /^(?:\*\*)?(?:consensus|draagvlak|steun)(?:\*\*)?\s*:\s*(?:\*\*)?\d{1,3}(?:[.,]\d+)?\s*%?/i.test(
+        trimmed,
+      )
+    ) {
+      flushParagraph();
+      continue;
+    }
+
+    const consensusLabelMatch = trimmed.match(
+      /^(?:\*\*)?(?:consensus|draagvlak|steun)(?:\*\*)?\s*:\s*(.+)$/i,
+    );
+    if (consensusLabelMatch) {
+      flushParagraph();
+      const val = consensusLabelMatch[1].replace(/^\*\*|\*\*$/g, '').trim();
+      if (val) proseParagraphs.push(`**Consensus:** ${val}`);
       continue;
     }
 
     const subheadingMatch = trimmed.match(/^#{2,6}\s+(.+)$/);
     if (subheadingMatch) {
       flushParagraph();
-      proseParagraphs.push(`**${subheadingMatch[1].trim()}**`);
+      const cleanSub = subheadingMatch[1].replace(/^\*\*|\*\*$/g, '').trim();
+      if (!VERBATIM_LABEL_PREFIX_REGEX.test(`${cleanSub}:`)) {
+        proseParagraphs.push(`**${cleanSub}**`);
+      }
+      continue;
+    }
+
+    const labelMatch = trimmed.match(VERBATIM_LABEL_PREFIX_REGEX);
+    if (labelMatch) {
+      flushParagraph();
+      const remainder = labelMatch[1].replace(/^\*\*|\*\*$/g, '').trim();
+      if (remainder && !/^niet\s+van\s+toepassing/i.test(remainder)) {
+        paraBuffer.push(remainder);
+      }
       continue;
     }
 
@@ -592,10 +634,19 @@ function splitVerbatimProseAndBullets(rawText: string): {
     const plainBulletMatch = trimmed.match(/^[-*•]\s+(.+)$/);
     if (plainBulletMatch) {
       flushParagraph();
-      analysisBullets.push({
-        boldLead: '',
-        text: plainBulletMatch[1].trim(),
-      });
+      const bulletBody = plainBulletMatch[1].trim();
+      const colonLeadMatch = bulletBody.match(/^([A-ZÀ-ÖØ-Þ][^:]{2,55}):\s+(.+)$/);
+      if (colonLeadMatch) {
+        analysisBullets.push({
+          boldLead: colonLeadMatch[1].trim(),
+          text: colonLeadMatch[2].trim(),
+        });
+      } else {
+        analysisBullets.push({
+          boldLead: '',
+          text: bulletBody,
+        });
+      }
       continue;
     }
 
@@ -612,10 +663,26 @@ function splitVerbatimProseAndBullets(rawText: string): {
   };
 }
 
-function mapPass1ToVerbatimReport(pass1Data: Pass1Result) {
+function mapPass1ToVerbatimReport(pass1Data: Pass1Result, skeleton?: DocumentSkeleton) {
   const quoteMap = new Map<string, Pass1Quote>(
     (pass1Data.lockedQuotes ?? []).map((q) => [q.quoteId, q]),
   );
+
+  const parsedIntro = splitVerbatimProseAndBullets(pass1Data.introductionText || '');
+  const introTables = (skeleton?.introLockedTables ?? []).map((t) => ({
+    caption: t.caption,
+    headers: [...t.headers],
+    rows: t.rows.map((r) => [...r]),
+    unitAndSource: t.unitAndSource,
+  }));
+
+  const parsedConclusion = splitVerbatimProseAndBullets(pass1Data.conclusionText || '');
+  const conclusionTables = (skeleton?.conclusionLockedTables ?? []).map((t) => ({
+    caption: t.caption,
+    headers: [...t.headers],
+    rows: t.rows.map((r) => [...r]),
+    unitAndSource: t.unitAndSource,
+  }));
 
   return {
     cover: pass1Data.cover,
@@ -623,7 +690,9 @@ function mapPass1ToVerbatimReport(pass1Data: Pass1Result) {
       title: 'Inleiding',
       subtitle: '',
       prioritiesBox: [],
-      paragraphs: splitVerbatimProseAndBullets(pass1Data.introductionText || '').proseParagraphs,
+      paragraphs: parsedIntro.proseParagraphs,
+      ...(parsedIntro.analysisBullets.length > 0 ? { bullets: parsedIntro.analysisBullets } : {}),
+      ...(introTables.length > 0 ? { tables: introTables } : {}),
     },
     items: Array.isArray(pass1Data.sections)
       ? pass1Data.sections.map((s) => {
@@ -631,7 +700,10 @@ function mapPass1ToVerbatimReport(pass1Data: Pass1Result) {
             .map((qid) => quoteMap.get(qid))
             .filter((q): q is Pass1Quote => Boolean(q))
             .map((q) => ({ quote: q.exactQuote, apaCitation: q.apaCitation }));
-          const parsedBody = splitVerbatimProseAndBullets(s.rawText || '');
+          const hasRatio =
+            typeof s.exactRatioPercentage === 'number' &&
+            Number.isFinite(s.exactRatioPercentage);
+          const parsedBody = splitVerbatimProseAndBullets(s.rawText || '', hasRatio);
           return {
             number: s.number,
             title: s.title,
@@ -640,9 +712,7 @@ function mapPass1ToVerbatimReport(pass1Data: Pass1Result) {
                 ? 'A4_DATA_EVIDENCE'
                 : 'A3_ANALYSIS_MARGIN',
             partyManifestoQuote: s.partyManifestoQuote || '',
-            showConsensusMeter:
-              typeof s.exactRatioPercentage === 'number' &&
-              Number.isFinite(s.exactRatioPercentage),
+            showConsensusMeter: hasRatio,
             consensusPercentage: s.exactRatioPercentage ?? null,
             consensusContext: s.ratioContext || '',
             proseParagraphs: parsedBody.proseParagraphs,
@@ -656,7 +726,11 @@ function mapPass1ToVerbatimReport(pass1Data: Pass1Result) {
       : [],
     conclusion: {
       title: 'Conclusie',
-      paragraphs: splitVerbatimProseAndBullets(pass1Data.conclusionText || '').proseParagraphs,
+      paragraphs: parsedConclusion.proseParagraphs,
+      ...(parsedConclusion.analysisBullets.length > 0
+        ? { bullets: parsedConclusion.analysisBullets }
+        : {}),
+      ...(conclusionTables.length > 0 ? { tables: conclusionTables } : {}),
       concreteAction: null,
     },
     bibliography: Array.isArray(pass1Data.bibliography) ? pass1Data.bibliography : [],
@@ -1168,15 +1242,17 @@ function reconcilePass1WithSkeleton(
       subtitle: pass1.cover?.subtitle?.trim() || skeleton.cover.subtitle,
       dossierCode: pass1.cover?.dossierCode?.trim() || skeleton.cover.dossierCode,
     },
-    introductionText:
+    introductionText: stripHtmlComments(
       preserveExactProse && skeleton.introductionMarkdown.trim()
         ? skeleton.introductionMarkdown
         : pass1.introductionText?.trim() || skeleton.introductionMarkdown,
+    ),
     sections: lockedSections,
-    conclusionText:
+    conclusionText: stripHtmlComments(
       preserveExactProse && skeleton.conclusionMarkdown.trim()
         ? skeleton.conclusionMarkdown
         : pass1.conclusionText?.trim() || skeleton.conclusionMarkdown,
+    ),
   };
 }
 
@@ -1516,7 +1592,7 @@ async function executeParseReport(
   let finalReportRaw: unknown;
 
   if (params.pipelineMode === 'verbatim') {
-    finalReportRaw = mapPass1ToVerbatimReport(pass1Data);
+    finalReportRaw = mapPass1ToVerbatimReport(pass1Data, skeleton);
   } else {
     onProgress?.('Pass 2: redactionele de-AI-ficatie en pagina-archetypen opbouwen...');
     const allSections = Array.isArray(pass1Data.sections) ? pass1Data.sections : [];

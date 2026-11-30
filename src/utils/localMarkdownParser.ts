@@ -9,11 +9,18 @@ import type {
   ReportTable,
 } from '../types/report.ts';
 import {
+  cleanDeepResearchArtifacts,
   extractBibliographyFromMarkdown,
   normalizeReportTypography,
+  stripHtmlComments,
 } from './editorialPipeline.ts';
 import { normalizeReportData } from './reportHelpers.ts';
-import { extractDocumentSkeleton } from './documentSkeleton.ts';
+import {
+  extractDocumentSkeleton,
+  extractTrailingCaptionRow,
+  isTableSeparatorLine,
+  splitMarkdownPipeRow,
+} from './documentSkeleton.ts';
 import { auditAndEnforceSourceGrounding } from './sourceGrounding.ts';
 
 function parsePartyManifestoMap(partyManifesto: string): Map<string, string> {
@@ -49,13 +56,35 @@ function parsePartyManifestoMap(partyManifesto: string): Map<string, string> {
   return map;
 }
 
-function isTableSeparatorRow(line: string): boolean {
-  return /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/.test(line);
+const TABLE_CAPTION_PREFIX_REGEX = /^(?:tabel|table|figuur|schema)\s+\d+(?:\.\d+)?\s*[:\-–]\s*(.+)$/i;
+const SECTION_LABEL_PREFIX_REGEX =
+  /^(?:\*\*|#{2,6}\s*)?(?:onderbouwing(?:\s*\([^)]+\))?|bewijsvoering(?:\s*(?:&|en)\s*(?:apa-?verwijzing|bronvermelding|bronnen))?|bronvermelding)(?:\*\*)?\s*:\s*(.*)$/i;
+const META_NOT_APPLICABLE_QUOTE_REGEX =
+  /^(?:niet\s+van\s+toepassing|geen\s+letterlijk\s+citaat|ontbreken\s+van\s+(?:empirisch|direct)\s+bewijs)/i;
+
+function isValidInlineCitation(citation: string): boolean {
+  const trimmed = citation.replace(/[.,;:\s]+$/, '').trim();
+  if (!trimmed || trimmed.length < 4) return false;
+  if (/^(?:z\.?\s*d\.?|onbekend|niet\s+van\s+toepassing)$/i.test(trimmed)) return false;
+  if (/^\d+(?:\s*[,;\-–]\s*\d+)*$/.test(trimmed)) return false;
+  const alphaCount = (trimmed.match(/[a-zA-ZÀ-ÿ]/g) ?? []).length;
+  return alphaCount >= 4 || /https?:\/\//i.test(trimmed);
 }
 
-function splitMarkdownTableRow(line: string): string[] {
-  const stripped = line.trim().replace(/^\|/, '').replace(/\|$/, '');
-  return stripped.split('|').map((cell) => cell.trim());
+function extractInlineQuotedEvidence(line: string): EvidenceQuote[] {
+  const results: EvidenceQuote[] = [];
+  // Matches: "Quote text" (Author, 2024) or "Quote text" — Author (2024)
+  const regex =
+    /[“"„]([^“”"\n]{18,})[”"“]\s*(?:\(([^()\n]{4,140})\)|[—–-]{1,2}\s*([^.\n]+(?:\.[^.\n]+)*))\.?/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(line)) !== null) {
+    const quote = match[1].trim();
+    const citation = (match[2] ?? match[3] ?? '').trim();
+    if (!quote || META_NOT_APPLICABLE_QUOTE_REGEX.test(quote)) continue;
+    if (!isValidInlineCitation(citation)) continue;
+    results.push({ quote, apaCitation: citation });
+  }
+  return results;
 }
 
 interface ParsedSectionBody {
@@ -74,6 +103,7 @@ function parseSectionBody(bodyLines: string[], fallbackTitle: string): ParsedSec
   const evidenceQuotes: EvidenceQuote[] = [];
   const analysisBullets: AnalysisBullet[] = [];
   const proseLines: string[] = [];
+  const codeBlocks: Array<{ marker: string; content: string }> = [];
   let consensusPercentage: number | null = null;
   let consensusContext = '';
   let showConsensusMeter = false;
@@ -81,63 +111,145 @@ function parseSectionBody(bodyLines: string[], fallbackTitle: string): ParsedSec
   let i = 0;
   let lastHeadingOrCaption = '';
   let inCodeFence = false;
+  let fenceBuffer: string[] = [];
+
+  const pushCodePlaceholder = (blockText: string) => {
+    const token = `__CODE_BLOCK_${codeBlocks.length}__`;
+    codeBlocks.push({ marker: token, content: blockText });
+    proseLines.push('');
+    proseLines.push(token);
+    proseLines.push('');
+  };
 
   while (i < bodyLines.length) {
     const line = bodyLines[i];
     const trimmed = line.trim();
 
     if (/^(?:```|~~~)/.test(trimmed)) {
-      inCodeFence = !inCodeFence;
-      if (inCodeFence) {
-        proseLines.push('');
+      if (!inCodeFence) {
+        inCodeFence = true;
+        fenceBuffer = [line];
       } else {
-        proseLines.push('');
+        fenceBuffer.push(line);
+        pushCodePlaceholder(fenceBuffer.join('\n').trim());
+        inCodeFence = false;
+        fenceBuffer = [];
       }
       i++;
       continue;
     }
 
     if (inCodeFence) {
-      proseLines.push(line);
+      fenceBuffer.push(line);
       i++;
       continue;
     }
 
-    if (!trimmed) {
+    if (!trimmed || /^<!--[\s\S]*-->$/.test(trimmed)) {
       proseLines.push('');
       i++;
       continue;
     }
 
-    // Consensus line: "Consensus: 83% (context)" or "Draagvlak: 83% (context)"
-    const consensusMatch = trimmed.match(
-      /^(?:consensus|draagvlak|steun)\s*:\s*(\d{1,3}(?:[.,]\d+)?)\s*%?\s*(?:\(([^)]+)\)|[-–—]\s*(.+))?$/i,
+    // Numeric consensus line: "Consensus: 83% (context)", "Consensus: 56.7% (gematigd)", "**Consensus:** 83% — context"
+    const numericConsensusMatch = trimmed.match(
+      /^(?:\*\*)?(?:consensus|draagvlak|steun)(?:\*\*)?\s*:\s*(?:\*\*)?(\d{1,3}(?:[.,]\d+)?)\s*%?\s*(?:\(([^)]+)\)|[-–—]\s*(.+)|([^(\-–—].+))?(?:\*\*)?$/i,
     );
-    if (consensusMatch && consensusPercentage === null) {
-      const parsedNum = Number(consensusMatch[1].replace(',', '.'));
+    if (numericConsensusMatch && consensusPercentage === null) {
+      const parsedNum = Number(numericConsensusMatch[1].replace(',', '.'));
       if (Number.isFinite(parsedNum) && parsedNum >= 0 && parsedNum <= 100) {
         consensusPercentage = Math.round(parsedNum * 10) / 10;
-        consensusContext = (consensusMatch[2] || consensusMatch[3] || '').trim();
+        consensusContext = (
+          numericConsensusMatch[2] ||
+          numericConsensusMatch[3] ||
+          numericConsensusMatch[4] ||
+          ''
+        )
+          .replace(/^\*\*|\*\*$/g, '')
+          .trim();
         showConsensusMeter = true;
         i++;
         continue;
       }
     }
 
+    // Qualitative/Unknown consensus line: keep meter disabled, preserve text cleanly
+    const unknownConsensusMatch = trimmed.match(
+      /^(?:\*\*)?(?:consensus|draagvlak|steun)(?:\*\*)?\s*:\s*(.+)$/i,
+    );
+    if (unknownConsensusMatch) {
+      const cleanValue = unknownConsensusMatch[1].replace(/^\*\*|\*\*$/g, '').trim();
+      if (cleanValue) {
+        proseLines.push('');
+        proseLines.push(`**Consensus:** ${cleanValue}`);
+        proseLines.push('');
+      }
+      i++;
+      continue;
+    }
+
     // Visual infographic annotation line preceding a table
-    if (/^\[(?:visuele statistiek|infographic|tabel)/i.test(trimmed)) {
+    if (/^\[(?:visuele\s+statistiek|infographic|tabel)/i.test(trimmed)) {
       lastHeadingOrCaption = trimmed.replace(/^\[|\]$/g, '').trim();
       i++;
       continue;
     }
 
-    // Subheading inside section (### ...)
+    // Subheading inside section (### ... or standalone **Subheading** line)
     const subMatch = trimmed.match(/^#{3,6}\s+(.+)$/);
     if (subMatch) {
-      lastHeadingOrCaption = subMatch[1].trim();
+      const cleanSub = subMatch[1].replace(/^\*\*|\*\*$/g, '').trim();
+      if (SECTION_LABEL_PREFIX_REGEX.test(`${cleanSub}:`)) {
+        i++;
+        continue;
+      }
+      lastHeadingOrCaption = cleanSub;
       proseLines.push('');
-      proseLines.push(subMatch[1].trim());
+      proseLines.push(`**${cleanSub}**`);
       proseLines.push('');
+      i++;
+      continue;
+    }
+
+    const standaloneBoldSubMatch =
+      !trimmed.includes('|') &&
+      !/^[-*•]\s+/.test(trimmed) &&
+      trimmed.match(/^\*\*([^*]{3,140})\*\*\s*$/);
+    if (standaloneBoldSubMatch) {
+      const cleanBoldSub = standaloneBoldSubMatch[1].trim();
+      if (!/[.,;!?]$/.test(cleanBoldSub)) {
+        if (SECTION_LABEL_PREFIX_REGEX.test(`${cleanBoldSub}:`)) {
+          i++;
+          continue;
+        }
+        lastHeadingOrCaption = cleanBoldSub;
+        proseLines.push('');
+        proseLines.push(`**${cleanBoldSub}**`);
+        proseLines.push('');
+        i++;
+        continue;
+      }
+    }
+
+    // Structural labels like "Onderbouwing (Kort & Puntig):" or "Bewijsvoering & APA-verwijzing:"
+    const labelMatch = trimmed.match(SECTION_LABEL_PREFIX_REGEX);
+    if (labelMatch) {
+      const remainder = labelMatch[1].replace(/^\*\*|\*\*$/g, '').trim();
+      if (!remainder) {
+        i++;
+        continue;
+      }
+      const inlineQuotes = extractInlineQuotedEvidence(remainder);
+      if (inlineQuotes.length > 0) {
+        evidenceQuotes.push(...inlineQuotes);
+        i++;
+        continue;
+      }
+      if (/^niet\s+van\s+toepassing/i.test(remainder)) {
+        i++;
+        continue;
+      }
+      proseLines.push(remainder);
       i++;
       continue;
     }
@@ -146,31 +258,59 @@ function parseSectionBody(bodyLines: string[], fallbackTitle: string): ParsedSec
     if (
       trimmed.includes('|') &&
       i + 1 < bodyLines.length &&
-      isTableSeparatorRow(bodyLines[i + 1])
+      isTableSeparatorLine(bodyLines[i + 1])
     ) {
-      const headers = splitMarkdownTableRow(trimmed);
+      const headers = splitMarkdownPipeRow(trimmed);
       i += 2; // skip header + separator
-      const rows: string[][] = [];
+      const rawRows: string[][] = [];
       while (i < bodyLines.length) {
         const rowTrimmed = bodyLines[i].trim();
         if (!rowTrimmed || !rowTrimmed.includes('|')) break;
-        if (!isTableSeparatorRow(rowTrimmed)) {
-          const cells = splitMarkdownTableRow(rowTrimmed);
+        if (!isTableSeparatorLine(rowTrimmed)) {
+          const cells = splitMarkdownPipeRow(rowTrimmed);
           while (cells.length < headers.length) cells.push('');
-          rows.push(cells.slice(0, headers.length));
+          rawRows.push(cells.slice(0, headers.length));
         }
         i++;
       }
 
-      // Check optional "Bron: ..." line immediately after table
-      let unitAndSource: string | undefined;
-      if (i < bodyLines.length && /^(?:bron|eenheid|data)\s*:/i.test(bodyLines[i].trim())) {
-        unitAndSource = bodyLines[i].trim();
-        i++;
+      const trailingRowMeta = extractTrailingCaptionRow(rawRows);
+      const rows = trailingRowMeta.rows;
+      let postCaption = trailingRowMeta.extractedCaption || '';
+      let unitAndSource = trailingRowMeta.extractedSource;
+
+      // Consume optional "Tabel N: ..." and/or "Bron: ..." lines immediately after table
+      let lookahead = 0;
+      while (i < bodyLines.length && lookahead < 2) {
+        const nextTrimmed = bodyLines[i].trim();
+        if (!nextTrimmed) {
+          if (
+            i + 1 < bodyLines.length &&
+            (TABLE_CAPTION_PREFIX_REGEX.test(bodyLines[i + 1].trim()) ||
+              /^(?:bron|eenheid|data)\s*:/i.test(bodyLines[i + 1].trim()))
+          ) {
+            i++;
+            continue;
+          }
+          break;
+        }
+        if (/^(?:bron|eenheid|data)\s*:/i.test(nextTrimmed) && !unitAndSource) {
+          unitAndSource = nextTrimmed;
+          i++;
+          lookahead++;
+          continue;
+        }
+        if (TABLE_CAPTION_PREFIX_REGEX.test(nextTrimmed) && !postCaption) {
+          postCaption = nextTrimmed.replace(/^\*\*|\*\*$/g, '').trim();
+          i++;
+          lookahead++;
+          continue;
+        }
+        break;
       }
 
       tables.push({
-        caption: lastHeadingOrCaption || `${fallbackTitle} — kerncijfers`,
+        caption: postCaption || lastHeadingOrCaption || `${fallbackTitle} — kerncijfers`,
         headers,
         rows,
         unitAndSource,
@@ -179,15 +319,36 @@ function parseSectionBody(bodyLines: string[], fallbackTitle: string): ParsedSec
       continue;
     }
 
-    // Literal quote + APA citation: `"..." — Author (Year)...`
+    // Literal quote + APA citation (with optional bullet / blockquote marker)
     const quoteApaMatch = trimmed.match(
-      /^(?:>\s*)?[“"„](.+?)[”"“]\s*[—–-]{1,2}\s*(.+)$/,
+      /^(?:[-*•]\s+|>\s*)?[“"„](.+?)[”"“]\s*[—–-]{1,2}\s*(.+)$/,
     );
     if (quoteApaMatch) {
-      evidenceQuotes.push({
-        quote: quoteApaMatch[1].trim(),
-        apaCitation: quoteApaMatch[2].trim(),
-      });
+      const qText = quoteApaMatch[1].trim();
+      const apaText = quoteApaMatch[2].trim();
+      if (!META_NOT_APPLICABLE_QUOTE_REGEX.test(qText) && isValidInlineCitation(apaText)) {
+        evidenceQuotes.push({
+          quote: qText,
+          apaCitation: apaText,
+        });
+        i++;
+        continue;
+      }
+    }
+
+    // Inline parenthetical quote(s): `"Quote" (Author, Year). "Quote 2" (Author, Year).`
+    const inlineQuotes = extractInlineQuotedEvidence(trimmed);
+    if (
+      inlineQuotes.length > 0 &&
+      /^[-*•>\s“"„]/.test(trimmed)
+    ) {
+      evidenceQuotes.push(...inlineQuotes);
+      i++;
+      continue;
+    }
+
+    // Skip explicit "Niet van toepassing (zero-hallucinatie)." placeholder lines in quote blocks
+    if (/^(?:[-*•]\s+)?[“"]?(?:niet\s+van\s+toepassing|geen\s+letterlijk\s+citaat)/i.test(trimmed)) {
       i++;
       continue;
     }
@@ -197,6 +358,7 @@ function parseSectionBody(bodyLines: string[], fallbackTitle: string): ParsedSec
       /^[-*•]\s+\*\*(.+?)\*\*\s*[:\-–]?\s*(.+)$/,
     );
     if (boldBulletMatch) {
+      proseLines.push('');
       analysisBullets.push({
         boldLead: boldBulletMatch[1].replace(/:$/, '').trim(),
         text: boldBulletMatch[2].trim(),
@@ -205,35 +367,62 @@ function parseSectionBody(bodyLines: string[], fallbackTitle: string): ParsedSec
       continue;
     }
 
-    // Plain bullet item
+    // Plain bullet item -> keep as structured bullet rather than smashing lines together
     const plainBulletMatch = trimmed.match(/^[-*•]\s+(.+)$/);
     if (plainBulletMatch) {
-      proseLines.push(plainBulletMatch[1].trim());
+      proseLines.push('');
+      const bulletBody = plainBulletMatch[1].trim();
+      const colonLeadMatch = bulletBody.match(/^([A-ZÀ-ÖØ-Þ][^:]{2,55}):\s+(.+)$/);
+      if (colonLeadMatch) {
+        analysisBullets.push({
+          boldLead: colonLeadMatch[1].trim(),
+          text: colonLeadMatch[2].trim(),
+        });
+      } else {
+        analysisBullets.push({
+          boldLead: '',
+          text: bulletBody,
+        });
+      }
       i++;
       continue;
     }
 
-    lastHeadingOrCaption = trimmed.length <= 90 && !trimmed.endsWith('.') ? trimmed : '';
+    lastHeadingOrCaption =
+      trimmed.length <= 110 && !trimmed.endsWith('.')
+        ? trimmed.replace(/^\*\*|\*\*$/g, '').trim()
+        : '';
     proseLines.push(trimmed);
     i++;
   }
 
-  // Group proseLines into clean paragraphs
+  if (fenceBuffer.length > 0) {
+    pushCodePlaceholder(fenceBuffer.join('\n').trim());
+  }
+
+  // Group proseLines into clean paragraphs while restoring fenced code blocks verbatim
+  const codeBlockByMarker = new Map(codeBlocks.map((cb) => [cb.marker, cb.content]));
   const proseParagraphs: string[] = [];
   let paraBuffer: string[] = [];
+  const flushPara = () => {
+    if (paraBuffer.length > 0) {
+      const joined = paraBuffer.join(' ').trim();
+      if (joined) proseParagraphs.push(joined);
+      paraBuffer = [];
+    }
+  };
+
   for (const l of proseLines) {
     if (!l) {
-      if (paraBuffer.length > 0) {
-        proseParagraphs.push(paraBuffer.join(' '));
-        paraBuffer = [];
-      }
+      flushPara();
+    } else if (codeBlockByMarker.has(l)) {
+      flushPara();
+      proseParagraphs.push(codeBlockByMarker.get(l)!);
     } else {
       paraBuffer.push(l);
     }
   }
-  if (paraBuffer.length > 0) {
-    proseParagraphs.push(paraBuffer.join(' '));
-  }
+  flushPara();
 
   // Derive up to 2 concise margin notes from quotes/APA
   const marginNotes: MarginNote[] = [];
@@ -262,8 +451,6 @@ function parseSectionBody(bodyLines: string[], fallbackTitle: string): ParsedSec
   };
 }
 
-
-
 function chooseArchetype(
   title: string,
   parsed: ParsedSectionBody,
@@ -275,44 +462,83 @@ function chooseArchetype(
   return 'A3_ANALYSIS_MARGIN';
 }
 
+function mergeTablesPreference(
+  locked: ReportTable[],
+  parsed: ReportTable[],
+): ReportTable[] {
+  if (locked.length === 0) return parsed;
+  return locked.map((lt, idx) => ({
+    caption: parsed[idx]?.caption || lt.caption,
+    headers: [...lt.headers],
+    rows: lt.rows.map((r) => [...r]),
+    unitAndSource: parsed[idx]?.unitAndSource || lt.unitAndSource,
+  }));
+}
+
 export function parseMarkdownLocally(
   rawMarkdown: string,
   partyManifesto = '',
   metadata: Partial<ReportMetadata> = {},
 ): ReportData {
-  const skeleton = extractDocumentSkeleton(rawMarkdown, partyManifesto, metadata);
+  const cleanedMarkdown = cleanDeepResearchArtifacts(rawMarkdown);
+  const skeleton = extractDocumentSkeleton(cleanedMarkdown, partyManifesto, metadata);
   const manifestoMap = parsePartyManifestoMap(partyManifesto);
 
   let introParagraphs: string[] = [];
   let prioritiesBox: string[] = [];
+  let introBullets: AnalysisBullet[] = [];
+  let introTables: ReportTable[] = skeleton.introLockedTables.map((lt) => ({
+    caption: lt.caption,
+    headers: [...lt.headers],
+    rows: lt.rows.map((r) => [...r]),
+    unitAndSource: lt.unitAndSource,
+  }));
+
   if (skeleton.introductionMarkdown) {
-    const parsedIntro = parseSectionBody(skeleton.introductionMarkdown.split('\n'), 'Inleiding');
+    const parsedIntro = parseSectionBody(
+      stripHtmlComments(skeleton.introductionMarkdown).split('\n'),
+      'Inleiding',
+    );
     introParagraphs = parsedIntro.proseParagraphs;
-    if (parsedIntro.analysisBullets.length > 0) {
-      prioritiesBox = parsedIntro.analysisBullets
-        .slice(0, 3)
-        .map((b) => `${b.boldLead}: ${b.text}`);
+    if (introTables.length === 0 && parsedIntro.tables.length > 0) {
+      introTables = parsedIntro.tables;
+    }
+    const boldIntroBullets = parsedIntro.analysisBullets.filter((b) => b.boldLead.trim().length > 0);
+    if (boldIntroBullets.length > 0 && boldIntroBullets.length <= 3 && parsedIntro.analysisBullets.length <= 3) {
+      prioritiesBox = boldIntroBullets.map((b) => `${b.boldLead}: ${b.text}`);
+    } else if (parsedIntro.analysisBullets.length > 0) {
+      introBullets = parsedIntro.analysisBullets;
+      if (boldIntroBullets.length > 0) {
+        prioritiesBox = boldIntroBullets.slice(0, 3).map((b) => `${b.boldLead}: ${b.text}`);
+      }
     }
   }
 
   let conclusionParagraphs: string[] = [];
+  let conclusionBullets: AnalysisBullet[] = [];
+  let conclusionTables: ReportTable[] = skeleton.conclusionLockedTables.map((lt) => ({
+    caption: lt.caption,
+    headers: [...lt.headers],
+    rows: lt.rows.map((r) => [...r]),
+    unitAndSource: lt.unitAndSource,
+  }));
+  let conclusionTitle = 'Conclusie';
+
   if (skeleton.conclusionMarkdown) {
-    const parsedConc = parseSectionBody(skeleton.conclusionMarkdown.split('\n'), 'Conclusie');
+    const parsedConc = parseSectionBody(
+      stripHtmlComments(skeleton.conclusionMarkdown).split('\n'),
+      'Conclusie',
+    );
     conclusionParagraphs = parsedConc.proseParagraphs;
+    conclusionBullets = parsedConc.analysisBullets;
+    if (conclusionTables.length === 0 && parsedConc.tables.length > 0) {
+      conclusionTables = parsedConc.tables;
+    }
   }
 
   const items: ReportItem[] = skeleton.sections.map((sec) => {
-    const parsed = parseSectionBody(sec.rawMarkdown.split('\n'), sec.title);
-    const tables: ReportTable[] =
-      sec.lockedTables.length > 0
-        ? sec.lockedTables.map((lt, idx) => ({
-            caption: parsed.tables[idx]?.caption || lt.caption,
-            headers: [...lt.headers],
-            rows: lt.rows.map((r) => [...r]),
-            unitAndSource: parsed.tables[idx]?.unitAndSource || lt.unitAndSource,
-          }))
-        : parsed.tables;
-
+    const parsed = parseSectionBody(stripHtmlComments(sec.rawMarkdown).split('\n'), sec.title);
+    const tables = mergeTablesPreference(sec.lockedTables, parsed.tables);
     const partyQuote = manifestoMap.get(sec.number) ?? '';
 
     return {
@@ -332,17 +558,7 @@ export function parseMarkdownLocally(
     };
   });
 
-  if (prioritiesBox.length === 0 && items.length > 0) {
-    prioritiesBox = items
-      .slice(0, 3)
-      .map((item) => {
-        const firstSentence = item.proseParagraphs[0]?.split(/(?<=[.!?])\s+/)[0] ?? item.title;
-        return `${item.number} ${item.title}: ${firstSentence}`;
-      })
-      .slice(0, 3);
-  }
-
-  const fallbackBib = extractBibliographyFromMarkdown(rawMarkdown);
+  const fallbackBib = extractBibliographyFromMarkdown(cleanedMarkdown);
   const bibliography =
     skeleton.bibliography.length >= fallbackBib.length ? skeleton.bibliography : fallbackBib;
 
@@ -364,11 +580,15 @@ export function parseMarkdownLocally(
       subtitle: '',
       prioritiesBox,
       paragraphs: introParagraphs,
+      ...(introBullets.length > 0 ? { bullets: introBullets } : {}),
+      ...(introTables.length > 0 ? { tables: introTables } : {}),
     },
     items,
     conclusion: {
-      title: 'Conclusie',
+      title: conclusionTitle,
       paragraphs: conclusionParagraphs,
+      ...(conclusionBullets.length > 0 ? { bullets: conclusionBullets } : {}),
+      ...(conclusionTables.length > 0 ? { tables: conclusionTables } : {}),
       concreteAction: null,
     },
     bibliography,
@@ -378,6 +598,8 @@ export function parseMarkdownLocally(
     hasPartyManifesto: Boolean(partyManifesto.trim()),
   });
 
-  const grounded = auditAndEnforceSourceGrounding(rawMarkdown, guarded, skeleton);
+  const grounded = auditAndEnforceSourceGrounding(cleanedMarkdown, guarded, skeleton, {
+    preserveOriginalOnly: true,
+  });
   return normalizeReportTypography(grounded.report);
 }

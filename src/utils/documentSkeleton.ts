@@ -1,5 +1,9 @@
 import type { ReportMetadata, ReportTable } from '../types/report.ts';
-import { stripBibliographyForLlmPass } from './editorialPipeline.ts';
+import {
+  cleanDeepResearchArtifacts,
+  stripBibliographyForLlmPass,
+  stripHtmlComments,
+} from './editorialPipeline.ts';
 import {
   isCaptionJustHeaderList,
   isLeakedChunkLabel,
@@ -34,8 +38,10 @@ export interface DocumentSkeleton {
     dossierCode: string;
   };
   introductionMarkdown: string;
+  introLockedTables: LockedSkeletonTable[];
   sections: SkeletonSection[];
   conclusionMarkdown: string;
+  conclusionLockedTables: LockedSkeletonTable[];
   bibliography: string[];
   bodyMarkdownWithoutBib: string;
   nestedPromotionsPrevented: number;
@@ -102,15 +108,52 @@ function isStubOrNoisePipeTable(headers: string[], rows: string[][]): boolean {
   return emptyRatio >= 0.7 && rows.length <= 6;
 }
 
+const TABLE_CAPTION_PREFIX_REGEX = /^(?:tabel|table|figuur|schema)\s+\d+(?:\.\d+)?\s*[:\-–]\s*(.+)$/i;
+
+/**
+ * Extracts caption / source rows accidentally trapped inside the bottom row of a Markdown table
+ * (common in Gemini Deep Research exports where cell 0 holds "Tabel 1: ..." and trailing cells are empty).
+ */
+export function extractTrailingCaptionRow(
+  rows: string[][],
+): { rows: string[][]; extractedCaption?: string; extractedSource?: string } {
+  if (rows.length <= 1) return { rows };
+  const nextRows = [...rows];
+  let extractedCaption: string | undefined;
+  let extractedSource: string | undefined;
+
+  while (nextRows.length > 1) {
+    const last = nextRows[nextRows.length - 1];
+    const firstCell = (last[0] ?? '').trim();
+    const restEmpty = last.slice(1).every((c) => !c.trim());
+    if (!firstCell || !restEmpty) break;
+
+    if (TABLE_CAPTION_PREFIX_REGEX.test(firstCell)) {
+      extractedCaption = firstCell;
+      nextRows.pop();
+      continue;
+    }
+    if (/^(?:bron|eenheid|data)\s*:/i.test(firstCell)) {
+      extractedSource = firstCell;
+      nextRows.pop();
+      continue;
+    }
+    break;
+  }
+
+  return { rows: nextRows, extractedCaption, extractedSource };
+}
+
 /**
  * Deterministically extracts all Markdown pipe tables inside a section body
- * while respecting fenced code blocks and avoiding header-as-caption bugs.
+ * while respecting fenced code blocks, extracting bottom-row/post-table captions,
+ * and avoiding header-as-caption bugs.
  */
 export function extractLockedTablesFromMarkdown(
   sectionMarkdown: string,
   sectionTitle: string,
 ): { lockedTables: LockedSkeletonTable[]; proseMarkdown: string } {
-  const lines = sectionMarkdown.replace(/\r\n/g, '\n').split('\n');
+  const lines = stripHtmlComments(sectionMarkdown.replace(/\r\n/g, '\n')).split('\n');
   const lockedTables: LockedSkeletonTable[] = [];
   const proseLines: string[] = [];
 
@@ -152,7 +195,7 @@ export function extractLockedTablesFromMarkdown(
     if (trimmed.includes('|') && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1])) {
       const headers = splitMarkdownPipeRow(trimmed);
       i += 2;
-      const rows: string[][] = [];
+      const rawRows: string[][] = [];
       while (i < lines.length) {
         const rowTrimmed = lines[i].trim();
         if (!rowTrimmed || !rowTrimmed.includes('|')) break;
@@ -161,23 +204,50 @@ export function extractLockedTablesFromMarkdown(
           while (cells.length < headers.length) cells.push('');
           const padded = cells.slice(0, headers.length);
           if (padded.some((c) => c.length > 0) && !isChartAxisTickRow(padded)) {
-            rows.push(padded);
+            rawRows.push(padded);
           }
         }
         i++;
       }
 
-      let unitAndSource: string | undefined;
-      if (i < lines.length && /^(?:bron|eenheid|data)\s*:/i.test(lines[i].trim())) {
-        unitAndSource = lines[i].trim();
-        i++;
+      const trailingRowMeta = extractTrailingCaptionRow(rawRows);
+      const rows = trailingRowMeta.rows;
+      let postCaption = trailingRowMeta.extractedCaption || '';
+      let unitAndSource = trailingRowMeta.extractedSource;
+
+      // Consume optional "Tabel N: ..." and/or "Bron: ..." lines immediately following the table
+      let lookaheadChecks = 0;
+      while (i < lines.length && lookaheadChecks < 2) {
+        const nextTrimmed = lines[i].trim();
+        if (!nextTrimmed) {
+          if (i + 1 < lines.length && (TABLE_CAPTION_PREFIX_REGEX.test(lines[i + 1].trim()) || /^(?:bron|eenheid|data)\s*:/i.test(lines[i + 1].trim()))) {
+            i++;
+            continue;
+          }
+          break;
+        }
+        if (/^(?:bron|eenheid|data)\s*:/i.test(nextTrimmed) && !unitAndSource) {
+          unitAndSource = nextTrimmed;
+          i++;
+          lookaheadChecks++;
+          continue;
+        }
+        if (TABLE_CAPTION_PREFIX_REGEX.test(nextTrimmed) && !postCaption) {
+          postCaption = nextTrimmed.replace(/^\*\*|\*\*$/g, '').trim();
+          i++;
+          lookaheadChecks++;
+          continue;
+        }
+        break;
       }
 
       if (!isStubOrNoisePipeTable(headers, rows)) {
-        const cleanCaption =
-          lastHeadingOrCaption && !isCaptionJustHeaderList(lastHeadingOrCaption, headers)
+        const preferredCaption =
+          postCaption ||
+          (lastHeadingOrCaption && !isCaptionJustHeaderList(lastHeadingOrCaption, headers)
             ? lastHeadingOrCaption
-            : `${sectionTitle} — kernoverzicht`;
+            : '');
+        const cleanCaption = preferredCaption || `${sectionTitle} — kernoverzicht`;
         lockedTables.push({
           caption: cleanCaption,
           headers,
@@ -191,7 +261,7 @@ export function extractLockedTablesFromMarkdown(
     }
 
     lastHeadingOrCaption =
-      trimmed.length > 0 && trimmed.length <= 95 && !trimmed.endsWith('.') && !trimmed.startsWith('-')
+      trimmed.length > 0 && trimmed.length <= 115 && !trimmed.endsWith('.') && !trimmed.startsWith('-')
         ? trimmed.replace(/^\*\*|\*\*$/g, '').trim()
         : '';
     proseLines.push(line);
@@ -200,7 +270,7 @@ export function extractLockedTablesFromMarkdown(
 
   return {
     lockedTables,
-    proseMarkdown: proseLines.join('\n').replace(/\n{3,}/g, '\n\n').trim(),
+    proseMarkdown: stripHtmlComments(proseLines.join('\n')).replace(/\n{3,}/g, '\n\n').trim(),
   };
 }
 
@@ -225,23 +295,58 @@ function compareNumberParts(a: number[], b: number[]): number {
 
 const INTRO_HEADING_REGEX =
   /^(?:\d+\.?\s*)?(?:inleiding|introductie|samenvatting|managementsamenvatting)\b/i;
+
+const INTRO_SUBSECTION_HEADING_REGEX =
+  /^(?:context\s+en\s+bestuurskundig|methodologisch(?:\s+en\s+bestuurskundig)?\s+kader|bestuurlijke\s+context|kwantitatieve\s+(?:demografische|ruimtelijke)\s+opgave|het\s+bestuurlijke?\s+krachtenveld)\b/i;
+
+const SECTION_BANNER_WRAPPER_REGEX =
+  /^(?:systematische\s+(?:analyse|toetsing|beleidsanalyse)(?:\s+van\s+standpunten|\s+per\s+standpunt)?(?:\s*\([^)]+\))?|standpuntenanalyse(?:\s*\([^)]+\))?|analyse\s+per\s+standpunt(?:\s*\([^)]+\))?)\s*:?$/i;
+
 const CONCLUSION_HEADING_REGEX =
-  /^(?:\d+\.?\s*)?(?:conclusie(?:\s+en\s+aanbevelingen)?|aanbevelingen|slotbeschouwing)\b/i;
+  /^(?:\d+\.?\s*)?(?:(?:de\s+)?hoofdconclusie(?:\s+van\s+hoofdstuk\s+\d+)?|conclusie(?:\s+(?:en\s+aanbevelingen|van\s+hoofdstuk\s+\d+))?|aanbevelingen|slotbeschouwing)(?:\s*[:\-–].*)?$/i;
+
 const SUBCARD_HEADING_HINT_REGEX =
-  /^(?:concept|infokaart|kaart|visualisatie|figuur|stap|onderdeel)\s+\d+\b/i;
+  /^(?:concept|infokaart|kaart|visualisatie|figuur|stap|onderdeel|deel)\s+(?:\d+|[IVX]+)\b/i;
+
+const CHAPTER_HEADING_LINE_REGEX =
+  /^(?:#{1,3}\s+|\*\*)?(Hoofdstuk\s+\d+)\s*[:\-–]\s*(.+?)(?:\*\*)?$/i;
+
+function countChapterHeadingsOutsideCodeFences(lines: string[]): number {
+  let inFence = false;
+  let count = 0;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^(?:```|~~~)/.test(trimmed)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    if (CHAPTER_HEADING_LINE_REGEX.test(trimmed)) {
+      count++;
+    }
+  }
+  return count;
+}
 
 /**
  * Deterministically extracts a locked chapter & table skeleton BEFORE AI passes run.
+ * Supports:
+ * - Standard Markdown reports (# Title / ## Inleiding / ## 1.2 ... / ## Conclusie)
+ * - Multi-chapter handbooks (Hoofdstuk 1: ... .. Hoofdstuk 6: ...)
+ * - Raw Gemini Deep Research dossiers (bare `1: Standpunt`, wrapper banners, intro tables, `De Hoofdconclusie van Hoofdstuk X`)
  * Prevents internal sub-cards / infographics from promoting into chaotic top-level chapters
- * (e.g. 1, 2, 3, ..., 7, 4, 1, 2, 5, 3) and locks all Markdown tables intact.
+ * and locks all Markdown tables intact.
  */
 export function extractDocumentSkeleton(
   rawMarkdown: string,
   _partyManifesto = '',
   metadata: Partial<ReportMetadata> = {},
 ): DocumentSkeleton {
-  const { bodyMarkdown, extractedBibliography } = stripBibliographyForLlmPass(rawMarkdown);
+  const sanitizedMarkdown = cleanDeepResearchArtifacts(rawMarkdown);
+  const { bodyMarkdown, extractedBibliography } = stripBibliographyForLlmPass(sanitizedMarkdown);
   const lines = bodyMarkdown.replace(/\r\n/g, '\n').split('\n');
+  const totalChapterHeadings = countChapterHeadingsOutsideCodeFences(lines);
+  const treatHoofdstukAsSection = totalChapterHeadings >= 2;
 
   let inferredTitle = '';
   let inferredChapter = '';
@@ -256,7 +361,7 @@ export function extractDocumentSkeleton(
 
   const preambleLines: string[] = [];
   const slots: RawSlot[] = [];
-  let activeSlot: RawSlot | null = null;
+  let activeSlot: RawSlot | null = null as RawSlot | null;
   let inCodeFence = false;
 
   let highestTopChapter = 0;
@@ -265,7 +370,8 @@ export function extractDocumentSkeleton(
   let autoCounter = 1;
   let nestedPromotionsPrevented = 0;
 
-  for (const line of lines) {
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+    const line = lines[lineIdx];
     const trimmed = line.trim();
 
     if (/^(?:```|~~~)/.test(trimmed)) {
@@ -281,12 +387,44 @@ export function extractDocumentSkeleton(
       continue;
     }
 
+    if (/^<!--[\s\S]*-->$/.test(trimmed)) {
+      continue;
+    }
+
+    // Detect "Hoofdstuk N: Titel"
+    const chapterLineMatch = trimmed.match(CHAPTER_HEADING_LINE_REGEX);
+    if (chapterLineMatch) {
+      if (!treatHoofdstukAsSection && !inferredTitle && slots.length === 0 && !activeSlot) {
+        inferredChapter = chapterLineMatch[1].trim();
+        inferredTitle = chapterLineMatch[2].trim();
+        continue;
+      }
+      if (treatHoofdstukAsSection) {
+        const chapNumMatch = chapterLineMatch[1].match(/\d+/);
+        const chapNum = chapNumMatch ? chapNumMatch[0] : String(autoCounter);
+        const chapTitle = chapterLineMatch[2].trim();
+        if (activeSlot) slots.push(activeSlot);
+        const numVal = Number(chapNum);
+        highestTopChapter = Math.max(highestTopChapter, numVal);
+        lastExplicitParts = [numVal];
+        seenSectionNumbers.add(chapNum);
+        autoCounter = Math.max(autoCounter, numVal + 1);
+        activeSlot = {
+          kind: 'section',
+          number: chapNum,
+          title: chapTitle,
+          lines: [],
+        };
+        continue;
+      }
+    }
+
     // Top H1 title before first chapter
     const h1 = line.match(/^#\s+(.+)$/);
     if (h1 && !inferredTitle && slots.length === 0 && !activeSlot) {
       const h1Text = h1[1].trim();
       const chapterMatch = h1Text.match(/^(Hoofdstuk\s+\d+)\s*[:\-–]\s*(.+)$/i);
-      if (chapterMatch) {
+      if (chapterMatch && !treatHoofdstukAsSection) {
         inferredChapter = chapterMatch[1].trim();
         inferredTitle = chapterMatch[2].trim();
       } else {
@@ -295,17 +433,114 @@ export function extractDocumentSkeleton(
       continue;
     }
 
+    // Plain-text Line 1 title when raw Google Docs / Gemini output lacks `# `
+    if (
+      !inferredTitle &&
+      slots.length === 0 &&
+      !activeSlot &&
+      preambleLines.length === 0 &&
+      trimmed.length >= 6 &&
+      trimmed.length <= 130 &&
+      !trimmed.includes('|') &&
+      !trimmed.startsWith('-') &&
+      !trimmed.endsWith('.') &&
+      !/^\d+\s*[:.)]/.test(trimmed) &&
+      !INTRO_HEADING_REGEX.test(trimmed)
+    ) {
+      inferredTitle = trimmed.replace(/^\*\*|\*\*$/g, '').trim();
+      continue;
+    }
+
     const h2 = line.match(/^##\s+(.+)$/);
-    const bareNumberedHeading =
-      !h2 && !line.includes('|') && !trimmed.endsWith('.')
-        ? line.match(/^(\d+\.\d+\s+[A-ZÀ-ÖØ-Þ][^\n]{3,90})$/)
+    const boldLineHeading =
+      !h2 &&
+      !line.includes('|') &&
+      /^\*\*([^*]{4,140})\*\*\s*$/.test(trimmed)
+        ? trimmed.replace(/^\*\*|\*\*$/g, '').trim()
         : null;
 
-    const candidateHeading = h2 ? h2[1].trim() : bareNumberedHeading ? bareNumberedHeading[1].trim() : null;
+    const bareColonNumberedHeading: RegExpMatchArray | null =
+      !h2 && !line.includes('|') && activeSlot?.kind !== 'conclusion'
+        ? trimmed.match(/^(?:\*\*)?(\d{1,2})\s*:\s+([A-ZÀ-ÖØ-Þ][^\n]{3,160}?)(?:\*\*)?$/)
+        : null;
+
+    const prevLineTrimmed = lineIdx > 0 ? lines[lineIdx - 1].trim() : '';
+    const isAtBlockBoundary =
+      !prevLineTrimmed ||
+      /^#{1,6}\s+/.test(prevLineTrimmed) ||
+      /^---+$/.test(prevLineTrimmed) ||
+      /^<!--/.test(prevLineTrimmed);
+
+    const rawBareDotMatch: RegExpMatchArray | null =
+      !h2 &&
+      !line.includes('|') &&
+      activeSlot?.kind !== 'conclusion' &&
+      !trimmed.endsWith('.') &&
+      !trimmed.endsWith(',') &&
+      !trimmed.endsWith(';') &&
+      (Boolean(boldLineHeading) || isAtBlockBoundary)
+        ? trimmed.match(/^(?:\*\*)?(\d{1,2})\.\s+([A-ZÀ-ÖØ-Þ][^\n]{3,120}?)(?:\*\*)?$/)
+        : null;
+
+    let bareDotNumberedHeading: RegExpMatchArray | null = null;
+    if (rawBareDotMatch) {
+      const candidateNum = Number(rawBareDotMatch[1]);
+      // Reject numbered list items like "1. Stap een" immediately followed by "2. Stap twee" (or preceded by "0. ...")
+      let nextNonEmpty = '';
+      for (let k = lineIdx + 1; k < lines.length; k++) {
+        const nt = lines[k].trim();
+        if (nt) {
+          nextNonEmpty = nt;
+          break;
+        }
+      }
+      let prevNonEmpty = '';
+      for (let k = lineIdx - 1; k >= 0; k--) {
+        const pt = lines[k].trim();
+        if (pt) {
+          prevNonEmpty = pt;
+          break;
+        }
+      }
+      const nextIsAdjacentListItem = new RegExp(`^(?:\\*\\*)?${candidateNum + 1}\\.\\s+`).test(
+        nextNonEmpty,
+      );
+      const prevIsAdjacentListItem =
+        candidateNum > 1 &&
+        new RegExp(`^(?:\\*\\*)?${candidateNum - 1}\\.\\s+`).test(prevNonEmpty);
+      if (!nextIsAdjacentListItem && !prevIsAdjacentListItem) {
+        bareDotNumberedHeading = rawBareDotMatch;
+      }
+    }
+
+    const bareDecimalHeading: RegExpMatchArray | null =
+      !h2 && !line.includes('|') && !trimmed.endsWith('.')
+        ? trimmed.match(/^(\d+\.\d+\s+[A-ZÀ-ÖØ-Þ][^\n]{3,110})$/)
+        : null;
+
+    const candidateHeading: string | null = h2
+      ? h2[1].trim().replace(/^\*\*|\*\*$/g, '').trim()
+      : bareColonNumberedHeading
+        ? `${bareColonNumberedHeading[1]}: ${bareColonNumberedHeading[2].replace(/\*\*$/, '').trim()}`
+        : bareDotNumberedHeading
+          ? `${bareDotNumberedHeading[1]}. ${bareDotNumberedHeading[2].replace(/\*\*$/, '').trim()}`
+          : bareDecimalHeading
+            ? bareDecimalHeading[1].trim()
+            : boldLineHeading &&
+                (CONCLUSION_HEADING_REGEX.test(boldLineHeading) ||
+                  SECTION_BANNER_WRAPPER_REGEX.test(boldLineHeading) ||
+                  INTRO_HEADING_REGEX.test(boldLineHeading))
+              ? boldLineHeading
+              : null;
 
     if (candidateHeading) {
+      // Wrapper banner (e.g., "Systematische Analyse per Standpunt") should NEVER hijack section 1
+      if (SECTION_BANNER_WRAPPER_REGEX.test(candidateHeading)) {
+        continue;
+      }
+
       // Check intro or conclusion first
-      if (INTRO_HEADING_REGEX.test(candidateHeading) && !slots.some((s) => s.kind === 'intro')) {
+      if (INTRO_HEADING_REGEX.test(candidateHeading) && !slots.some((s) => s.kind === 'intro') && activeSlot?.kind !== 'section') {
         if (activeSlot) slots.push(activeSlot);
         activeSlot = {
           kind: 'intro',
@@ -328,10 +563,10 @@ export function extractDocumentSkeleton(
       }
 
       // Check whether candidateHeading is a genuine chapter or a nested subcard/backwards jump
-      const numMatch = candidateHeading.match(/^(\d+(?:\.\d+)*)[.:)]?\s+(.+)$/);
+      const numMatch: RegExpMatchArray | null = candidateHeading.match(/^(\d+(?:\.\d+)*)[.:)]?\s+(.+)$/);
       if (numMatch) {
-        const rawNum = numMatch[1].trim();
-        const rawTitle = numMatch[2].trim();
+        const rawNum: string = numMatch[1].trim();
+        const rawTitle: string = numMatch[2].trim();
         const parts = parseNumericVersionParts(rawNum);
         const topNum = parts[0] ?? 0;
 
@@ -343,7 +578,6 @@ export function extractDocumentSkeleton(
             (lastExplicitParts !== null && compareNumberParts(parts, lastExplicitParts) <= 0));
 
         if (isRegression && activeSlot) {
-          // Keep inside active parent section as nested subheading instead of creating chaotic jump!
           activeSlot.lines.push(`### ${candidateHeading}`);
           nestedPromotionsPrevented++;
           continue;
@@ -360,6 +594,19 @@ export function extractDocumentSkeleton(
           title: rawTitle,
           lines: [],
         };
+        continue;
+      }
+
+      // Intro subsections before the first numbered standpoint remain part of Introduction!
+      if (
+        !slots.some((s) => s.kind === 'section') &&
+        activeSlot?.kind !== 'section' &&
+        INTRO_SUBSECTION_HEADING_REGEX.test(candidateHeading)
+      ) {
+        if (!activeSlot) {
+          activeSlot = { kind: 'intro', number: '', title: 'Inleiding', lines: [] };
+        }
+        activeSlot.lines.push(`### ${candidateHeading}`);
         continue;
       }
 
@@ -385,6 +632,16 @@ export function extractDocumentSkeleton(
       continue;
     }
 
+    // Keep bare subheading lines inside intro (e.g. "Methodologisch Kader") cleanly as subheadings
+    if (
+      !activeSlot &&
+      slots.length === 0 &&
+      INTRO_SUBSECTION_HEADING_REGEX.test(trimmed)
+    ) {
+      activeSlot = { kind: 'intro', number: '', title: 'Inleiding', lines: [`### ${trimmed}`] };
+      continue;
+    }
+
     if (activeSlot) {
       activeSlot.lines.push(line);
     } else {
@@ -396,11 +653,20 @@ export function extractDocumentSkeleton(
     slots.push(activeSlot);
   }
 
-  // Extract optional subtitle line from preamble if non-prose metadata
+  // Extract optional subtitle line from preamble if short non-prose metadata
   const nonEmptyPreamble: string[] = [];
   for (const pLine of preambleLines) {
     const t = pLine.trim();
-    if (!inferredSubtitle && t && t.length <= 130 && !t.includes('|') && nonEmptyPreamble.length === 0 && !t.endsWith('.')) {
+    if (
+      !inferredSubtitle &&
+      t &&
+      t.length <= 130 &&
+      !t.includes('|') &&
+      nonEmptyPreamble.length === 0 &&
+      !t.endsWith('.') &&
+      !t.startsWith('-') &&
+      !t.startsWith('#')
+    ) {
       inferredSubtitle = t.replace(/^\*\*|\*\*$/g, '').trim();
     } else {
       nonEmptyPreamble.push(pLine);
@@ -408,8 +674,8 @@ export function extractDocumentSkeleton(
   }
 
   const introChunks: string[] = [];
-  const preText = nonEmptyPreamble.join('\n').trim();
-  if (preText && !/^<!--/.test(preText)) {
+  const preText = stripHtmlComments(nonEmptyPreamble.join('\n')).trim();
+  if (preText) {
     introChunks.push(preText);
   }
 
@@ -418,7 +684,7 @@ export function extractDocumentSkeleton(
   let lockedTableCount = 0;
 
   for (const slot of slots) {
-    const rawMd = slot.lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+    const rawMd = stripHtmlComments(slot.lines.join('\n')).replace(/\n{3,}/g, '\n\n').trim();
     if (slot.kind === 'intro') {
       if (rawMd) introChunks.push(rawMd);
       continue;
@@ -456,6 +722,18 @@ export function extractDocumentSkeleton(
     introChunks.length = 0;
   }
 
+  const rawIntroMarkdown = stripHtmlComments(introChunks.join('\n\n')).trim();
+  const introExtracted = rawIntroMarkdown
+    ? extractLockedTablesFromMarkdown(rawIntroMarkdown, 'Inleiding')
+    : { lockedTables: [], proseMarkdown: '' };
+  lockedTableCount += introExtracted.lockedTables.length;
+
+  const rawConclusionMarkdown = stripHtmlComments(conclusionChunks.join('\n\n')).trim();
+  const conclusionExtracted = rawConclusionMarkdown
+    ? extractLockedTablesFromMarkdown(rawConclusionMarkdown, 'Conclusie')
+    : { lockedTables: [], proseMarkdown: '' };
+  lockedTableCount += conclusionExtracted.lockedTables.length;
+
   const cleanChapterLabel = sanitizeCoverChapterLabel(
     metadata.chapterLabel?.trim() || inferredChapter || 'Onderzoeksdossier',
   );
@@ -467,11 +745,13 @@ export function extractDocumentSkeleton(
       subtitle: metadata.subtitle?.trim() || inferredSubtitle || 'Onafhankelijk Steenwijkerland',
       dossierCode: metadata.dossierCode?.trim() || 'OS-2026',
     },
-    introductionMarkdown: introChunks.join('\n\n').trim(),
+    introductionMarkdown: introExtracted.proseMarkdown,
+    introLockedTables: introExtracted.lockedTables,
     sections,
-    conclusionMarkdown: conclusionChunks.join('\n\n').trim(),
+    conclusionMarkdown: conclusionExtracted.proseMarkdown,
+    conclusionLockedTables: conclusionExtracted.lockedTables,
     bibliography: extractedBibliography,
-    bodyMarkdownWithoutBib: bodyMarkdown,
+    bodyMarkdownWithoutBib: stripHtmlComments(bodyMarkdown),
     nestedPromotionsPrevented,
     lockedTableCount,
   };

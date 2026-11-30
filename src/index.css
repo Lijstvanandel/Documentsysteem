@@ -104,7 +104,8 @@
   line-height: 1.38;
   font-variant-numeric: lining-nums tabular-nums;
   table-layout: fixed;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 
 .tufte-table thead {
@@ -123,8 +124,9 @@
   border-top: 1.5pt solid var(--os-green);
   border-bottom: 1pt solid var(--os-green);
   padding: 2mm 2mm;
-  overflow-wrap: anywhere;
-  word-break: break-word;
+  overflow-wrap: break-word;
+  word-break: normal;
+  hyphens: auto;
 }
 
 .tufte-table td {
@@ -132,11 +134,24 @@
   border-bottom: 0.5pt solid var(--os-border);
   vertical-align: top;
   color: var(--os-ink);
-  overflow-wrap: anywhere;
-  word-break: break-word;
+  overflow-wrap: break-word;
+  word-break: normal;
+  hyphens: auto;
 }
 
-.tufte-table th.num,
+.tufte-table td.break-url {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  hyphens: none;
+}
+
+.tufte-table th.num {
+  text-align: right;
+  white-space: normal;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
 .tufte-table td.num {
   text-align: right;
   white-space: nowrap;
@@ -151,6 +166,25 @@
 .avoid-break {
   break-inside: avoid;
   page-break-inside: avoid;
+}
+
+.break-after-avoid {
+  break-after: avoid;
+  page-break-after: avoid;
+}
+
+.code-block {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 8pt;
+  line-height: 1.45;
+  background-color: #f8fafc;
+  border: 0.75pt solid #e2e8f0;
+  border-left: 3pt solid var(--os-green);
+  padding: 3mm 3.5mm;
+  margin-bottom: 3.5mm;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: #0f172a;
 }
 
 @media print {

@@ -47,62 +47,196 @@ function mapOutsideUrls(input: string, transform: (segment: string) => string): 
   return result || transform(input);
 }
 
+function mapOutsideCodeFences(input: string, transform: (chunk: string) => string): string {
+  if (!input) return input;
+  const lines = input.split('\n');
+  let inFence = false;
+  let normalBuffer: string[] = [];
+  const out: string[] = [];
+
+  const flushNormal = () => {
+    if (normalBuffer.length > 0) {
+      out.push(transform(normalBuffer.join('\n')));
+      normalBuffer = [];
+    }
+  };
+
+  for (const line of lines) {
+    if (/^\s*(?:```|~~~)/.test(line)) {
+      if (!inFence) {
+        flushNormal();
+        inFence = true;
+        out.push(line);
+      } else {
+        out.push(line);
+        inFence = false;
+      }
+      continue;
+    }
+    if (inFence) {
+      out.push(line);
+    } else {
+      normalBuffer.push(line);
+    }
+  }
+  flushNormal();
+  return out.join('\n');
+}
+
+export function stripHtmlComments(input: string): string {
+  if (!input) return input;
+  return mapOutsideCodeFences(input, (chunk) =>
+    chunk
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/\n{3,}/g, '\n\n'),
+  );
+}
+
+/**
+ * Cleans Google Gemini Deep Research / Google Docs copy-paste artifacts without rewriting prose:
+ * - Strips HTML comments outside fenced code blocks
+ * - Normalizes `●` / `▪` / `○` bullet glyphs to standard Markdown bullets
+ * - Converts `$CO_2$` / `CO_2` / `$NO_x$` / `$CH_4$` / `$N_2O$` into crisp Unicode subscripts
+ * - Strips dangling Google Docs footnote chip digits glued after punctuation (`.1`, `.”1`, `. 1` at EOL)
+ * - Removes standalone boilerplate disclaimers (e.g. "This is for informational purposes only...")
+ */
+export function cleanDeepResearchArtifacts(rawMarkdown: string): string {
+  if (!rawMarkdown) return rawMarkdown;
+
+  return mapOutsideCodeFences(rawMarkdown.replace(/\r\n/g, '\n'), (chunk) => {
+    const cleanedLines = chunk.split('\n').map((line) => {
+      const trimmed = line.trim();
+
+      // Strip HTML comment lines and inline comments
+      let out = line.replace(/<!--[\s\S]*?-->/g, '');
+      if (!out.trim()) {
+        return trimmed.startsWith('<!--') ? '' : out;
+      }
+
+      // Strip standalone Gemini medical/AI boilerplate disclaimer lines
+      if (
+        /^This is for informational purposes only\.?\s*(?:For medical advice or diagnosis, consult a professional\.?)?$/i.test(
+          out.trim(),
+        )
+      ) {
+        return '';
+      }
+
+      // Drop standalone orphaned footnote chip numbers (e.g. a lone "1" or "1, 2" between prose lines)
+      if (/^\s*[1-9]\d?(?:\s*,\s*[1-9]\d?)*\s*$/.test(out)) {
+        return '';
+      }
+
+      // Normalize Google Docs / PDF bullet glyphs (●, ▪, •) at line starts to Markdown `- `
+      out = out.replace(/^(\s*)[●▪•]\s+/, '$1- ');
+      out = out.replace(/^(\s*)[○◦]\s+/, '$1  - ');
+
+      return mapOutsideUrls(out, (segment) => {
+        let s = segment;
+
+        // Clean replacement characters (U+FFFD): restore Dutch hyphenation e.g. woonen -> woon- en
+        s = s.replace(/([a-zà-öø-ÿ])\uFFFD([a-zà-öø-ÿ])/gi, '$1- $2');
+        s = s.replace(/\uFFFD/g, '');
+
+        // Normalize LaTeX / ASCII chemical subscripts cleanly
+        s = s
+          .replace(/\$?\bCO_\{?2\}?\$?/g, 'CO₂')
+          .replace(/\$?\bNO_\{?x\}?\$?/gi, 'NOₓ')
+          .replace(/\$?\bCH_\{?4\}?\$?/g, 'CH₄')
+          .replace(/\$?\bN_\{?2\}?O\$?/g, 'N₂O')
+          .replace(/\$?\bPM_?\{?2[.,]5\}?\$?/gi, 'PM2,5');
+
+        // Strip Google Docs superscript footnote chips glued directly after closing punctuation
+        // Allows 4-digit years (e.g. "2024.1" at EOL or before next sentence) while protecting decimals like "4.1%" or "0.5"
+        s = s
+          .replace(/([^\d\s]|(?:19|20)\d{2})\.(?:[1-9]\d?(?:\s*,\s*[1-9]\d?)*)(?=\s*$|\s+[A-ZÀ-ÖØ-Þ"”’)]|[A-ZÀ-ÖØ-Þ"”’)])/g, '$1.')
+          .replace(/([!?…”")\]])(?:[1-9]\d?(?:\s*,\s*[1-9]\d?)*)(?=\s|$|[.,;:])/g, '$1')
+          .replace(/([.!?…”")\]])\s+[1-9]\d?(?=\s*$)/g, '$1');
+
+        return s;
+      });
+    });
+
+    return cleanedLines.join('\n').replace(/\n{3,}/g, '\n\n');
+  });
+}
+
 /**
  * Normalizes straight quotes and double hyphens into typographic curly quotes and en-dashes
- * without altering URLs, HTML tags, or numeric tokens, and cleans common PDF OCR spacing glitches.
+ * without altering URLs, fenced code blocks, or numeric tokens, and cleans common PDF/Docs glitches.
  */
 export function normalizeTypography(input: string): string {
   if (!input) return input;
 
-  return mapOutsideUrls(input, (segment) => {
-    let output = segment;
+  return mapOutsideCodeFences(input, (chunk) => {
+    const withoutComments = chunk.replace(/<!--[\s\S]*?-->/g, '');
+    return mapOutsideUrls(withoutComments, (segment) => {
+      let output = segment;
 
-    // Replace spaced double hyphens with en-dash (e.g. " -- " -> " – ")
-    output = output.replace(/\s--\s/g, ' – ');
+      // Clean chemical notations and stray replacement characters
+      output = output
+        .replace(/([a-zà-öø-ÿ])\uFFFD([a-zà-öø-ÿ])/gi, '$1- $2')
+        .replace(/\uFFFD/g, '')
+        .replace(/\$?\bCO_\{?2\}?\$?/g, 'CO₂')
+        .replace(/\$?\bNO_\{?x\}?\$?/gi, 'NOₓ')
+        .replace(/\$?\bCH_\{?4\}?\$?/g, 'CH₄')
+        .replace(/\$?\bN_\{?2\}?O\$?/g, 'N₂O')
+        .replace(/\$?\bPM_?\{?2[.,]5\}?\$?/gi, 'PM2,5');
 
-    // Replace straight double quotes around text with Dutch/typographic curly quotes
-    output = output.replace(/(^|[\s(\[„])"([^"\n]+)"/g, '$1“$2”');
+      // Strip stray superscript chips attached directly to punctuation
+      output = output
+        .replace(/([^\d\s]|(?:19|20)\d{2})\.(?:[1-9]\d?(?:\s*,\s*[1-9]\d?)*)(?=\s*$|\s+[A-ZÀ-ÖØ-Þ"”’)]|[A-ZÀ-ÖØ-Þ"”’)])/g, '$1.')
+        .replace(/([!?…”")\]])(?:[1-9]\d?(?:\s*,\s*[1-9]\d?)*)(?=\s|$|[.,;:])/g, '$1');
 
-    // Replace apostrophes inside words (e.g. alinea's, risico's, 't)
-    output = output.replace(/([a-zA-Z0-9À-ÿ])'([a-zA-Z0-9À-ÿ])/g, '$1’$2');
-    output = output.replace(/(^|\s)'([a-zA-ZÀ-ÿ])/g, '$1‘$2');
+      // Replace spaced double hyphens with en-dash (e.g. " -- " -> " – ")
+      output = output.replace(/\s--\s/g, ' – ');
 
-    // Strip leaked internal Pass-1 reference markers like "(Q005)", "(F006, F007)", "[F001]"
-    output = output
-      .replace(/\s*\((?:[FQ]\d{2,4}(?:\s*[,;\-–]\s*[FQ]\d{2,4})*)\)/g, '')
-      .replace(/\s*\[(?:[FQ]\d{2,4}(?:\s*[,;\-–]\s*[FQ]\d{2,4})*)\]/g, '');
+      // Replace straight double quotes around text with Dutch/typographic curly quotes
+      output = output.replace(/(^|[\s(\[„])"([^"\n]+)"/g, '$1“$2”');
 
-    // Fix missing space after colon or comma before words/acronyms outside URLs & decimals
-    output = output.replace(/([a-zA-ZÀ-ÿ]):([A-ZÀ-ÖØ-Þa-zà-öø-ÿ])/g, '$1: $2');
-    output = output.replace(
-      /([a-zA-ZÀ-ÿ0-9)]),([A-ZÀ-ÖØ-Þ]{2,}\b|[A-Za-zÀ-ÖØ-Þ][a-zà-öø-ÿ]{2,})/g,
-      '$1, $2',
-    );
+      // Replace apostrophes inside words (e.g. alinea's, risico's, 't)
+      output = output.replace(/([a-zA-Z0-9À-ÿ])'([a-zA-Z0-9À-ÿ])/g, '$1’$2');
+      output = output.replace(/(^|\s)'([a-zA-ZÀ-ÿ])/g, '$1‘$2');
 
-    // Fix unambiguous PDF extraction word-join & bullet-O glitches
-    output = output
-      .replace(/\bvoldoetjuridisch\b/gi, 'voldoet juridisch')
-      .replace(/\bdirectte\b/gi, 'direct te')
-      .replace(/\bdeBlesse\b/g, 'De Blesse')
-      .replace(/\boffractienaam\b/gi, 'of fractienaam')
-      .replace(/\bverifieerttekenbevoegdheid\b/gi, 'verifieert tekenbevoegdheid')
-      .replace(/\bnietlouter\b/gi, 'niet louter')
-      .replace(/\bMetingang\b/g, 'Met ingang')
-      .replace(/\bmetingang\b/g, 'met ingang')
-      .replace(/\bnietin\b/gi, 'niet in')
-      .replace(/\bDirectrealiseerbaar\b/g, 'Direct realiseerbaar')
-      .replace(/\bdirectrealiseerbaar\b/g, 'direct realiseerbaar')
-      .replace(/\btotregistratie\b/gi, 'tot registratie')
-      .replace(/\bvierlokale\b/gi, 'vier lokale')
-      .replace(/\bhetBOIP\b/gi, 'het BOIP')
-      .replace(/\bOQ([1-4]\s+20\d{2})\b/g, 'Q$1');
+      // Strip leaked internal Pass-1 reference markers like "(Q005)", "(F006, F007)", "[F001]"
+      output = output
+        .replace(/\s*\((?:[FQ]\d{2,4}(?:\s*[,;\-–]\s*[FQ]\d{2,4})*)\)/g, '')
+        .replace(/\s*\[(?:[FQ]\d{2,4}(?:\s*[,;\-–]\s*[FQ]\d{2,4})*)\]/g, '');
 
-    // Clean leftover space before sentence punctuation (after marker removal) & collapse double spaces
-    output = output
-      .replace(/\s+([.,;:!?])/g, '$1')
-      .replace(/([^\n ]) {2,}/g, '$1 ');
+      // Fix missing space after colon, comma, or closing paren before words/acronyms outside URLs & decimals
+      output = output.replace(/([a-zA-ZÀ-ÿ]):([A-ZÀ-ÖØ-Þa-zà-öø-ÿ])/g, '$1: $2');
+      output = output.replace(
+        /([a-zA-ZÀ-ÿ0-9)]),([A-ZÀ-ÖØ-Þ]{2,}\b|[A-Za-zÀ-ÖØ-Þ][a-zà-öø-ÿ]{2,})/g,
+        '$1, $2',
+      );
+      output = output.replace(/(\([^\n()]{2,}\))([A-ZÀ-ÖØ-Þa-zà-öø-ÿ])/g, '$1 $2');
+      output = output.replace(/([a-zà-öø-ÿ]{2,})\(([A-ZÀ-ÖØ-Þ])/g, '$1 ($2');
 
-    return output;
+      // Fix unambiguous PDF extraction word-join & bullet-O glitches
+      output = output
+        .replace(/\bvoldoetjuridisch\b/gi, 'voldoet juridisch')
+        .replace(/\bdirectte\b/gi, 'direct te')
+        .replace(/\bdeBlesse\b/g, 'De Blesse')
+        .replace(/\boffractienaam\b/gi, 'of fractienaam')
+        .replace(/\bverifieerttekenbevoegdheid\b/gi, 'verifieert tekenbevoegdheid')
+        .replace(/\bnietlouter\b/gi, 'niet louter')
+        .replace(/\bMetingang\b/g, 'Met ingang')
+        .replace(/\bmetingang\b/g, 'met ingang')
+        .replace(/\bnietin\b/gi, 'niet in')
+        .replace(/\bDirectrealiseerbaar\b/g, 'Direct realiseerbaar')
+        .replace(/\bdirectrealiseerbaar\b/gi, 'direct realiseerbaar')
+        .replace(/\btotregistratie\b/gi, 'tot registratie')
+        .replace(/\bvierlokale\b/gi, 'vier lokale')
+        .replace(/\bhetBOIP\b/gi, 'het BOIP')
+        .replace(/\bOQ([1-4]\s+20\d{2})\b/g, 'Q$1');
+
+      // Clean leftover space before sentence punctuation (after marker removal) & collapse double spaces
+      output = output
+        .replace(/\s+([.,;:!?])/g, '$1')
+        .replace(/([^\n ]) {2,}/g, '$1 ');
+
+      return output;
+    });
   });
 }
 
@@ -191,6 +325,13 @@ export function collectReportProse(report: ReportData): string {
     ...report.introduction.paragraphs,
   ];
 
+  for (const b of report.introduction.bullets ?? []) {
+    chunks.push(b.boldLead, b.text);
+  }
+  for (const t of report.introduction.tables ?? []) {
+    chunks.push(t.caption, ...t.headers, ...t.rows.flat(), t.unitAndSource ?? '');
+  }
+
   for (const item of report.items) {
     chunks.push(item.number, item.title, item.partyManifestoQuote, item.consensusContext);
     chunks.push(...item.proseParagraphs);
@@ -219,6 +360,12 @@ export function collectReportProse(report: ReportData): string {
   }
 
   chunks.push(...report.conclusion.paragraphs);
+  for (const b of report.conclusion.bullets ?? []) {
+    chunks.push(b.boldLead, b.text);
+  }
+  for (const t of report.conclusion.tables ?? []) {
+    chunks.push(t.caption, ...t.headers, ...t.rows.flat(), t.unitAndSource ?? '');
+  }
   if (report.conclusion.concreteAction) {
     chunks.push(
       report.conclusion.concreteAction.headline,
@@ -308,6 +455,25 @@ export function normalizeReportTypography(report: ReportData): ReportData {
       subtitle: normalizeTypography(report.introduction.subtitle),
       prioritiesBox: report.introduction.prioritiesBox.map(normalizeTypography),
       paragraphs: report.introduction.paragraphs.map(normalizeTypography),
+      ...(report.introduction.bullets
+        ? {
+            bullets: report.introduction.bullets.map((b) => ({
+              boldLead: normalizeTypography(b.boldLead),
+              text: normalizeTypography(b.text),
+            })),
+          }
+        : {}),
+      ...(report.introduction.tables
+        ? {
+            tables: report.introduction.tables.map((t) => ({
+              ...t,
+              caption: normalizeTypography(t.caption),
+              headers: t.headers.map(normalizeTypography),
+              rows: t.rows.map((row) => row.map(normalizeTypography)),
+              unitAndSource: t.unitAndSource ? normalizeTypography(t.unitAndSource) : undefined,
+            })),
+          }
+        : {}),
     },
     items: report.items.map((item) => ({
       ...item,
@@ -346,6 +512,25 @@ export function normalizeReportTypography(report: ReportData): ReportData {
       ...report.conclusion,
       title: normalizeTypography(report.conclusion.title),
       paragraphs: report.conclusion.paragraphs.map(normalizeTypography),
+      ...(report.conclusion.bullets
+        ? {
+            bullets: report.conclusion.bullets.map((b) => ({
+              boldLead: normalizeTypography(b.boldLead),
+              text: normalizeTypography(b.text),
+            })),
+          }
+        : {}),
+      ...(report.conclusion.tables
+        ? {
+            tables: report.conclusion.tables.map((t) => ({
+              ...t,
+              caption: normalizeTypography(t.caption),
+              headers: t.headers.map(normalizeTypography),
+              rows: t.rows.map((row) => row.map(normalizeTypography)),
+              unitAndSource: t.unitAndSource ? normalizeTypography(t.unitAndSource) : undefined,
+            })),
+          }
+        : {}),
       concreteAction: report.conclusion.concreteAction
         ? {
             headline: normalizeTypography(report.conclusion.concreteAction.headline),
@@ -354,7 +539,7 @@ export function normalizeReportTypography(report: ReportData): ReportData {
           }
         : null,
     },
-    bibliography: report.bibliography,
+    bibliography: report.bibliography.map((b) => normalizeTypography(b)),
   };
 }
 
@@ -420,7 +605,27 @@ export function parseInlineFormattingSegments(input: string): InlineFormatSegmen
 const BIB_TABLE_OR_VISUAL_REGEX =
   /^(?:\|.*|\[(?:visuele\s+statistiek|infographic|tabel)[^\]]*\])$/i;
 const BIB_PAGE_MARKER_REGEX = /^(?:pagina\s+\d+(?:\s+van\s+\d+)?|\d{1,3})$/i;
-const BIB_LIST_START_REGEX = /^(?:\[(\d{1,4})\]|(\d{1,4})[.)]|[-*•])\s+(.+)$/;
+const BIB_LIST_START_REGEX = /^(?:\[(\d{1,4})\]|(\d{1,4})[.)]|[-*•●])\s+(.+)$/;
+const BIB_HEADING_REGEX =
+  /^(?:#{1,4}\s*|\*\*)?(?:\d+\.?\s*)?(?:geconsolideerde\s+(?:literatuur|bronnen)(?:lijst)?|geciteerde?\s+werk(?:en)?|literatuurlijst|bronnen(?:lijst)?|bronvermelding|referenties)(?:\s*\([^)]*\))?(?:\*\*)?:?\s*$/i;
+
+function looksLikeStandaloneApaLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (trimmed.length < 18) return false;
+  if (/^(?:https?:\/\/|www\.)/i.test(trimmed)) return true;
+  // Unnumbered APA citation e.g. "Gemeente Steenwijkerland (2024). ..." or "Van der Meer, H. (2025)..."
+  return (
+    /^[A-ZÀ-ÖØ-Þ"“][^.\n]{2,120}\(\d{4}(?:,\s*[^)]+)?\)/.test(trimmed) ||
+    (/https?:\/\//i.test(trimmed) && /\(\d{4}\)|geraadpleegd|geopend\s+op/i.test(trimmed))
+  );
+}
+
+function splitInlineNumberedCitations(line: string): string[] {
+  // Split lines where Gemini/Docs collapsed "1. ... 2. ... 3. ..." into a single paragraph
+  const parts = line.split(/\s+(?=\d{1,3}\.\s+[A-ZÀ-ÖØ-Þ"“https])/);
+  if (parts.length <= 1) return [line];
+  return parts.map((p) => p.trim()).filter(Boolean);
+}
 
 function isUrlFragmentContinuation(existing: string, nextLine: string): boolean {
   const prev = existing.trimEnd();
@@ -473,10 +678,16 @@ function locateBibliographyBlock(rawMarkdown: string): {
   block: BibliographyBlock | null;
 } {
   if (!rawMarkdown) return { lines: [], block: null };
-  const lines = rawMarkdown.replace(/\r\n/g, '\n').split('\n');
+  const rawLines = rawMarkdown.replace(/\r\n/g, '\n').split('\n');
+  // Pre-expand collapsed inline-numbered bibliography lines within candidate regions
+  const lines = rawLines.flatMap((line) => {
+    const trimmed = line.trim();
+    if (/^\s*1\.\s+\S+.*\s+2\.\s+[A-ZÀ-ÖØ-Þ"“https]/.test(trimmed)) {
+      return splitInlineNumberedCitations(trimmed);
+    }
+    return [line];
+  });
 
-  const headingRegex =
-    /^(?:#{1,4}\s*)?(?:\d+\.?\s*)?(?:geciteerd\s+werk|literatuurlijst|bronnen(?:lijst)?|bronvermelding|referenties)(?:\s*\([^)]*\))?:?\s*$/i;
   const nextTopHeadingRegex = /^#{1,3}\s+\S/;
 
   const candidateHeadingIndices: number[] = [];
@@ -488,7 +699,7 @@ function locateBibliographyBlock(rawMarkdown: string): {
       continue;
     }
     if (scanInCodeFence) continue;
-    if (headingRegex.test(trimmed)) {
+    if (BIB_HEADING_REGEX.test(trimmed)) {
       candidateHeadingIndices.push(i);
     }
   }
@@ -498,21 +709,41 @@ function locateBibliographyBlock(rawMarkdown: string): {
     const idx = candidateHeadingIndices[c];
     let lookaheadListHits = 0;
     let lookInCodeFence = false;
-    for (let j = idx + 1; j < Math.min(lines.length, idx + 40); j++) {
+    for (let j = idx + 1; j < Math.min(lines.length, idx + 45); j++) {
       const t = lines[j].trim();
       if (/^(?:```|~~~)/.test(t)) {
         lookInCodeFence = !lookInCodeFence;
         continue;
       }
       if (lookInCodeFence || !t) continue;
-      if (nextTopHeadingRegex.test(t) && !headingRegex.test(t)) break;
+      if (nextTopHeadingRegex.test(t) && !BIB_HEADING_REGEX.test(t)) break;
       if (BIB_TABLE_OR_VISUAL_REGEX.test(t)) continue;
-      if (BIB_LIST_START_REGEX.test(t) || /https?:\/\//i.test(t)) {
+      if (BIB_LIST_START_REGEX.test(t) || /https?:\/\//i.test(t) || looksLikeStandaloneApaLine(t)) {
         lookaheadListHits++;
       }
     }
     if (lookaheadListHits > 0) {
       selectedStartIdx = idx;
+      // Walk backward to include an immediately preceding bibliography block (e.g., Geconsolideerde Literatuurlijst before Geciteerd werk)
+      for (let prevC = c - 1; prevC >= 0; prevC--) {
+        const prevIdx = candidateHeadingIndices[prevC];
+        let hasNonBibHeadingBetween = false;
+        let betweenInCode = false;
+        for (let k = prevIdx + 1; k < selectedStartIdx; k++) {
+          const bt = lines[k].trim();
+          if (/^(?:```|~~~)/.test(bt)) {
+            betweenInCode = !betweenInCode;
+            continue;
+          }
+          if (betweenInCode || !bt) continue;
+          if (nextTopHeadingRegex.test(bt) && !BIB_HEADING_REGEX.test(bt)) {
+            hasNonBibHeadingBetween = true;
+            break;
+          }
+        }
+        if (hasNonBibHeadingBetween) break;
+        selectedStartIdx = prevIdx;
+      }
       break;
     }
   }
@@ -540,7 +771,6 @@ function locateBibliographyBlock(rawMarkdown: string): {
 
     if (!trimmed) {
       insideRescuedTable = false;
-      // Peek ahead past blank lines and page numbers so a wrapped URL fragment (e.g. "eer_vervoer") isn't split into a fake entry
       if (currentEntry) {
         let peekIdx = i + 1;
         while (
@@ -558,9 +788,23 @@ function locateBibliographyBlock(rawMarkdown: string): {
       continue;
     }
 
-    if (nextTopHeadingRegex.test(trimmed) && !headingRegex.test(trimmed)) {
+    // Secondary bibliography heading (e.g. Geciteerd werk right after Geconsolideerde Literatuurlijst)
+    if (BIB_HEADING_REGEX.test(trimmed)) {
+      if (currentEntry) {
+        entries.push(currentEntry.trim());
+        currentEntry = '';
+      }
+      continue;
+    }
+
+    if (nextTopHeadingRegex.test(trimmed) && !BIB_HEADING_REGEX.test(trimmed)) {
       endLineIdx = i - 1;
       break;
+    }
+
+    // Strip HTML comments and Gemini medical disclaimer boilerplate if trailing
+    if (/^<!--[\s\S]*-->$/.test(trimmed) || /^This is for informational purposes only\./i.test(trimmed)) {
+      continue;
     }
 
     // Ignore stray PDF page markers like "19" or "Pagina 19 van 22"
@@ -592,7 +836,6 @@ function locateBibliographyBlock(rawMarkdown: string): {
     const startMatch = trimmed.match(BIB_LIST_START_REGEX);
     if (startMatch) {
       const candidateBody = startMatch[3].trim();
-      // Guard against orphaned 1-token URL fragments numbered as list items (e.g. "106. eer_vervoer")
       if (
         !/\s/.test(candidateBody) &&
         !/^https?:\/\//i.test(candidateBody) &&
@@ -612,10 +855,21 @@ function locateBibliographyBlock(rawMarkdown: string): {
       continue;
     }
 
+    // Unnumbered standalone APA entry starting on its own line after a complete previous entry
+    if (
+      currentEntry &&
+      (/[.)]\s*$/.test(currentEntry) || /https?:\/\/\S+$/.test(currentEntry)) &&
+      looksLikeStandaloneApaLine(trimmed) &&
+      !isUrlFragmentContinuation(currentEntry, trimmed)
+    ) {
+      entries.push(currentEntry.trim());
+      currentEntry = trimmed;
+      continue;
+    }
+
     if (currentEntry) {
       currentEntry = joinWrappedCitationLines(currentEntry, trimmed);
     } else {
-      // Avoid turning stray dangling single-token URL slugs into standalone bibliography entries
       if (
         !/\s/.test(trimmed) &&
         !/^https?:\/\//i.test(trimmed) &&

@@ -98,3 +98,75 @@ Vervolgtekst buiten het codeblok.`;
   assert.equal(report.items[1].title, 'Bestuurlijke borging');
 });
 
+test('parseMarkdownLocally formats Deep Research inline quotes, unknown/decimal consensus, intro tables, bulleted conclusion, and strips label-only headers', () => {
+  const md = `Hoofdstuk 4: Bestuurlijke Integriteit
+
+Dit onderzoek brengt bestuurlijke verhoudingen in beeld.
+
+| Indicator | Waarde |
+| :--- | :--- |
+| Transparantie | Hoog |
+| Tabel 1: Indicatoren bestuurlijk onderzoek | |
+
+1: Openbare Besluitvorming in Steenwijkerland
+Consensus: 56.7% (gematigd / verdeeld draagvlak)
+Onderbouwing (Kort & Puntig):
+- **Openbaarheid:** Stukken moeten standaard zeven dagen vooraf beschikbaar zijn.
+- Reguliere bullet zonder vetgedrukte kop.
+Bewijsvoering & APA-verwijzing:
+"De gemeenteraad publiceert alle besluitenlijsten direct digitaal na vaststelling." (Gemeente Steenwijkerland, 2025).
+"Niet van toepassing (zero-hallucinatie)."
+
+2: Kwalitatieve Afweging zonder Percentage
+Consensus: Onbekend / Diffuus (geen expliciete meting beschikbaar)
+Onderbouwing (Kort & Puntig): Kwalitatieve beschrijving van bestuurlijke cultuur.
+
+**De Hoofdconclusie van Hoofdstuk 4**
+- **Actiepunt 1:** Versterk de actieve openbaarheid van commissiestukken.
+- **Actiepunt 2:** Borg tijdige inspraak voor kleine kernen.
+
+## Geconsolideerde Literatuurlijst
+1. Gemeente Steenwijkerland (2025). Reglement van Orde. https://steenwijkerland.nl/reglement`;
+
+  const report = parseMarkdownLocally(md);
+
+  // Intro has prose + locked intro table, NO fabricated prioritiesBox from items
+  assert.equal(report.introduction.prioritiesBox.length, 0);
+  assert.equal(report.introduction.tables?.length, 1);
+  assert.equal(report.introduction.tables?.[0].caption, 'Tabel 1: Indicatoren bestuurlijk onderzoek');
+
+  // Item 1: decimal 56.7% meter active, raw Consensus line NOT duplicated in prose, empty label lines stripped, inline quote extracted, meta quote ignored
+  const item1 = report.items[0];
+  assert.equal(item1.showConsensusMeter, true);
+  assert.equal(item1.consensusPercentage, 56.7);
+  assert.ok(!item1.proseParagraphs.some((p) => p.includes('Consensus: 56')));
+  assert.ok(!item1.proseParagraphs.some((p) => /^Onderbouwing|^Bewijsvoering/.test(p)));
+  assert.equal(item1.analysisBullets.length, 2);
+  assert.equal(item1.evidenceQuotes.length, 1);
+  assert.ok(item1.evidenceQuotes[0].quote.includes('publiceert alle besluitenlijsten'));
+
+  // Item 2: Onbekend consensus keeps meter off and preserves readable prose; inline Onderbouwing text unwrapped
+  const item2 = report.items[1];
+  assert.equal(item2.showConsensusMeter, false);
+  assert.ok(item2.proseParagraphs.some((p) => p.includes('Consensus:** Onbekend')));
+  assert.ok(item2.proseParagraphs.some((p) => p.includes('Kwalitatieve beschrijving')));
+
+  // Conclusion bullets preserved
+  assert.equal(report.conclusion.bullets?.length, 2);
+  assert.equal(report.conclusion.bullets?.[0].boldLead, 'Actiepunt 1');
+});
+
+test('parseMarkdownLocally isolates standalone bold subheadings on their own paragraph', () => {
+  const md = `# Technisch Dossier
+1. Kaartlagen
+**Kadastrale koppeling en brongebruik**
+Alle kaarten worden rechtstreeks bevraagd zonder dataverlies.`;
+
+  const report = parseMarkdownLocally(md);
+  assert.deepEqual(report.items[0].proseParagraphs, [
+    '**Kadastrale koppeling en brongebruik**',
+    'Alle kaarten worden rechtstreeks bevraagd zonder dataverlies.',
+  ]);
+});
+
+

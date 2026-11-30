@@ -10,7 +10,12 @@ import type {
   ReportTable,
   TocEntry,
 } from '../types/report';
-import { normalizeTypography, parseInlineFormattingSegments } from './editorialPipeline';
+import {
+  normalizeTypography,
+  parseInlineFormattingSegments,
+  stripHtmlComments,
+} from './editorialPipeline';
+import { extractTrailingCaptionRow } from './documentSkeleton';
 import {
   deduplicateBibliographyEntries,
   isCaptionJustHeaderList,
@@ -64,7 +69,10 @@ function asString(value: unknown, fallback = ''): string {
 
 function asStringArray(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
-  return value.filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0);
+  return value
+    .filter((entry): entry is string => typeof entry === 'string')
+    .map((entry) => stripHtmlComments(entry).trim())
+    .filter((entry) => entry.length > 0);
 }
 
 function normalizeArchetype(value: unknown, fallback: PageArchetype = 'A3_ANALYSIS_MARGIN'): PageArchetype {
@@ -231,7 +239,7 @@ function normalizeTables(value: unknown, sectionTitle = ''): ReportTable[] {
       const headers = Array.isArray(obj.headers)
         ? obj.headers.map((h) => (typeof h === 'string' ? h.trim() : String(h ?? '').trim()))
         : [];
-      const rows = Array.isArray(obj.rows)
+      const rawRows = Array.isArray(obj.rows)
         ? obj.rows
             .filter((r): r is unknown[] => Array.isArray(r))
             .map((row) =>
@@ -239,11 +247,16 @@ function normalizeTables(value: unknown, sectionTitle = ''): ReportTable[] {
             )
             .filter((row) => row.some((cell) => cell.length > 0) && !isChartAxisTickRow(row))
         : [];
+      const trailingMeta = extractTrailingCaptionRow(rawRows);
+      const rows = trailingMeta.rows;
       let caption = asString(obj.caption).trim();
+      if (trailingMeta.extractedCaption && (!caption || isCaptionJustHeaderList(caption, headers) || caption.endsWith('kerncijfers') || caption.endsWith('kernoverzicht'))) {
+        caption = trailingMeta.extractedCaption;
+      }
       if (isCaptionJustHeaderList(caption, headers)) {
         caption = sectionTitle ? `${sectionTitle} — kernoverzicht` : '';
       }
-      const unitAndSource = cleanUnitAndSource(asString(obj.unitAndSource));
+      const unitAndSource = cleanUnitAndSource(asString(obj.unitAndSource) || trailingMeta.extractedSource || '');
       if (headers.length === 0 && rows.length === 0) return null;
       if (isUiNoiseTable(caption, headers, rows)) return null;
       return { caption, headers, rows, unitAndSource };
@@ -636,18 +649,30 @@ export function normalizeReportData(
   // Deduplicate identical or near-identical infographic tables accidentally emitted across different sections
   deduplicateTablesAcrossSections(items);
 
+  const introTitle = asString(rawIntro.title).trim() || 'Inleiding';
+  const introBullets = normalizeBullets(rawIntro.bullets);
+  const introTables = normalizeTables(rawIntro.tables, introTitle);
+
+  const conclusionTitle = asString(rawConclusion.title).trim() || 'Conclusie';
+  const conclusionBullets = normalizeBullets(rawConclusion.bullets);
+  const conclusionTables = normalizeTables(rawConclusion.tables, conclusionTitle);
+
   return {
     cover,
     introduction: {
-      title: asString(rawIntro.title).trim() || 'Inleiding',
+      title: introTitle,
       subtitle: asString(rawIntro.subtitle),
       prioritiesBox: asStringArray(rawIntro.prioritiesBox).slice(0, 3),
       paragraphs: asStringArray(rawIntro.paragraphs),
+      ...(introBullets.length > 0 ? { bullets: introBullets } : {}),
+      ...(introTables.length > 0 ? { tables: introTables } : {}),
     },
     items,
     conclusion: {
-      title: asString(rawConclusion.title).trim() || 'Conclusie',
+      title: conclusionTitle,
       paragraphs: asStringArray(rawConclusion.paragraphs),
+      ...(conclusionBullets.length > 0 ? { bullets: conclusionBullets } : {}),
+      ...(conclusionTables.length > 0 ? { tables: conclusionTables } : {}),
       concreteAction: normalizeConcreteAction(rawConclusion.concreteAction),
     },
     bibliography: deduplicateBibliographyEntries(asStringArray(source.bibliography)),
@@ -823,7 +848,33 @@ export function groupItemsIntoSheets(
   return { sheets, itemToSheetOffset };
 }
 
-export function buildTableOfContents(report: ReportData): TocEntry[] {
+export function hasIntroductionContent(report: ReportData): boolean {
+  return (
+    report.introduction.paragraphs.length > 0 ||
+    report.introduction.prioritiesBox.length > 0 ||
+    (report.introduction.bullets?.length ?? 0) > 0 ||
+    (report.introduction.tables?.length ?? 0) > 0
+  );
+}
+
+export function hasConclusionContent(report: ReportData): boolean {
+  return (
+    report.conclusion.paragraphs.length > 0 ||
+    (report.conclusion.bullets?.length ?? 0) > 0 ||
+    (report.conclusion.tables?.length ?? 0) > 0 ||
+    Boolean(report.conclusion.concreteAction)
+  );
+}
+
+export function hasLongUnbrokenToken(text: string): boolean {
+  return /https?:\/\/\S+|[^\s]{23,}/i.test(text);
+}
+
+export function buildTableOfContents(
+  report: ReportData,
+  options?: { omitEmpty?: boolean },
+): TocEntry[] {
+  const omitEmpty = options?.omitEmpty ?? false;
   const entries: TocEntry[] = report.items.map((item, idx) => ({
     numberLabel: item.number,
     title: item.title,
@@ -833,28 +884,44 @@ export function buildTableOfContents(report: ReportData): TocEntry[] {
   }));
 
   const conclusionPage = 4 + report.items.length;
-  entries.push({
-    numberLabel: '—',
-    title: report.conclusion.title || 'Conclusie',
-    anchorId: 'conclusie',
-    kind: 'conclusion',
-    pageHint: conclusionPage,
-  });
+  if (!omitEmpty || hasConclusionContent(report)) {
+    entries.push({
+      numberLabel: '—',
+      title: report.conclusion.title || 'Conclusie',
+      anchorId: 'conclusie',
+      kind: 'conclusion',
+      pageHint: conclusionPage,
+    });
+  }
 
-  entries.push({
-    numberLabel: '—',
-    title: 'Literatuurlijst',
-    anchorId: 'literatuurlijst',
-    kind: 'bibliography',
-    pageHint: conclusionPage + 1,
-  });
+  if (!omitEmpty || report.bibliography.length > 0) {
+    entries.push({
+      numberLabel: '—',
+      title: 'Literatuurlijst',
+      anchorId: 'literatuurlijst',
+      kind: 'bibliography',
+      pageHint: conclusionPage + 1,
+    });
+  }
 
   return entries;
 }
 
+function getLongestWordLength(text: string): number {
+  const withoutUrls = text.replace(/https?:\/\/\S+/gi, '');
+  const words = withoutUrls.split(/[\s/\-–—]+/).filter(Boolean);
+  let maxLen = 0;
+  for (const w of words) {
+    const clean = w.replace(/^[*_“"'(]+|[*_”"'),.:;!?]+$/g, '');
+    if (clean.length > maxLen) maxLen = clean.length;
+  }
+  return maxLen;
+}
+
 /**
  * Computes balanced proportional column widths (summing to 100%) so fixed-layout
- * print tables fit 172mm cleanly and wrap long PDOK/API URLs without horizontal overflow.
+ * print tables fit 172mm cleanly, never collide multi-word headers or crush
+ * adjacent words into single letters, and still wrap long PDOK/API URLs cleanly.
  */
 export function computeTableColumnWidths(headers: string[], rows: string[][]): string[] {
   const colCount = Math.max(headers.length, rows[0]?.length ?? 0);
@@ -862,31 +929,122 @@ export function computeTableColumnWidths(headers: string[], rows: string[][]): s
   if (colCount === 1) return ['100%'];
 
   const weights: number[] = [];
-  for (let c = 0; c < colCount; c++) {
-    const header = headers[c] ?? '';
-    const cellValues = rows.map((r) => (r[c] ?? '').trim());
-    const lengths = [header.length, ...cellValues.map((v) => v.length)].sort((a, b) => a - b);
-    const p80 = lengths[Math.min(lengths.length - 1, Math.floor(lengths.length * 0.8))] ?? header.length;
-    const allNumericOrShort =
-      cellValues.every((v) => !v || (isNumericCell(v) && v.length <= 15)) &&
-      header.length <= 16;
+  const floors: number[] = [];
 
-    const minW = allNumericOrShort ? 8 : 14;
-    const w = allNumericOrShort ? Math.max(minW, Math.min(18, p80 + 4)) : Math.max(minW, Math.min(54, p80 + 6));
-    weights.push(w);
+  for (let c = 0; c < colCount; c++) {
+    const header = (headers[c] ?? '').trim();
+    const cellValues = rows.map((r) => (r[c] ?? '').trim());
+    const effectiveLengths = [
+      Math.max(header.length, 4),
+      ...cellValues.map((v) => {
+        if (/https?:\/\//i.test(v)) return Math.min(48, Math.max(24, v.length * 0.65));
+        return v.length;
+      }),
+    ].sort((a, b) => a - b);
+
+    const p80 =
+      effectiveLengths[
+        Math.min(effectiveLengths.length - 1, Math.floor(effectiveLengths.length * 0.8))
+      ] ?? header.length;
+
+    const maxHeaderWord = getLongestWordLength(header);
+    const maxDataWord = Math.min(20, Math.max(0, ...cellValues.map(getLongestWordLength)));
+    const allNumericOrShort =
+      cellValues.every((v) => !v || (isNumericCell(v) && v.length <= 16)) &&
+      header.length <= 18;
+
+    const minPct = Math.min(
+      Math.floor(85 / colCount),
+      Math.max(
+        allNumericOrShort ? 9 : 13,
+        Math.round(Math.max(maxHeaderWord * 1.15, maxDataWord * 0.95)),
+      ),
+    );
+    floors.push(minPct);
+
+    const rawWeight = allNumericOrShort
+      ? Math.max(minPct, Math.min(20, Math.max(p80 + 4, header.length * 0.95)))
+      : Math.max(minPct, Math.min(46, p80 + 6));
+    weights.push(rawWeight);
   }
 
   const total = weights.reduce((acc, w) => acc + w, 0) || colCount;
-  const pcts = weights.map((w) => Math.max(8, Math.round((w / total) * 1000) / 10));
-  const sum = pcts.reduce((acc, p) => acc + p, 0);
-  if (pcts.length > 0 && Math.abs(sum - 100) > 0.05) {
-    pcts[pcts.length - 1] = Math.round((pcts[pcts.length - 1] + (100 - sum)) * 10) / 10;
+  const pcts = weights.map((w, idx) =>
+    Math.max(floors[idx], Math.round((w / total) * 1000) / 10),
+  );
+
+  // Rebalance excess above 100% proportionally from columns above their floor
+  let sum = pcts.reduce((acc, p) => acc + p, 0);
+  if (Math.abs(sum - 100) > 0.05) {
+    const adjustableIndices = pcts
+      .map((p, idx) => ({ idx, slack: Math.max(0, p - floors[idx]) }))
+      .filter((x) => (sum > 100 ? x.slack > 0.2 : true));
+    const totalSlack = adjustableIndices.reduce((acc, x) => acc + (sum > 100 ? x.slack : pcts[x.idx]), 0);
+    if (totalSlack > 0) {
+      const diff = sum - 100;
+      for (const x of adjustableIndices) {
+        const share = (sum > 100 ? x.slack : pcts[x.idx]) / totalSlack;
+        pcts[x.idx] = Math.round((pcts[x.idx] - diff * share) * 10) / 10;
+      }
+      sum = pcts.reduce((acc, p) => acc + p, 0);
+    }
+    if (Math.abs(sum - 100) > 0.05) {
+      let widestIdx = 0;
+      for (let idx = 1; idx < pcts.length; idx++) {
+        if (pcts[idx] > pcts[widestIdx]) widestIdx = idx;
+      }
+      pcts[widestIdx] = Math.round((pcts[widestIdx] + (100 - sum)) * 10) / 10;
+    }
   }
+
   return pcts.map((p) => `${p}%`);
 }
 
+function renderHtmlTable(table: ReportTable): string {
+  const colWidths = computeTableColumnWidths(table.headers, table.rows);
+  const colgroupHtml =
+    colWidths.length > 0
+      ? `<colgroup>${colWidths.map((w) => `<col style="width: ${w};" />`).join('')}</colgroup>`
+      : '';
+  return `<figure class="os-table-wrap">
+      ${table.caption ? `<figcaption class="os-table-title">${renderFormattedHtml(table.caption)}</figcaption>` : ''}
+      <table class="os-tufte-table">
+        ${colgroupHtml}
+        <thead>
+          <tr>${table.headers
+            .map(
+              (h, hIdx) =>
+                `<th${table.rows.some((r) => isNumericCell(r[hIdx] ?? '')) ? ' class="num"' : ''}>${renderFormattedHtml(h)}</th>`,
+            )
+            .join('')}</tr>
+        </thead>
+        <tbody>
+          ${table.rows
+            .map(
+              (row) =>
+                `<tr>${row
+                  .map((cell) => {
+                    const cls = isNumericCell(cell)
+                      ? 'num'
+                      : hasLongUnbrokenToken(cell)
+                        ? 'break-url'
+                        : '';
+                    return `<td${cls ? ` class="${cls}"` : ''}>${renderFormattedHtml(cell)}</td>`;
+                  })
+                  .join('')}</tr>`,
+            )
+            .join('\n          ')}
+        </tbody>
+      </table>
+      ${table.unitAndSource ? `<div class="os-table-source">${renderFormattedHtml(table.unitAndSource)}</div>` : ''}
+    </figure>`;
+}
+
 export function generateStandaloneWebHtml(report: ReportData): string {
-  const toc = buildTableOfContents(report);
+  const toc = buildTableOfContents(report, { omitEmpty: true });
+  const showIntro = hasIntroductionContent(report);
+  const showConclusion = hasConclusionContent(report);
+  const showBibliography = report.bibliography.length > 0;
 
   const prioritiesHtml =
     report.introduction.prioritiesBox.length > 0
@@ -965,40 +1123,7 @@ export function generateStandaloneWebHtml(report: ReportData): string {
     </aside>`
           : '';
 
-      const tablesHtml = item.tables
-        .map((table) => {
-          const colWidths = computeTableColumnWidths(table.headers, table.rows);
-          const colgroupHtml =
-            colWidths.length > 0
-              ? `<colgroup>${colWidths.map((w) => `<col style="width: ${w};" />`).join('')}</colgroup>`
-              : '';
-          return `<figure class="os-table-wrap">
-      ${table.caption ? `<figcaption class="os-table-title">${renderFormattedHtml(table.caption)}</figcaption>` : ''}
-      <table class="os-tufte-table">
-        ${colgroupHtml}
-        <thead>
-          <tr>${table.headers
-            .map(
-              (h, hIdx) =>
-                `<th${table.rows.some((r) => isNumericCell(r[hIdx] ?? '')) ? ' class="num"' : ''}>${renderFormattedHtml(h)}</th>`,
-            )
-            .join('')}</tr>
-        </thead>
-        <tbody>
-          ${table.rows
-            .map(
-              (row) =>
-                `<tr>${row
-                  .map((cell) => `<td${isNumericCell(cell) ? ' class="num"' : ''}>${renderFormattedHtml(cell)}</td>`)
-                  .join('')}</tr>`,
-            )
-            .join('\n          ')}
-        </tbody>
-      </table>
-      ${table.unitAndSource ? `<div class="os-table-source">${renderFormattedHtml(table.unitAndSource)}</div>` : ''}
-    </figure>`;
-        })
-        .join('\n    ');
+      const tablesHtml = item.tables.map(renderHtmlTable).join('\n    ');
 
       const evidenceHtml =
         item.evidenceQuotes.length > 0
@@ -1044,6 +1169,34 @@ export function generateStandaloneWebHtml(report: ReportData): string {
     })
     .join('\n\n  ');
 
+  const introBulletsHtml =
+    (report.introduction.bullets?.length ?? 0) > 0
+      ? `<ul class="os-bullets">
+        ${report.introduction.bullets!
+          .map(
+            (b) =>
+              `<li>${b.boldLead ? `<strong>${renderFormattedHtml(b.boldLead)}</strong> ` : ''}${renderFormattedHtml(b.text)}</li>`,
+          )
+          .join('\n        ')}
+      </ul>`
+      : '';
+
+  const introTablesHtml = (report.introduction.tables ?? []).map(renderHtmlTable).join('\n    ');
+
+  const conclusionBulletsHtml =
+    (report.conclusion.bullets?.length ?? 0) > 0
+      ? `<ul class="os-bullets">
+        ${report.conclusion.bullets!
+          .map(
+            (b) =>
+              `<li>${b.boldLead ? `<strong>${renderFormattedHtml(b.boldLead)}</strong> ` : ''}${renderFormattedHtml(b.text)}</li>`,
+          )
+          .join('\n        ')}
+      </ul>`
+      : '';
+
+  const conclusionTablesHtml = (report.conclusion.tables ?? []).map(renderHtmlTable).join('\n    ');
+
   const conclusionActionHtml = report.conclusion.concreteAction
     ? `<div class="os-action-box">
       <div class="os-box-kicker">Concreet resultaat / Raadswerk · ${escapeHtml(report.conclusion.concreteAction.proposedInstrument)}</div>
@@ -1057,7 +1210,7 @@ export function generateStandaloneWebHtml(report: ReportData): string {
       ? `<ol class="os-bib-list">
       ${report.bibliography.map((ref) => `<li>${renderFormattedHtml(ref)}</li>`).join('\n      ')}
     </ol>`
-      : '<p class="os-muted">Geen literatuurverwijzingen opgegeven.</p>';
+      : '';
 
   return `<!DOCTYPE html>
 <html lang="nl">
@@ -1265,7 +1418,8 @@ export function generateStandaloneWebHtml(report: ReportData): string {
       border-collapse: collapse;
       font-size: 0.88rem;
       font-variant-numeric: lining-nums tabular-nums;
-      overflow-wrap: anywhere;
+      overflow-wrap: break-word;
+      word-break: normal;
     }
     .os-tufte-table thead th {
       text-align: left;
@@ -1274,14 +1428,23 @@ export function generateStandaloneWebHtml(report: ReportData): string {
       color: var(--os-green);
       border-top: 2px solid var(--os-green);
       border-bottom: 1.5px solid var(--os-green);
-      overflow-wrap: anywhere;
+      overflow-wrap: break-word;
+      word-break: normal;
+      hyphens: auto;
     }
     .os-tufte-table td {
       padding: 0.55rem 0.75rem;
       border-bottom: 1px solid var(--os-border);
-      overflow-wrap: anywhere;
+      overflow-wrap: break-word;
+      word-break: normal;
+      hyphens: auto;
     }
-    .os-tufte-table th.num, .os-tufte-table td.num { text-align: right; white-space: nowrap; }
+    .os-tufte-table td.break-url {
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    .os-tufte-table th.num { text-align: right; }
+    .os-tufte-table td.num { text-align: right; white-space: nowrap; }
     .os-tufte-table tbody tr:nth-child(even) { background: var(--os-slate); }
     .os-table-source {
       font-family: 'Plus Jakarta Sans', sans-serif;
@@ -1335,14 +1498,16 @@ export function generateStandaloneWebHtml(report: ReportData): string {
       </div>
     </header>
 
-    <section class="os-intro">
+    ${showIntro ? `<section class="os-intro">
       <h2>${escapeHtml(report.introduction.title)}</h2>
       ${report.introduction.subtitle ? `<p class="os-subtitle">${escapeHtml(report.introduction.subtitle)}</p>` : ''}
       ${prioritiesHtml}
       <div class="os-prose">
         ${report.introduction.paragraphs.map((p) => `<p>${renderFormattedHtml(p)}</p>`).join('\n        ')}
       </div>
-    </section>
+      ${introBulletsHtml}
+      ${introTablesHtml}
+    </section>` : ''}
 
     <nav class="os-toc" aria-label="Inhoudsopgave">
       <h2>Inhoudsopgave</h2>
@@ -1353,19 +1518,21 @@ export function generateStandaloneWebHtml(report: ReportData): string {
 
     ${itemsHtml}
 
-    <section id="conclusie" class="os-conclusion">
+    ${showConclusion ? `<section id="conclusie" class="os-conclusion">
       <h2>${escapeHtml(report.conclusion.title)}</h2>
       <div class="os-prose">
         ${report.conclusion.paragraphs.map((p) => `<p>${renderFormattedHtml(p)}</p>`).join('\n        ')}
       </div>
+      ${conclusionBulletsHtml}
+      ${conclusionTablesHtml}
       ${conclusionActionHtml}
-    </section>
+    </section>` : ''}
 
-    <section id="literatuurlijst" class="os-bib">
+    ${showBibliography ? `<section id="literatuurlijst" class="os-bib">
       <h2>Literatuurlijst</h2>
       ${bibliographyHtml}
       <div class="os-colofon">${escapeHtml(report.cover.colofon)}</div>
-    </section>
+    </section>` : `<div class="os-colofon">${escapeHtml(report.cover.colofon)}</div>`}
   </article>
 </body>
 </html>`;

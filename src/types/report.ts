@@ -20,6 +20,8 @@ export interface ReportIntroduction {
   subtitle: string;
   prioritiesBox: string[];
   paragraphs: string[];
+  bullets?: AnalysisBullet[];
+  tables?: ReportTable[];
 }
 
 export interface AnalysisBullet {
@@ -69,6 +71,8 @@ export interface ReportItem {
 export interface ReportConclusion {
   title: string;
   paragraphs: string[];
+  bullets?: AnalysisBullet[];
+  tables?: ReportTable[];
   concreteAction?: ConcreteAction | null;
 }
 

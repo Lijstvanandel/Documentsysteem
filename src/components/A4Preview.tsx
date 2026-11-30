@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState } from 'react';
-import type { ReportData } from '../types/report';
+import type { AnalysisBullet, ReportData, ReportTable } from '../types/report';
 import { parseInlineFormattingSegments } from '../utils/editorialPipeline';
 import {
   buildTableOfContents,
@@ -7,6 +7,9 @@ import {
   computeTableColumnWidths,
   getMeterBadgeHeader,
   groupItemsIntoSheets,
+  hasConclusionContent,
+  hasIntroductionContent,
+  hasLongUnbrokenToken,
   isNumericCell,
 } from '../utils/reportHelpers';
 
@@ -37,11 +40,160 @@ function InlineFormattedText({ text }: { text: string }) {
   );
 }
 
-function RunningHeader({
-  chapterTitle,
+function stripFencedCodeDelimiters(rawBlock: string): string {
+  const lines = rawBlock.replace(/\r\n/g, '\n').split('\n');
+  if (lines.length > 0 && /^(?:```|~~~)/.test(lines[0].trim())) {
+    lines.shift();
+  }
+  if (lines.length > 0 && /^(?:```|~~~)\s*$/.test(lines[lines.length - 1].trim())) {
+    lines.pop();
+  }
+  return lines.join('\n');
+}
+
+function ProseParagraphList({
+  paragraphs,
+  measureClass = '',
+  leadFirst = false,
 }: {
-  chapterTitle: string;
+  paragraphs: string[];
+  measureClass?: string;
+  leadFirst?: boolean;
 }) {
+  if (paragraphs.length === 0) return null;
+  return (
+    <div className="space-y-3">
+      {paragraphs.map((paragraph, idx) => {
+        const trimmed = paragraph.trim();
+        if (/^(?:```|~~~)/.test(trimmed)) {
+          return (
+            <pre key={idx} className="code-block">
+              <code>{stripFencedCodeDelimiters(paragraph)}</code>
+            </pre>
+          );
+        }
+
+        const boldHeadingMatch = trimmed.match(/^\*\*([^*]{2,140})\*\*$/);
+        if (boldHeadingMatch && !boldHeadingMatch[1].trim().endsWith('.')) {
+          return (
+            <h4
+              key={idx}
+              className={`break-after-avoid font-sans text-[12.5px] font-bold text-[#143627] pt-1.5 tracking-tight ${measureClass}`}
+            >
+              {boldHeadingMatch[1].trim()}
+            </h4>
+          );
+        }
+
+        return (
+          <p
+            key={idx}
+            className={`dossier-prose ${measureClass} ${
+              leadFirst && idx === 0 ? 'text-[11pt] leading-[1.45] text-slate-900' : ''
+            }`}
+          >
+            <InlineFormattedText text={paragraph} />
+          </p>
+        );
+      })}
+    </div>
+  );
+}
+
+function BulletList({
+  bullets,
+  measureClass = '',
+}: {
+  bullets: AnalysisBullet[];
+  measureClass?: string;
+}) {
+  if (bullets.length === 0) return null;
+  return (
+    <ul
+      className={`list-disc pl-5 space-y-2 text-[12.5px] leading-[1.6] text-slate-800 marker:text-[#EAB308] ${measureClass}`}
+    >
+      {bullets.map((bullet, bIdx) => (
+        <li key={bIdx} className="avoid-break">
+          {bullet.boldLead && (
+            <strong className="font-bold text-[#143627]">
+              <InlineFormattedText text={bullet.boldLead} />{' '}
+            </strong>
+          )}
+          <span>
+            <InlineFormattedText text={bullet.text} />
+          </span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function ReportTableFigure({ table }: { table: ReportTable }) {
+  const colWidths = computeTableColumnWidths(table.headers, table.rows);
+  return (
+    <figure
+      className={`${table.rows.length <= 3 ? 'avoid-break' : ''} min-w-0 max-w-full space-y-1.5 pt-1 clear-both`}
+    >
+      {table.caption && (
+        <figcaption className="break-after-avoid text-[11.5px] font-bold text-[#143627] [overflow-wrap:break-word]">
+          <InlineFormattedText text={table.caption} />
+        </figcaption>
+      )}
+      <table className="tufte-table">
+        {colWidths.length > 0 && (
+          <colgroup>
+            {colWidths.map((width, cIdx) => (
+              <col key={cIdx} style={{ width }} />
+            ))}
+          </colgroup>
+        )}
+        <thead>
+          <tr>
+            {table.headers.map((header, hIdx) => {
+              const colIsNum = table.rows.some((r) => isNumericCell(r[hIdx] ?? ''));
+              return (
+                <th key={hIdx} className={colIsNum ? 'num' : ''}>
+                  <InlineFormattedText text={header} />
+                </th>
+              );
+            })}
+          </tr>
+        </thead>
+        <tbody>
+          {table.rows.map((row, rIdx) => (
+            <tr key={rIdx}>
+              {row.map((cell, cIdx) => {
+                const cellClass = isNumericCell(cell)
+                  ? 'num'
+                  : hasLongUnbrokenToken(cell)
+                    ? 'break-url'
+                    : '';
+                return (
+                  <td key={cIdx} className={cellClass}>
+                    <InlineFormattedText text={cell} />
+                  </td>
+                );
+              })}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {table.unitAndSource && (
+        <div
+          className={`text-[10.5px] text-slate-500 pt-0.5 ${
+            hasLongUnbrokenToken(table.unitAndSource)
+              ? '[overflow-wrap:anywhere]'
+              : '[overflow-wrap:break-word]'
+          }`}
+        >
+          <InlineFormattedText text={table.unitAndSource} />
+        </div>
+      )}
+    </figure>
+  );
+}
+
+function RunningHeader({ chapterTitle }: { chapterTitle: string }) {
   return (
     <div className="screen-running-chrome flex items-center justify-between gap-4 pb-2.5 mb-5 border-b border-[#E2E8F0] text-[10px] text-slate-500">
       <span className="font-semibold tracking-wider uppercase text-slate-500 whitespace-nowrap shrink-0">
@@ -82,10 +234,21 @@ export function A4Preview({ report, zoom, onPaginationMeasured }: A4PreviewProps
   const onPaginationMeasuredRef = useRef(onPaginationMeasured);
   onPaginationMeasuredRef.current = onPaginationMeasured;
 
-  const toc = buildTableOfContents(report);
+  const showIntro = hasIntroductionContent(report);
+  const showConclusion = hasConclusionContent(report);
+  const showBibliography = report.bibliography.length > 0;
+
+  const toc = buildTableOfContents(report, { omitEmpty: true });
   const { sheets: itemSheets, itemToSheetOffset } = groupItemsIntoSheets(report.items, pagePerItem);
-  const fallbackConclusionPage = 4 + itemSheets.length;
-  const fallbackTotalPages = fallbackConclusionPage + 1;
+
+  const sheetKeys: string[] = [
+    'cover',
+    ...(showIntro ? ['intro'] : []),
+    'toc',
+    ...itemSheets.map((_, i) => `item:${i}`),
+    ...(showConclusion ? ['conclusion'] : []),
+    ...(showBibliography ? ['bibliography'] : []),
+  ];
 
   useLayoutEffect(() => {
     const container = pagesContainerRef.current;
@@ -173,19 +336,25 @@ export function A4Preview({ report, zoom, onPaginationMeasured }: A4PreviewProps
       cancelAnimationFrame(rafId);
       observer?.disconnect();
     };
-  }, [report, pagePerItem]);
+  }, [report, pagePerItem, showIntro, showConclusion, showBibliography]);
 
+  const fallbackTotalPages = sheetKeys.length;
   const totalPages = pageLayout?.totalPages ?? fallbackTotalPages;
-  const introPageNumber = pageLayout?.starts[1] ?? 2;
-  const tocPageNumber = pageLayout?.starts[2] ?? 3;
+
+  const getSheetPageNumber = (key: string): number => {
+    const idx = sheetKeys.indexOf(key);
+    if (idx === -1) return 1;
+    return pageLayout?.starts[idx] ?? idx + 1;
+  };
+
+  const introPageNumber = getSheetPageNumber('intro');
+  const tocPageNumber = getSheetPageNumber('toc');
   const getItemPageNumber = (idx: number) => {
     const sheetOffset = itemToSheetOffset[idx] ?? 0;
-    return pageLayout?.starts[3 + sheetOffset] ?? 4 + sheetOffset;
+    return getSheetPageNumber(`item:${sheetOffset}`);
   };
-  const conclusionPageNumber =
-    pageLayout?.starts[3 + itemSheets.length] ?? fallbackConclusionPage;
-  const bibliographyPageNumber =
-    pageLayout?.starts[4 + itemSheets.length] ?? fallbackTotalPages;
+  const conclusionPageNumber = getSheetPageNumber('conclusion');
+  const bibliographyPageNumber = getSheetPageNumber('bibliography');
 
   const scrollToSection = (anchorId: string) => {
     const el = document.getElementById(anchorId);
@@ -317,66 +486,71 @@ export function A4Preview({ report, zoom, onPaginationMeasured }: A4PreviewProps
               </div>
             </section>
 
-            {/* PAGINA 2: INLEIDING (A2_OPENING) */}
-            <section
-              id="inleiding"
-              aria-label="Inleiding"
-              className="a4-sheet print-page-break"
-            >
-              <RunningHeader chapterTitle={report.cover.chapterLabel || report.cover.title} />
+            {/* INLEIDING (A2_OPENING) — alleen getoond indien het brondocument inleidende inhoud bevat */}
+            {showIntro && (
+              <section
+                id="inleiding"
+                aria-label="Inleiding"
+                className="a4-sheet print-page-break"
+              >
+                <RunningHeader chapterTitle={report.cover.chapterLabel || report.cover.title} />
 
-              <div data-sheet-body className="space-y-3.5">
-                <div className="border-b border-[#D9E2DD] pb-2.5">
-                  <div className="text-xs font-bold tracking-wide text-[#A16207] mb-1">
-                    {report.cover.chapterLabel}
-                  </div>
-                  <h2 className="text-2xl font-extrabold text-[#143627]">
-                    {report.introduction.title || 'Inleiding'}
-                  </h2>
-                  {report.introduction.subtitle && (
-                    <p className="text-sm font-medium text-slate-600 mt-1">
-                      {report.introduction.subtitle}
-                    </p>
-                  )}
-                </div>
-
-                {/* Prioriteiten-samenvattingsbox (A2 Systeem-1 anker) */}
-                {report.introduction.prioritiesBox.length > 0 && (
-                  <div className="avoid-break bg-[#F2F6F4] border-l-4 border-[#143627] px-5 py-3 space-y-1.5">
-                    <div className="text-[11px] font-bold tracking-wide uppercase text-[#143627]">
-                      Kernprioriteiten in dit hoofdstuk
+                <div data-sheet-body className="space-y-3.5">
+                  <div className="border-b border-[#D9E2DD] pb-2.5 break-after-avoid">
+                    <div className="text-xs font-bold tracking-wide text-[#A16207] mb-1">
+                      {report.cover.chapterLabel}
                     </div>
-                    <ul className="list-disc pl-4 space-y-1 text-[12.5px] leading-snug text-slate-800 marker:text-[#EAB308]">
-                      {report.introduction.prioritiesBox.map((point, idx) => (
-                        <li key={idx}>
-                          <InlineFormattedText text={point} />
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-
-                <div className="dossier-prose max-w-[132mm]">
-                  {report.introduction.paragraphs.length > 0 ? (
-                    report.introduction.paragraphs.map((paragraph, idx) => (
-                      <p key={idx} className={idx === 0 ? 'text-[11pt] leading-[1.45] text-slate-900' : ''}>
-                        <InlineFormattedText text={paragraph} />
+                    <h2 className="text-2xl font-extrabold text-[#143627]">
+                      {report.introduction.title || 'Inleiding'}
+                    </h2>
+                    {report.introduction.subtitle && (
+                      <p className="text-sm font-medium text-slate-600 mt-1">
+                        {report.introduction.subtitle}
                       </p>
-                    ))
-                  ) : (
-                    <p className="italic text-slate-400">
-                      Nog geen inleidende tekst beschikbaar.
-                    </p>
-                  )}
-                </div>
-              </div>
+                    )}
+                  </div>
 
-              <RunningFooter
-                dossierCode={report.cover.dossierCode}
-                pageNumber={introPageNumber}
-                totalPages={totalPages}
-              />
-            </section>
+                  {/* Prioriteiten-samenvattingsbox (A2 Systeem-1 anker) */}
+                  {report.introduction.prioritiesBox.length > 0 && (
+                    <div className="avoid-break bg-[#F2F6F4] border-l-4 border-[#143627] px-5 py-3 space-y-1.5">
+                      <div className="text-[11px] font-bold tracking-wide uppercase text-[#143627]">
+                        Kernprioriteiten in dit hoofdstuk
+                      </div>
+                      <ul className="list-disc pl-4 space-y-1 text-[12.5px] leading-snug text-slate-800 marker:text-[#EAB308]">
+                        {report.introduction.prioritiesBox.map((point, idx) => (
+                          <li key={idx}>
+                            <InlineFormattedText text={point} />
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  <ProseParagraphList
+                    paragraphs={report.introduction.paragraphs}
+                    measureClass="max-w-[135mm]"
+                    leadFirst
+                  />
+
+                  {report.introduction.bullets && report.introduction.bullets.length > 0 && (
+                    <BulletList
+                      bullets={report.introduction.bullets}
+                      measureClass="max-w-[135mm]"
+                    />
+                  )}
+
+                  {report.introduction.tables?.map((table, tIdx) => (
+                    <ReportTableFigure key={tIdx} table={table} />
+                  ))}
+                </div>
+
+                <RunningFooter
+                  dossierCode={report.cover.dossierCode}
+                  pageNumber={introPageNumber}
+                  totalPages={totalPages}
+                />
+              </section>
+            )}
 
             {/* INHOUDSOPGAVE */}
             <section
@@ -390,7 +564,8 @@ export function A4Preview({ report, zoom, onPaginationMeasured }: A4PreviewProps
                 <div className="border-b border-[#D9E2DD] pb-3">
                   <h2 className="text-2xl font-extrabold text-[#143627]">Inhoudsopgave</h2>
                   <p className="text-xs text-slate-500 mt-1">
-                    Overzicht van alle genummerde beleidspunten, conclusie en bronverantwoording
+                    Overzicht van alle genummerde beleidspunten{showConclusion ? ', conclusie' : ''}
+                    {showBibliography ? ' en bronverantwoording' : ''}
                   </p>
                 </div>
 
@@ -458,7 +633,7 @@ export function A4Preview({ report, zoom, onPaginationMeasured }: A4PreviewProps
                   : pagePerItem
                     ? `${sheetGroup.items[0].item.number} · ${sheetGroup.items[0].item.title}`
                     : report.cover.chapterLabel || report.cover.title;
-              const sheetPageNumber = pageLayout?.starts[3 + sheetIdx] ?? 4 + sheetIdx;
+              const sheetPageNumber = getSheetPageNumber(`item:${sheetIdx}`);
 
               return (
                 <section
@@ -487,95 +662,104 @@ export function A4Preview({ report, zoom, onPaginationMeasured }: A4PreviewProps
               );
             })}
 
-            {/* CONCLUSIE (op nieuwe pagina, A5_DECISION_ACTION) */}
-            <section
-              id="conclusie"
-              aria-label="Conclusie"
-              className="a4-sheet print-page-break"
-            >
-              <RunningHeader chapterTitle={report.conclusion.title || 'Conclusie'} />
+            {/* CONCLUSIE (alleen getoond indien inhoud aanwezig is) */}
+            {showConclusion && (
+              <section
+                id="conclusie"
+                aria-label="Conclusie"
+                className="a4-sheet print-page-break"
+              >
+                <RunningHeader chapterTitle={report.conclusion.title || 'Conclusie'} />
 
-              <div data-sheet-body className="space-y-6">
-                <div className="border-b border-[#D9E2DD] pb-3">
-                  <div className="text-xs font-bold tracking-wide text-[#A16207] mb-1">
-                    Bestuurlijke synthese
+                <div data-sheet-body className="space-y-5">
+                  <div className="border-b border-[#D9E2DD] pb-3 break-after-avoid">
+                    <div className="text-xs font-bold tracking-wide text-[#A16207] mb-1">
+                      Bestuurlijke synthese
+                    </div>
+                    <h2 className="text-2xl font-extrabold text-[#143627]">
+                      {report.conclusion.title || 'Conclusie'}
+                    </h2>
                   </div>
-                  <h2 className="text-2xl font-extrabold text-[#143627]">
-                    {report.conclusion.title || 'Conclusie'}
-                  </h2>
-                </div>
 
-                <div className="dossier-prose max-w-[132mm]">
-                  {report.conclusion.paragraphs.length > 0 ? (
-                    report.conclusion.paragraphs.map((paragraph, idx) => (
-                      <p key={idx}>
-                        <InlineFormattedText text={paragraph} />
-                      </p>
-                    ))
-                  ) : (
-                    <p className="italic text-slate-400">Nog geen conclusie ingevuld.</p>
+                  <ProseParagraphList
+                    paragraphs={report.conclusion.paragraphs}
+                    measureClass="max-w-[135mm]"
+                  />
+
+                  {report.conclusion.bullets && report.conclusion.bullets.length > 0 && (
+                    <BulletList
+                      bullets={report.conclusion.bullets}
+                      measureClass="max-w-[135mm]"
+                    />
+                  )}
+
+                  {report.conclusion.tables?.map((table, tIdx) => (
+                    <ReportTableFigure key={tIdx} table={table} />
+                  ))}
+
+                  {report.conclusion.concreteAction && (
+                    <ConcreteActionCard action={report.conclusion.concreteAction} />
+                  )}
+
+                  {report.cover.colofon && (
+                    <div className="avoid-break pt-4 border-t border-[#E2E8F0] text-[11px] text-slate-500 max-w-[135mm]">
+                      <span className="font-semibold text-[#143627]">Redactionele verantwoording: </span>
+                      {report.cover.colofon}
+                    </div>
                   )}
                 </div>
 
-                {report.conclusion.concreteAction && (
-                  <ConcreteActionCard action={report.conclusion.concreteAction} />
-                )}
+                <RunningFooter
+                  dossierCode={report.cover.dossierCode}
+                  pageNumber={conclusionPageNumber}
+                  totalPages={totalPages}
+                />
+              </section>
+            )}
 
-                {report.cover.colofon && (
-                  <div className="avoid-break pt-4 border-t border-[#E2E8F0] text-[11px] text-slate-500">
-                    <span className="font-semibold text-[#143627]">Redactionele verantwoording: </span>
-                    {report.cover.colofon}
+            {/* LITERATUURLIJST (alleen getoond indien bronnen aanwezig zijn) */}
+            {showBibliography && (
+              <section
+                id="literatuurlijst"
+                aria-label="Literatuurlijst"
+                className="a4-sheet print-page-break"
+              >
+                <RunningHeader chapterTitle="Literatuurlijst" />
+
+                <div data-sheet-body className="space-y-5">
+                  <div className="border-b border-[#D9E2DD] pb-3 break-after-avoid">
+                    <div className="text-xs font-bold tracking-wide text-[#A16207] mb-1">
+                      Bronverantwoording (APA)
+                    </div>
+                    <h2 className="text-2xl font-extrabold text-[#143627]">Literatuurlijst</h2>
                   </div>
-                )}
-              </div>
 
-              <RunningFooter
-                dossierCode={report.cover.dossierCode}
-                pageNumber={conclusionPageNumber}
-                totalPages={totalPages}
-              />
-            </section>
-
-            {/* LITERATUURLIJST (op nieuwe pagina) */}
-            <section
-              id="literatuurlijst"
-              aria-label="Literatuurlijst"
-              className="a4-sheet print-page-break"
-            >
-              <RunningHeader chapterTitle="Literatuurlijst" />
-
-              <div data-sheet-body className="space-y-5">
-                <div className="border-b border-[#D9E2DD] pb-3">
-                  <div className="text-xs font-bold tracking-wide text-[#A16207] mb-1">
-                    Bronverantwoording (APA)
-                  </div>
-                  <h2 className="text-2xl font-extrabold text-[#143627]">Literatuurlijst</h2>
-                </div>
-
-                {report.bibliography.length > 0 ? (
                   <ol
                     data-testid="bibliography-list"
-                    className="list-decimal pl-10 space-y-2.5 text-[11.5px] leading-[1.55] text-slate-800 [overflow-wrap:anywhere]"
+                    className="list-decimal pl-10 space-y-2.5 text-[11.5px] leading-[1.55] text-slate-800"
                   >
                     {report.bibliography.map((entry, idx) => (
-                      <li key={idx} className="pl-1.5">
+                      <li
+                        key={idx}
+                        className={`pl-1.5 ${
+                          hasLongUnbrokenToken(entry)
+                            ? '[overflow-wrap:anywhere]'
+                            : '[overflow-wrap:break-word]'
+                        }`}
+                      >
                         <InlineFormattedText text={entry} />
                       </li>
                     ))}
                   </ol>
-                ) : (
-                  <p className="text-sm italic text-slate-400">
-                    Geen APA-verwijzingen opgenomen.
-                  </p>
-                )}
-              </div>
+                </div>
 
-              <RunningFooter
-                dossierCode={report.cover.dossierCode}
-                pageNumber={bibliographyPageNumber}
-                totalPages={totalPages}
-              />
-            </section>
+                <RunningFooter
+                  dossierCode={report.cover.dossierCode}
+                  pageNumber={bibliographyPageNumber}
+                  totalPages={totalPages}
+                />
+              </section>
+            )}
           </div>
         </div>
       </div>
@@ -610,11 +794,12 @@ function StandpuntContent({ item }: { item: ReportData['items'][number] }) {
       : 0;
 
   const hasMarginNotes = item.marginNotes.length > 0;
+  const proseMeasureClass = hasMarginNotes ? '' : 'max-w-[135mm]';
 
   return (
     <article className="space-y-5">
       {/* Genummerde Layer-Cake titel in bosgroen (#143627) */}
-      <header className="border-b-2 border-[#143627] pb-2.5 flex items-baseline gap-3">
+      <header className="break-after-avoid border-b-2 border-[#143627] pb-2.5 flex items-baseline gap-3">
         <span className="text-xl font-extrabold font-mono text-[#EAB308] tabular-nums shrink-0">
           {item.number}
         </span>
@@ -673,7 +858,7 @@ function StandpuntContent({ item }: { item: ReportData['items'][number] }) {
         </div>
       )}
 
-      {/* Asymmetrische analysekolom (114mm hoofdkolom + 50mm rechter margekolom) */}
+      {/* Asymmetrische analysekolom (114mm hoofdkolom + 50mm rechter margekolom), of optimale 135mm leesbreedte */}
       {(item.proseParagraphs.length > 0 || item.analysisBullets.length > 0) && (
         <div className={hasMarginNotes ? 'asym-flow clearfix' : ''}>
           {hasMarginNotes &&
@@ -696,116 +881,49 @@ function StandpuntContent({ item }: { item: ReportData['items'][number] }) {
               </aside>
             ))}
 
-          {item.proseParagraphs.length > 0 && (
-            <div className="dossier-prose">
-              {item.proseParagraphs.map((paragraph, pIdx) => (
-                <p key={pIdx}>
-                  <InlineFormattedText text={paragraph} />
-                </p>
-              ))}
-            </div>
-          )}
+          <ProseParagraphList
+            paragraphs={item.proseParagraphs}
+            measureClass={proseMeasureClass}
+          />
 
           {item.analysisBullets.length > 0 && (
             <div className="space-y-2 mt-3">
-              <h3 className="text-sm font-bold text-[#143627] tracking-tight">
+              <h3 className="break-after-avoid text-sm font-bold text-[#143627] tracking-tight">
                 Onderbouwing
               </h3>
-              <ul className="list-disc pl-5 space-y-2 text-[12.5px] leading-[1.6] text-slate-800 marker:text-[#EAB308]">
-                {item.analysisBullets.map((bullet, bIdx) => (
-                  <li key={bIdx}>
-                    {bullet.boldLead && (
-                      <strong className="font-bold text-[#143627]">
-                        <InlineFormattedText text={bullet.boldLead} />{' '}
-                      </strong>
-                    )}
-                    <span>
-                      <InlineFormattedText text={bullet.text} />
-                    </span>
-                  </li>
-                ))}
-              </ul>
+              <BulletList bullets={item.analysisBullets} measureClass={proseMeasureClass} />
             </div>
           )}
         </div>
       )}
 
       {/* Volle zetspiegel (172mm) voor rustig Tufte/Few tabelontwerp */}
-      {item.tables.map((table, tIdx) => {
-        const colWidths = computeTableColumnWidths(table.headers, table.rows);
-        return (
-          <figure
-            key={tIdx}
-            className={`${table.rows.length <= 3 ? 'avoid-break' : ''} min-w-0 max-w-full space-y-1.5 pt-1 clear-both`}
-          >
-            {table.caption && (
-              <figcaption className="text-[11.5px] font-bold text-[#143627] [overflow-wrap:anywhere]">
-                <InlineFormattedText text={table.caption} />
-              </figcaption>
-            )}
-            <table className="tufte-table">
-              {colWidths.length > 0 && (
-                <colgroup>
-                  {colWidths.map((width, cIdx) => (
-                    <col key={cIdx} style={{ width }} />
-                  ))}
-                </colgroup>
-              )}
-              <thead>
-                <tr>
-                  {table.headers.map((header, hIdx) => {
-                    const colIsNum = table.rows.some((r) => isNumericCell(r[hIdx] ?? ''));
-                    return (
-                      <th key={hIdx} className={colIsNum ? 'num' : '[overflow-wrap:anywhere]'}>
-                        <InlineFormattedText text={header} />
-                      </th>
-                    );
-                  })}
-                </tr>
-              </thead>
-              <tbody>
-                {table.rows.map((row, rIdx) => (
-                  <tr key={rIdx}>
-                    {row.map((cell, cIdx) => {
-                      const numCell = isNumericCell(cell);
-                      return (
-                        <td
-                          key={cIdx}
-                          className={numCell ? 'num' : '[overflow-wrap:anywhere]'}
-                        >
-                          <InlineFormattedText text={cell} />
-                        </td>
-                      );
-                    })}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-            {table.unitAndSource && (
-              <div className="text-[10.5px] text-slate-500 pt-0.5 [overflow-wrap:anywhere]">
-                <InlineFormattedText text={table.unitAndSource} />
-              </div>
-            )}
-          </figure>
-        );
-      })}
+      {item.tables.map((table, tIdx) => (
+        <ReportTableFigure key={tIdx} table={table} />
+      ))}
 
-      {/* Bewijsvoering & APA-verwijzing */}
+      {/* Bewijsvoering & APA-verwijzing: splitst netjes over pagina's per afzonderlijk citaatblok */}
       {item.evidenceQuotes.length > 0 && (
-        <div className="avoid-break clear-both bg-[#F2F6F4] border border-[#D9E2DD] rounded-sm p-3.5 space-y-2.5">
-          <h3 className="text-xs font-bold text-[#143627]">
+        <div className="clear-both bg-[#F2F6F4] border border-[#D9E2DD] rounded-sm p-3.5 space-y-2.5">
+          <h3 className="break-after-avoid text-xs font-bold text-[#143627]">
             Bewijsvoering &amp; APA-verwijzing
           </h3>
           <div className="divide-y divide-[#D9E2DD] space-y-2.5">
             {item.evidenceQuotes.map((eq, qIdx) => (
-              <div key={qIdx} className={qIdx > 0 ? 'pt-2.5' : ''}>
+              <div key={qIdx} className={`avoid-break ${qIdx > 0 ? 'pt-2.5' : ''}`}>
                 {eq.quote && (
-                  <p className="dossier-prose text-[11.5px] italic text-slate-800">
+                  <p className="dossier-prose max-w-[135mm] text-[11.5px] italic text-slate-800">
                     &ldquo;<InlineFormattedText text={eq.quote} />&rdquo;
                   </p>
                 )}
                 {eq.apaCitation && (
-                  <p className="text-[11px] text-slate-600 mt-1 font-medium [overflow-wrap:anywhere]">
+                  <p
+                    className={`text-[11px] text-slate-600 mt-1 font-medium ${
+                      hasLongUnbrokenToken(eq.apaCitation)
+                        ? '[overflow-wrap:anywhere]'
+                        : '[overflow-wrap:break-word]'
+                    }`}
+                  >
                     <InlineFormattedText text={eq.apaCitation} />
                   </p>
                 )}

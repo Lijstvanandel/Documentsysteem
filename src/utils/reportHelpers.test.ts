@@ -448,3 +448,77 @@ test('normalizeTypography inserts missing space after comma before uppercase acr
   );
 });
 
+test('computeTableColumnWidths protects multi-word headers and narrow text columns from letter-wrapping crush alongside long descriptions', () => {
+  const widths = computeTableColumnWidths(
+    ['Politieke Fractie', 'Aantal Zetels', 'Kernstandpunt en Toelichting', 'Sleutelfiguren'],
+    [
+      [
+        'Buiten',
+        '8',
+        'Sterke focus op het vitaal houden van kleine dorpskernen met langjarige woningbouwprogrammering en verbetering van polderwegen.',
+        'Jan Janssen',
+      ],
+      [
+        'VVD',
+        '3',
+        'Inzetten op ondernemersklimaat en deregulering rond bedrijventerreinen.',
+        'Piet Bakker',
+      ],
+    ],
+  );
+  assert.equal(widths.length, 4);
+  const nums = widths.map((w) => parseFloat(w));
+  const sum = nums.reduce((a, b) => a + b, 0);
+  assert.ok(Math.abs(sum - 100) < 0.25, `Expected sum ~100, got ${sum}`);
+  // Every column gets at least 11% width so "Politieke Fractie" & "Aantal Zetels" never collide and "Buiten" never wraps letter-by-letter
+  assert.ok(nums[0] >= 13, `Col 0 width too narrow: ${nums[0]}`);
+  assert.ok(nums[1] >= 10, `Col 1 width too narrow: ${nums[1]}`);
+  assert.ok(nums[3] >= 13, `Col 3 width too narrow: ${nums[3]}`);
+});
+
+test('buildTableOfContents({ omitEmpty: true }) and generateStandaloneWebHtml omit empty intro, conclusion, and bibliography while preserving intro/conclusion bullets and tables', () => {
+  const emptyShell = normalizeReportData({
+    cover: { title: 'Alleen Standpunten' },
+    items: [{ number: '1', title: 'Enige Sectie', proseParagraphs: ['Inhoud.'] }],
+  });
+
+  const compactToc = buildTableOfContents(emptyShell, { omitEmpty: true });
+  assert.equal(compactToc.length, 1);
+  assert.equal(compactToc[0].kind, 'item');
+
+  const compactHtml = generateStandaloneWebHtml(emptyShell);
+  assert.ok(!compactHtml.includes('class="os-intro"'));
+  assert.ok(!compactHtml.includes('id="conclusie"'));
+  assert.ok(!compactHtml.includes('id="literatuurlijst"'));
+
+  const richReport = normalizeReportData({
+    cover: { title: 'Volledig Rapport' },
+    introduction: {
+      title: 'Inleiding',
+      paragraphs: ['Context <!-- verborgen noot --> tekst.'],
+      tables: [
+        {
+          caption: 'Introductietabel',
+          headers: ['Aspect', 'Score'],
+          rows: [['Bereik', '100%']],
+        },
+      ],
+    },
+    items: [{ number: '1', title: 'Kernpunt', proseParagraphs: ['Analyse.'] }],
+    conclusion: {
+      title: 'Conclusie',
+      paragraphs: [],
+      bullets: [{ boldLead: 'Actie', text: 'Direct uitvoeren.' }],
+    },
+  });
+
+  const richToc = buildTableOfContents(richReport, { omitEmpty: true });
+  assert.equal(richToc.length, 2); // item 1 + conclusion (with bullets), no empty bib
+  const richHtml = generateStandaloneWebHtml(richReport);
+  assert.ok(!richHtml.includes('<!-- verborgen noot -->'));
+  assert.ok(richHtml.includes('Introductietabel'));
+  assert.ok(richHtml.includes('Direct uitvoeren.'));
+  assert.ok(!richHtml.includes('id="literatuurlijst"'));
+});
+
+
