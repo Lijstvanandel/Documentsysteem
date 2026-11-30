@@ -277,7 +277,6 @@ export function extractLockedTablesFromMarkdown(
         });
       }
       lastHeadingOrCaption = '';
-      activeSubheading = '';
       continue;
     }
 
@@ -285,7 +284,9 @@ export function extractLockedTablesFromMarkdown(
       trimmed.length > 0 &&
       trimmed.length <= 115 &&
       !/^#{1,2}\s+/.test(trimmed) &&
+      !/^!\[/.test(trimmed) &&
       !trimmed.endsWith('.') &&
+      (!trimmed.endsWith(':') || TABLE_CAPTION_PREFIX_REGEX.test(trimmed)) &&
       !trimmed.startsWith('-')
         ? trimmed.replace(/^\*\*|\*\*$/g, '').trim()
         : '';
@@ -700,7 +701,9 @@ export function extractDocumentSkeleton(
       }
 
       // Check whether candidateHeading is a genuine chapter or a nested subcard/backwards jump
-      const numMatch: RegExpMatchArray | null = candidateHeading.match(/^(\d+(?:\.\d+)*)\\?[.:)]?\s+(.+)$/);
+      const numMatch: RegExpMatchArray | null = candidateHeading.match(
+        /^(?:(?:Hoofdstuk|Fase|Sectie|Paragraaf|Module)\s+)?(\d+(?:\.\d+)*)\\?[.:–\-)]?\s+(.+)$/i,
+      );
       if (numMatch) {
         const rawNum: string = numMatch[1].trim();
         const rawTitle: string = numMatch[2].replace(/^\*\*|\*\*$/g, '').trim();
@@ -765,10 +768,19 @@ export function extractDocumentSkeleton(
       lastExplicitParts = [autoCounter];
       seenSectionNumbers.add(assignedNum);
       autoCounter++;
+      const cleanSectionTitle = candidateHeading
+        .replace(
+          new RegExp(
+            `^(?:Hoofdstuk|Deel|Fase|Onderdeel|Sectie|Paragraaf|Stap|Module)\\s+${assignedNum}\\\\?[.:\\-–—)]?\\s+`,
+            'i',
+          ),
+          '',
+        )
+        .trim();
       activeSlot = {
         kind: 'section',
         number: assignedNum,
-        title: candidateHeading,
+        title: cleanSectionTitle || candidateHeading,
         lines: [],
         fromH2: Boolean(h2),
       };

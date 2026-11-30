@@ -1,6 +1,9 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import type { AnalysisBullet, ReportData, ReportTable } from '../types/report';
-import { parseInlineFormattingSegments } from '../utils/editorialPipeline';
+import {
+  bindNonBreakingUnits,
+  parseInlineFormattingSegments,
+} from '../utils/editorialPipeline';
 import {
   buildTableOfContents,
   computeSectionPageStarts,
@@ -22,7 +25,7 @@ interface A4PreviewProps {
 }
 
 function InlineFormattedText({ text }: { text: string }) {
-  const segments = parseInlineFormattingSegments(text);
+  const segments = parseInlineFormattingSegments(bindNonBreakingUnits(text));
   return (
     <>
       {segments.map((seg, idx) =>
@@ -34,6 +37,13 @@ function InlineFormattedText({ text }: { text: string }) {
           <em key={idx} className="italic">
             {seg.value}
           </em>
+        ) : seg.type === 'sup' ? (
+          <sup
+            key={idx}
+            className="text-[0.72em] font-sans font-semibold text-[#143627] ml-[0.5px] align-super leading-none"
+          >
+            {seg.value}
+          </sup>
         ) : (
           <span key={idx}>{seg.value}</span>
         ),
@@ -57,40 +67,50 @@ function InlineBulletTree({
   nodes,
   measureClass = '',
   nested = false,
+  compact = false,
 }: {
   nodes: InlineBulletNode[];
   measureClass?: string;
   nested?: boolean;
+  compact?: boolean;
 }) {
   return (
     <ul
       className={
         nested
-          ? 'list-[circle] pl-4 mt-1.5 space-y-1 text-[11.5px] leading-[1.52] text-slate-700 marker:text-slate-500'
-          : `list-disc pl-5 space-y-1.5 dossier-prose marker:text-[#EAB308] ${measureClass}`
+          ? 'list-none pl-4 mt-1.5 space-y-1 text-[11.5px] leading-[1.52] text-slate-700'
+          : `list-none pl-1 ${compact ? 'space-y-1 text-[9.5pt] leading-[1.36]' : 'space-y-1.5'} dossier-prose ${measureClass}`
       }
     >
       {nodes.map((node, idx) => {
-        const isShortLeaf = node.children.length === 0 && node.lines.join(' ').length < 220;
+        const isShortLeaf = node.children.length === 0 && node.lines.join(' ').length < 260;
         return (
-          <li key={idx} className={isShortLeaf ? 'avoid-break' : ''}>
-            {node.lines.map((line, lIdx) => (
-              <span
-                key={lIdx}
-                className={
-                  hasLongUnbrokenToken(line)
-                    ? 'block [overflow-wrap:anywhere]'
-                    : lIdx > 0
-                      ? 'block mt-0.5'
-                      : 'inline'
-                }
-              >
-                <InlineFormattedText text={line} />
-              </span>
-            ))}
-            {node.children.length > 0 && (
-              <InlineBulletTree nodes={node.children} nested={true} />
-            )}
+          <li key={idx} className={`${isShortLeaf ? 'avoid-break' : ''} flex items-baseline gap-2.5`}>
+            <span
+              aria-hidden="true"
+              className={`${nested ? 'text-slate-500' : 'text-[#EAB308]'} font-bold select-none shrink-0 leading-none`}
+            >
+              {nested ? '◦' : '•'}
+            </span>
+            <div className="min-w-0 flex-1">
+              {node.lines.map((line, lIdx) => (
+                <span
+                  key={lIdx}
+                  className={
+                    hasLongUnbrokenToken(line)
+                      ? 'block [overflow-wrap:anywhere]'
+                      : lIdx > 0
+                        ? 'block mt-0.5'
+                        : 'inline'
+                  }
+                >
+                  <InlineFormattedText text={line} />
+                </span>
+              ))}
+              {node.children.length > 0 && (
+                <InlineBulletTree nodes={node.children} nested={true} compact={compact} />
+              )}
+            </div>
           </li>
         );
       })}
@@ -98,32 +118,65 @@ function InlineBulletTree({
   );
 }
 
+function isTableLeadInParagraph(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 240 || !trimmed.endsWith(':')) return false;
+  if (/^\*\*([^*]{2,140})\*\*$/.test(trimmed)) return false;
+  if (/^(?:```|~~~|!\[|\[\[OS_TABLE_\d+\]\])/.test(trimmed)) return false;
+  if (parseInlineBulletBlock(raw)) return false;
+  return true;
+}
+
 function ProseParagraphList({
   paragraphs,
   measureClass = '',
   leadFirst = false,
+  compact = false,
   tables = [],
   onRenderTable,
 }: {
   paragraphs: string[];
   measureClass?: string;
   leadFirst?: boolean;
+  compact?: boolean;
   tables?: ReportTable[];
   onRenderTable?: (idx: number) => void;
 }) {
   if (paragraphs.length === 0) return null;
   return (
-    <div className="space-y-2.5">
+    <div className={compact ? 'space-y-1.5' : 'space-y-2.5'}>
       {paragraphs.map((paragraph, idx) => {
         const trimmed = paragraph.trim();
+
+        // If this paragraph is a short lead-in ending in ':' right before an inline table,
+        // ReportTableFigure renders it inside the figure so it never orphans at a page bottom.
+        if (
+          isTableLeadInParagraph(paragraph) &&
+          idx + 1 < paragraphs.length &&
+          /^\[\[OS_TABLE_(\d+)\]\]$/.test(paragraphs[idx + 1].trim())
+        ) {
+          const nextTableIdx = Number(paragraphs[idx + 1].trim().match(/^\[\[OS_TABLE_(\d+)\]\]$/)![1]);
+          if (tables[nextTableIdx]) {
+            return null;
+          }
+        }
 
         const inlineTableMatch = trimmed.match(/^\[\[OS_TABLE_(\d+)\]\]$/);
         if (inlineTableMatch) {
           const tableIdx = Number(inlineTableMatch[1]);
           const targetTable = tables[tableIdx];
           if (!targetTable) return null;
+          const prevPara = idx > 0 ? paragraphs[idx - 1] : '';
+          const attachedLeadIn = isTableLeadInParagraph(prevPara) ? prevPara : undefined;
           onRenderTable?.(tableIdx);
-          return <ReportTableFigure key={`tbl-${idx}-${tableIdx}`} table={targetTable} />;
+          return (
+            <ReportTableFigure
+              key={`tbl-${idx}-${tableIdx}`}
+              table={targetTable}
+              leadInParagraph={attachedLeadIn}
+              leadInMeasureClass={measureClass}
+            />
+          );
         }
 
         if (/^(?:```|~~~)/.test(trimmed)) {
@@ -138,17 +191,23 @@ function ProseParagraphList({
           /^!\[([^\]]*)\]\((data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+)\)$/i,
         );
         if (imageMatch) {
-          const altText = imageMatch[1].trim();
+          const rawAlt = imageMatch[1].trim();
+          const isMeaningfulCaption =
+            rawAlt.length > 0 &&
+            rawAlt.length <= 100 &&
+            !/^(?:image\d*|afbeelding\s*\d*|illustratie(?:\s+bij\s+onderzoeksrapport)?|figuur\s*\d*)$/i.test(
+              rawAlt,
+            );
           return (
             <figure key={idx} className="avoid-break my-2.5 text-center clear-both">
               <img
                 src={imageMatch[2]}
-                alt={altText || 'Illustratie bij onderzoeksrapport'}
-                className="block max-w-full max-h-[125mm] w-auto h-auto mx-auto rounded-xs border border-[#E2E8F0] object-contain"
+                alt={isMeaningfulCaption ? rawAlt : ''}
+                className="block max-w-full max-h-[125mm] w-auto h-auto mx-auto rounded-xs border border-[#E2E8F0] object-contain select-none"
               />
-              {altText ? (
+              {isMeaningfulCaption ? (
                 <figcaption className="mt-1 text-[10.5px] text-slate-500">
-                  {altText}
+                  {rawAlt}
                 </figcaption>
               ) : null}
             </figure>
@@ -169,18 +228,59 @@ function ProseParagraphList({
               key={idx}
               nodes={inlineBullets}
               measureClass={measureClass}
+              compact={compact}
             />
           );
         }
 
         const boldHeadingMatch = trimmed.match(/^\*\*([^*]{2,140})\*\*$/);
         if (boldHeadingMatch && !boldHeadingMatch[1].trim().endsWith('.')) {
+          const headingText = boldHeadingMatch[1].trim();
+          const prevTrimmed = idx > 0 ? paragraphs[idx - 1].trim() : '';
+          const prevWasBoldHeading =
+            /^\*\*([^*]{2,140})\*\*$/.test(prevTrimmed) && !prevTrimmed.replace(/\*\*/g, '').trim().endsWith('.');
+          const isFormalInstrumentBadge = /^(?:motie|amendement|initiatiefvoorstel)$/i.test(headingText);
+          const isColonClauseLabel = headingText.endsWith(':');
+
+          if (isFormalInstrumentBadge) {
+            return (
+              <div
+                key={idx}
+                className={`break-after-avoid font-sans text-[10.5pt] leading-[1.28] font-extrabold tracking-wider uppercase text-[#143627] pt-1 ${measureClass}`}
+              >
+                {headingText}
+              </div>
+            );
+          }
+
+          if (isColonClauseLabel) {
+            return (
+              <div
+                key={idx}
+                className={`break-after-avoid font-sans text-[10pt] leading-[1.32] font-bold text-[#143627] pt-1 ${measureClass}`}
+              >
+                {headingText}
+              </div>
+            );
+          }
+
+          if (prevWasBoldHeading) {
+            return (
+              <div
+                key={idx}
+                className={`break-after-avoid font-serif text-[10.5pt] leading-[1.36] font-bold text-slate-900 pt-0.5 ${measureClass}`}
+              >
+                {headingText}
+              </div>
+            );
+          }
+
           return (
             <h4
               key={idx}
               className={`break-after-avoid font-sans text-[11pt] leading-[1.32] font-bold text-[#143627] pt-2.5 pb-0.5 border-b border-[#E7EEEA] ${measureClass}`}
             >
-              {boldHeadingMatch[1].trim()}
+              {headingText}
             </h4>
           );
         }
@@ -190,23 +290,27 @@ function ProseParagraphList({
           return (
             <div
               key={idx}
-              className={`dossier-prose flex items-baseline gap-2.5 pl-3 border-l-2 border-[#EAB308]/75 ${measureClass}`}
+              className={`dossier-prose ${compact ? 'text-[9.5pt] leading-[1.36]' : ''} flex items-baseline gap-2.5 pl-3 border-l-2 border-[#EAB308]/75 ${measureClass}`}
             >
               <span className="font-mono text-[11px] font-bold text-[#143627] tabular-nums shrink-0">
                 {numberedClauseMatch[1]}.
               </span>
-              <p className="min-w-0">
+              <div className="min-w-0">
                 <InlineFormattedText text={numberedClauseMatch[2]} />
-              </p>
+              </div>
             </div>
           );
         }
 
+        const isKeepWithNextColonLead = trimmed.endsWith(':') && trimmed.length <= 240;
+
         return (
           <p
             key={idx}
-            className={`dossier-prose ${measureClass} ${
-              leadFirst && idx === 0 ? 'text-[10.75pt] leading-[1.44] text-slate-900' : ''
+            className={`dossier-prose ${compact ? 'text-[9.5pt] leading-[1.36] !mb-0' : ''} ${
+              isKeepWithNextColonLead ? 'break-after-avoid' : ''
+            } ${measureClass} ${
+              leadFirst && idx === 0 && !compact ? 'text-[10.75pt] leading-[1.44] text-slate-900' : ''
             }`}
           >
             <InlineFormattedText text={paragraph} />
@@ -227,27 +331,43 @@ function BulletList({
   if (bullets.length === 0) return null;
   return (
     <ul
-      className={`list-disc pl-5 space-y-2 text-[12.5px] leading-[1.6] text-slate-800 marker:text-[#EAB308] ${measureClass}`}
+      className={`list-none pl-1 space-y-2 text-[12.5px] leading-[1.6] text-slate-800 ${measureClass}`}
     >
       {bullets.map((bullet, bIdx) => (
-        <li key={bIdx} className="avoid-break">
-          {bullet.boldLead && (
-            <>
-              <strong className="font-bold text-[#143627]">
-                <InlineFormattedText text={bullet.boldLead.trimEnd()} />
-              </strong>{' '}
-            </>
-          )}
-          <span>
-            <InlineFormattedText text={bullet.text} />
+        <li key={bIdx} className="avoid-break flex items-baseline gap-2.5">
+          <span
+            aria-hidden="true"
+            className="text-[#EAB308] font-bold select-none shrink-0 leading-none"
+          >
+            •
           </span>
+          <div className="min-w-0 flex-1">
+            {bullet.boldLead && (
+              <>
+                <strong className="font-bold text-[#143627]">
+                  <InlineFormattedText text={bullet.boldLead.trimEnd()} />
+                </strong>{' '}
+              </>
+            )}
+            <span>
+              <InlineFormattedText text={bullet.text} />
+            </span>
+          </div>
         </li>
       ))}
     </ul>
   );
 }
 
-function ReportTableFigure({ table }: { table: ReportTable }) {
+function ReportTableFigure({
+  table,
+  leadInParagraph,
+  leadInMeasureClass = '',
+}: {
+  table: ReportTable;
+  leadInParagraph?: string;
+  leadInMeasureClass?: string;
+}) {
   const colWidths = computeTableColumnWidths(table.headers, table.rows);
   const isWideCols = table.headers.length >= 7;
   const isDenseCols = table.headers.length >= 5;
@@ -256,10 +376,19 @@ function ReportTableFigure({ table }: { table: ReportTable }) {
       table.rows.some((r) => Boolean((r[hIdx] ?? '').trim())) &&
       table.rows.every((r) => !(r[hIdx] ?? '').trim() || isNumericCell(r[hIdx] ?? '')),
   );
+  const totalTableChars =
+    table.headers.reduce((acc, h) => acc + h.length, 0) +
+    table.rows.reduce((acc, r) => acc + r.reduce((rAcc, c) => rAcc + (c?.length ?? 0), 0), 0);
+  const shouldKeepTableTogether = table.rows.length <= 8 && totalTableChars <= 3600;
   return (
     <figure
-      className={`${table.rows.length <= 3 ? 'avoid-break' : ''} min-w-0 max-w-full space-y-1.5 pt-1.5 pb-1 clear-both`}
+      className={`${shouldKeepTableTogether ? 'avoid-break' : ''} min-w-0 max-w-full space-y-1.5 pt-1.5 pb-1 clear-both`}
     >
+      {leadInParagraph && (
+        <p className={`break-after-avoid dossier-prose !mb-1.5 ${leadInMeasureClass}`}>
+          <InlineFormattedText text={leadInParagraph} />
+        </p>
+      )}
       {table.caption && (
         <figcaption className="break-after-avoid text-[11.5px] font-bold text-[#143627] [overflow-wrap:break-word]">
           <InlineFormattedText text={table.caption} />
@@ -884,18 +1013,25 @@ export function A4Preview({ report, zoom, onPaginationMeasured }: A4PreviewProps
 
                   <ol
                     data-testid="bibliography-list"
-                    className="list-decimal pl-10 space-y-2.5 text-[11.5px] leading-[1.55] text-slate-800"
+                    className="list-none pl-0 space-y-2 text-[11.5px] leading-[1.52] text-slate-800"
                   >
                     {report.bibliography.map((entry, idx) => (
                       <li
                         key={idx}
-                        className={`pl-1.5 ${
-                          hasLongUnbrokenToken(entry)
-                            ? '[overflow-wrap:anywhere]'
-                            : '[overflow-wrap:break-word]'
-                        }`}
+                        className="avoid-break flex items-baseline gap-2.5"
                       >
-                        <InlineFormattedText text={entry} />
+                        <span className="font-mono text-[11px] font-semibold text-[#143627] tabular-nums w-7 shrink-0 text-right select-none">
+                          {idx + 1}.
+                        </span>
+                        <div
+                          className={`min-w-0 flex-1 ${
+                            hasLongUnbrokenToken(entry)
+                              ? '[overflow-wrap:anywhere]'
+                              : '[overflow-wrap:break-word]'
+                          }`}
+                        >
+                          <InlineFormattedText text={entry} />
+                        </div>
                       </li>
                     ))}
                   </ol>
@@ -943,6 +1079,9 @@ function StandpuntContent({ item }: { item: ReportData['items'][number] }) {
 
   const hasMarginNotes = item.marginNotes.length > 0;
   const isFullWidthReferenceSection = /\bbronnenoverzicht\b/i.test(item.title);
+  const isCompactSinglePageMotion =
+    (/\bmotie\b/i.test(item.title) || /\bmaximaal\s+1\s*a4\b/i.test(item.title)) &&
+    item.tables.length === 0;
   const proseMeasureClass = hasMarginNotes || isFullWidthReferenceSection ? '' : 'max-w-[135mm]';
   const inlineRenderedTableIndices = new Set<number>();
   for (const para of item.proseParagraphs) {
@@ -954,19 +1093,28 @@ function StandpuntContent({ item }: { item: ReportData['items'][number] }) {
   }
   const trailingTables = item.tables.filter((_, idx) => !inlineRenderedTableIndices.has(idx));
 
-  // Split prose around inline [[OS_TABLE_N]] tokens when margin notes exist so tables get full 172mm width
+  // Split prose around inline [[OS_TABLE_N]] tokens when margin notes exist so tables get full 172mm width,
+  // attaching any immediately preceding lead-in sentence ending in ':' directly to the table figure so it never orphans at a page bottom.
   const proseSegments: Array<
-    { kind: 'prose'; paragraphs: string[] } | { kind: 'table'; tableIdx: number }
+    | { kind: 'prose'; paragraphs: string[] }
+    | { kind: 'table'; tableIdx: number; leadInParagraph?: string }
   > = [];
   let currentParaBatch: string[] = [];
   for (const para of item.proseParagraphs) {
     const m = para.trim().match(/^\[\[OS_TABLE_(\d+)\]\]$/);
     if (m && item.tables[Number(m[1])]) {
+      let leadInParagraph: string | undefined;
+      if (
+        currentParaBatch.length > 0 &&
+        isTableLeadInParagraph(currentParaBatch[currentParaBatch.length - 1])
+      ) {
+        leadInParagraph = currentParaBatch.pop();
+      }
       if (currentParaBatch.length > 0) {
         proseSegments.push({ kind: 'prose', paragraphs: currentParaBatch });
         currentParaBatch = [];
       }
-      proseSegments.push({ kind: 'table', tableIdx: Number(m[1]) });
+      proseSegments.push({ kind: 'table', tableIdx: Number(m[1]), leadInParagraph });
     } else {
       currentParaBatch.push(para);
     }
@@ -977,9 +1125,13 @@ function StandpuntContent({ item }: { item: ReportData['items'][number] }) {
   let marginNotesPlaced = false;
 
   return (
-    <article className="space-y-4">
+    <article className={isCompactSinglePageMotion ? 'space-y-2.5' : 'space-y-4'}>
       {/* Genummerde Layer-Cake titel in bosgroen (#143627) */}
-      <header className="break-after-avoid border-b-2 border-[#143627] pb-2.5 flex items-baseline gap-3">
+      <header
+        className={`break-after-avoid border-b-2 border-[#143627] ${
+          isCompactSinglePageMotion ? 'pb-1.5' : 'pb-2.5'
+        } flex items-baseline gap-3`}
+      >
         <span className="text-xl font-extrabold font-mono text-[#EAB308] tabular-nums shrink-0">
           {item.number}
         </span>
@@ -1045,6 +1197,8 @@ function StandpuntContent({ item }: { item: ReportData['items'][number] }) {
             <ReportTableFigure
               key={`inline-tbl-${seg.tableIdx}-${segIdx}`}
               table={item.tables[seg.tableIdx]}
+              leadInParagraph={seg.leadInParagraph}
+              leadInMeasureClass={proseMeasureClass}
             />
           );
         }
@@ -1078,6 +1232,7 @@ function StandpuntContent({ item }: { item: ReportData['items'][number] }) {
             <ProseParagraphList
               paragraphs={seg.paragraphs}
               measureClass={attachMarginHere ? '' : proseMeasureClass}
+              compact={isCompactSinglePageMotion}
             />
           </div>
         );

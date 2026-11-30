@@ -114,7 +114,9 @@
   display: table-header-group;
 }
 
-.tufte-table tr {
+.tufte-table tr,
+.tufte-table th,
+.tufte-table td {
   break-inside: avoid;
   page-break-inside: avoid;
 }
@@ -128,7 +130,7 @@
   padding: 2mm 2mm;
   overflow-wrap: break-word;
   word-break: normal;
-  hyphens: auto;
+  hyphens: none;
 }
 
 .tufte-table td {
@@ -138,7 +140,7 @@
   color: var(--os-ink);
   overflow-wrap: break-word;
   word-break: normal;
-  hyphens: auto;
+  hyphens: none;
 }
 
 .tufte-table.tufte-table-dense {

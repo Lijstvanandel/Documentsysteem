@@ -477,10 +477,36 @@ function stripGoogleDocsPlainFootnoteDigits(
       isValidBibNum(num) ? pre : m,
     );
 
-  // Temperature (°C), 65+/75+, Dutch/common web domains, Percentage, Euro thousand-grouped and 2-decimal amounts, units, Natura 2000
+  // Temperature (°C), Kelvin (1000K-9999K), CRI/Ra & numeric ranges, thousands-grouped integers with glued footnote digits (1.00012, 3.2003), section refs (§4.2.7.5105), 65+/75+, domains, Percentage, Euro amounts, units, Natura 2000
   s = s
     .replace(/(°C)([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/g, (m, deg: string, num: string) =>
       isValidBibNum(num) ? deg : m,
+    )
+    .replace(/\b([1-9]\d{2,3}\s*K)([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/g, (m, kelvin: string, num: string) =>
+      isValidBibNum(num) ? kelvin : m,
+    )
+    .replace(
+      /\b((?:Ra|CRI)\s*(?:[≥>=]+\s*)?\d{2}\s+(?:tot|[–-])\s+\d{2})([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/g,
+      (m, criRange: string, num: string) => (isValidBibNum(num) ? criRange : m),
+    )
+    .replace(
+      /\b(\d{1,2})\s+(tot|[–-])\s+(\d{2})([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/g,
+      (m, lowStr: string, sep: string, highStr: string, num: string) => {
+        const low = Number(lowStr);
+        const high = Number(highStr);
+        if (low >= 10 && high > low && high <= low * 2 && isValidBibNum(num)) {
+          return `${lowStr} ${sep} ${highStr}`;
+        }
+        return m;
+      },
+    )
+    .replace(
+      /(§\s*\d+(?:\.\d+){2,4}\.[1-9])([1-9]\d{1,2})(?=[.,;:!?)\]\s"”’]|$)/g,
+      (m, secRef: string, num: string) => (isValidBibNum(num) ? secRef : m),
+    )
+    .replace(
+      /(?<![§.\d])\b(\d{1,3}(?:\.\d{3})*\.\d00)([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/g,
+      (m, groupedNum: string, num: string) => (isValidBibNum(num) ? groupedNum : m),
     )
     .replace(/(65\+|75\+)([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/g, (m, age: string, num: string) =>
       isValidBibNum(num) ? age : m,
@@ -513,9 +539,9 @@ function stripGoogleDocsPlainFootnoteDigits(
     );
 
   // Malformed 5-7 digit years produced when Docs glues footnote numbers onto a calendar year (1950–2035),
-  // while strictly protecting Rijksdriehoek (RD) coordinates and coordinate arrays.
+  // while strictly protecting Rijksdriehoek (RD) coordinates, WGS84 decimal floats (6.202853), and coordinate arrays.
   s = s.replace(
-    /(?<!(?:nr\.?|nummer|zaak|kenmerk|code|id|kvk|iban|tel|rd)\s*)\b((?:19[5-9]\d|20[0-2]\d|203[0-5]))([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/gi,
+    /(?<!(?:nr\.?|nummer|zaak|kenmerk|code|id|kvk|iban|tel|rd)\s*)(?<![.\d])\b((?:19[5-9]\d|20[0-2]\d|203[0-5]))([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/gi,
     (m, year: string, num: string, offset: number, fullStr: string) => {
       if (!hasNumberedBib && Number(num) > 45) return m;
       const before = fullStr.slice(Math.max(0, offset - 24), offset);
@@ -672,13 +698,14 @@ export function cleanDeepResearchArtifacts(rawMarkdown: string): string {
           .replace(/&ndash;/gi, '–')
           .replace(/&mdash;/gi, '—');
 
-        // Normalize LaTeX / ASCII chemical subscripts cleanly
+        // Normalize LaTeX / ASCII chemical subscripts and inline LaTeX math formulas cleanly
         s = s
           .replace(/\$?\bCO_\{?2\}?\$?/g, 'CO₂')
           .replace(/\$?\bNO_\{?x\}?\$?/gi, 'NOₓ')
           .replace(/\$?\bCH_\{?4\}?\$?/g, 'CH₄')
           .replace(/\$?\bN_\{?2\}?O\$?/g, 'N₂O')
           .replace(/\$?\bPM_?\{?2[.,]5\}?\$?/gi, 'PM2,5');
+        s = normalizeInlineLatexMath(s);
 
         if (!insideBibSection) {
           s = stripGoogleDocsPlainFootnoteDigits(s, hasNumberedBib, maxBibNumber);
@@ -717,6 +744,7 @@ export function normalizeTypography(input: string): string {
         .replace(/\$?\bCH_\{?4\}?\$?/g, 'CH₄')
         .replace(/\$?\bN_\{?2\}?O\$?/g, 'N₂O')
         .replace(/\$?\bPM_?\{?2[.,]5\}?\$?/gi, 'PM2,5');
+      output = normalizeInlineLatexMath(output);
 
       // Strip stray ASCII & Unicode superscript chips attached directly to punctuation or end of citations
       output = output
@@ -1172,14 +1200,87 @@ export function normalizeReportTypography(report: ReportData): ReportData {
   };
 }
 
+function convertLatexBodyToUnicode(expr: string): string {
+  let s = expr
+    .replace(/\\(?:text|mathrm|mathbf|mathit|mathsf)\{([^}]*)\}/g, '$1')
+    .replace(/\\frac\{([^}]+)\}\{([^}]+)\}/g, '$1/$2')
+    .replace(/\\(?:geq|ge)(?![a-zA-Z])/g, ' ≥ ')
+    .replace(/\\(?:leq|le)(?![a-zA-Z])/g, ' ≤ ')
+    .replace(/\\times(?![a-zA-Z])/g, ' × ')
+    .replace(/\\div(?![a-zA-Z])/g, ' ÷ ')
+    .replace(/\\pm(?![a-zA-Z])/g, ' ± ')
+    .replace(/\\approx(?![a-zA-Z])/g, ' ≈ ')
+    .replace(/\\(?:neq|ne)(?![a-zA-Z])/g, ' ≠ ')
+    .replace(/\\cdot(?![a-zA-Z])/g, ' · ')
+    .replace(/\\infty(?![a-zA-Z])/g, '∞')
+    .replace(/\\Delta(?![a-zA-Z])/g, 'Δ')
+    .replace(/\\mu(?![a-zA-Z])/g, 'μ')
+    .replace(/\\alpha(?![a-zA-Z])/g, 'α')
+    .replace(/\\beta(?![a-zA-Z])/g, 'β')
+    .replace(/\\gamma(?![a-zA-Z])/g, 'γ')
+    .replace(/\\lambda(?![a-zA-Z])/g, 'λ')
+    .replace(/\\sigma(?![a-zA-Z])/g, 'σ')
+    .replace(/\\Omega(?![a-zA-Z])/g, 'Ω')
+    .replace(/\\([%&#_{}])/g, '$1')
+    .replace(/~/g, ' ')
+    .replace(/(?<=[A-Za-z0-9)])\s*([=≥≤≈≠])\s*(?=[A-Za-z0-9(+-])/g, ' $1 ')
+    .replace(/^=\s*(?=[A-Za-z0-9(+-])/g, '= ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return s;
+}
+
+/**
+ * Converts inline LaTeX math expressions (`$=2.400~lm/(lm/W);$`, `$(CRI/Ra)$`, `$Ra\ge60$`, `\(...\)`, `$$...$$`)
+ * into clean Unicode typography without affecting normal prose or currency amounts.
+ */
+export function normalizeInlineLatexMath(input: string): string {
+  if (!input) return input;
+  let out = input
+    .replace(/\$\$([^$\n]{1,180})\$\$/g, (_m, inner: string) => convertLatexBodyToUnicode(inner))
+    .replace(/\\\(([^\n]{1,180})\\\)/g, (_m, inner: string) => convertLatexBodyToUnicode(inner))
+    .replace(/\\\[([^\n]{1,180})\\\]/g, (_m, inner: string) => convertLatexBodyToUnicode(inner))
+    .replace(/\$([^$\n]{1,140})\$/g, (m, inner: string) => {
+      const trimmed = inner.trim();
+      if (!trimmed) return m;
+      // Avoid matching accidental currency pairs like "$100 to $200" where inner has plain words without math tokens
+      const hasLatexOrMathToken =
+        /\\[a-zA-Z]+|[=~^_/<>≥≤×÷±]|^\([^()]+\)$|\b(?:CRI|Ra|lm|kWh|MWh|kW)\b/i.test(trimmed);
+      if (!hasLatexOrMathToken) return m;
+      return convertLatexBodyToUnicode(trimmed);
+    });
+
+  // Also convert bare LaTeX comparison/operator macros leaked outside $...$ while preserving trailing two-space Markdown hard breaks
+  out = out
+    .replace(/\\(?:geq|ge)(?![a-zA-Z])\s*/g, ' ≥ ')
+    .replace(/\\(?:leq|le)(?![a-zA-Z])\s*/g, ' ≤ ')
+    .replace(/\\times(?![a-zA-Z])\s*/g, ' × ')
+    .replace(/\\approx(?![a-zA-Z])\s*/g, ' ≈ ')
+    .replace(/\\pm(?![a-zA-Z])\s*/g, ' ± ')
+    .replace(/([^\n ]) {2,}(?=\S)/g, '$1 ');
+
+  return out;
+}
+
+export function bindNonBreakingUnits(input: string): string {
+  if (!input) return input;
+  return normalizeInlineLatexMath(input)
+    .replace(/\bca\.\s+(?=\d)/gi, 'ca.\u00A0')
+    .replace(/([+−-])\s*€\s*(?=\d)/g, '$1€\u00A0')
+    .replace(/€\s+(?=\d)/g, '€\u00A0')
+    .replace(/\b(\d[\d.,]*)\s+(?=kWh|MWh|GWh|lm\/W|lm|kW|MW|W|uur|jr\b)/g, '$1\u00A0')
+    .replace(/\b(\d[\d.,]*)\s*\/\s*(?=jr|jaar|mnd|maand|dag|uur\b)/g, '$1\u00A0/\u00A0')
+    .replace(/\/\s+(?=jr|jaar\b)/g, '/\u00A0');
+}
+
 export interface InlineFormatSegment {
-  type: 'text' | 'bold' | 'italic';
+  type: 'text' | 'bold' | 'italic' | 'sup';
   value: string;
 }
 
 /**
- * Splits text containing Markdown **bold** and *italic* markers into structured
- * inline segments while ignoring URLs and arithmetic expressions like 2*3*4.
+ * Splits text containing Markdown **bold**, *italic*, and superscript (`<sup>1</sup>`, `[^1]`, `^[1]`, `^1^`)
+ * markers into structured inline segments while ignoring URLs and arithmetic expressions like 2*3*4.
  */
 export function parseInlineFormattingSegments(input: string): InlineFormatSegment[] {
   if (!input) return [];
@@ -1195,7 +1296,7 @@ export function parseInlineFormattingSegments(input: string): InlineFormatSegmen
     urlRanges.some((range) => start < range.end && end > range.start);
 
   const tokenRegex =
-    /\*\*([^\s*](?:(?!(?:\*\*))[^\n])*?[^\s*]|[^\s*])\*\*|(?<![\p{L}\p{N}*])\*([^\s*.)](?:[^*\n]*?[^\s*])?)\*(?![\p{L}\p{N}*])/gu;
+    /\*\*([^\s*](?:(?!(?:\*\*))[^\n])*?[^\s*]|[^\s*])\*\*|(?<![\p{L}\p{N}*])\*([^\s*.)](?:[^*\n]*?[^\s*])?)\*(?![\p{L}\p{N}*])|<sup>([^<\n]{1,24})<\/sup>|\[\^([1-9]\d{0,2}(?:\s*,\s*[1-9]\d{0,2})*)\]|\^\[([1-9]\d{0,2}(?:\s*,\s*[1-9]\d{0,2})*)\]|\^([1-9]\d{0,2})\^/giu;
 
   const segments: InlineFormatSegment[] = [];
   let cursor = 0;
@@ -1216,6 +1317,11 @@ export function parseInlineFormattingSegments(input: string): InlineFormatSegmen
       segments.push({ type: 'bold', value: match[1] });
     } else if (match[2] !== undefined) {
       segments.push({ type: 'italic', value: match[2] });
+    } else {
+      const supValue = (match[3] ?? match[4] ?? match[5] ?? match[6] ?? '').trim();
+      if (supValue) {
+        segments.push({ type: 'sup', value: supValue });
+      }
     }
 
     cursor = matchEnd;

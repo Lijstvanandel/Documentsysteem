@@ -11,6 +11,7 @@ import type {
   TocEntry,
 } from '../types/report';
 import {
+  bindNonBreakingUnits,
   normalizeTypography,
   parseInlineFormattingSegments,
   stripHtmlComments,
@@ -55,11 +56,12 @@ export function escapeHtml(input: string): string {
 }
 
 export function renderFormattedHtml(input: string): string {
-  return parseInlineFormattingSegments(input)
+  return parseInlineFormattingSegments(bindNonBreakingUnits(input))
     .map((seg) => {
       const escaped = escapeHtml(seg.value);
       if (seg.type === 'bold') return `<strong>${escaped}</strong>`;
       if (seg.type === 'italic') return `<em>${escaped}</em>`;
+      if (seg.type === 'sup') return `<sup class="os-sup">${escaped}</sup>`;
       return escaped;
     })
     .join('');
@@ -144,8 +146,14 @@ export function renderProseParagraphHtml(paragraph: string): string {
   );
   if (imageMatch) {
     const altText = imageMatch[1].trim();
-    const captionHtml = altText ? `<figcaption>${escapeHtml(altText)}</figcaption>` : '';
-    return `<figure class="os-figure-image"><img src="${escapeHtml(imageMatch[2])}" alt="${escapeHtml(altText || 'Illustratie bij onderzoeksrapport')}" />${captionHtml}</figure>`;
+    const isMeaningfulCaption =
+      altText.length > 0 &&
+      altText.length <= 100 &&
+      !/^(?:image\d*|afbeelding\s*\d*|illustratie(?:\s+bij\s+onderzoeksrapport)?|figuur\s*\d*)$/i.test(
+        altText,
+      );
+    const captionHtml = isMeaningfulCaption ? `<figcaption>${escapeHtml(altText)}</figcaption>` : '';
+    return `<figure class="os-figure-image"><img src="${escapeHtml(imageMatch[2])}" alt="${escapeHtml(isMeaningfulCaption ? altText : '')}" />${captionHtml}</figure>`;
   }
 
   if (
@@ -732,7 +740,13 @@ export function normalizeReportData(
           const escapedNum = number.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
           const rawTitle = (asString(obj.title).trim() || `Standpunt ${number}`)
             .replace(/^\*\*|\*\*$/g, '')
-            .replace(new RegExp(`^(?:Hoofdstuk\\s+)?${escapedNum}\\\\?[.:–\\-)]?\\s+`, 'i'), '')
+            .replace(
+              new RegExp(
+                `^(?:(?:Hoofdstuk|Deel|Fase|Onderdeel|Sectie|Paragraaf|Stap|Module)\\s+)?${escapedNum}\\\\?[.:–\\-)]?\\s+`,
+                'i',
+              ),
+              '',
+            )
             .trim();
           const title = normalizeTypography(rawTitle);
           const rawContext = asString(obj.consensusContext).replace(/\*\*/g, '').trim();
@@ -1142,7 +1156,9 @@ export function computeTableColumnWidths(headers: string[], rows: string[][]): s
         ? Math.min(18, Math.floor(86 / colCount) + 4)
         : colCount >= 4
           ? Math.min(24, Math.floor(100 / colCount) + 4)
-          : Math.floor(92 / colCount);
+          : colCount === 3
+            ? 30
+            : 34;
 
     let minPct: number;
     if (colCount <= 5) {
@@ -1167,7 +1183,7 @@ export function computeTableColumnWidths(headers: string[], rows: string[][]): s
         isCompactCodeOrFlag && !isTinyFlagCol
           ? Math.max(maxHeaderWord * 0.95, maxDataWord * 1.28)
           : Math.max(
-              maxHeaderWord * (colCount >= 8 ? 0.78 : 0.92),
+              maxHeaderWord * (colCount >= 8 ? 0.78 : colCount === 7 ? 0.92 : 1.16),
               maxDataWord * (colCount >= 8 ? 0.65 : 0.78),
             );
       minPct = Math.min(maxColFloor, Math.max(baseFloor, Math.round(wordFloor * 10) / 10));
@@ -1183,6 +1199,11 @@ export function computeTableColumnWidths(headers: string[], rows: string[][]): s
       rawWeight = Math.max(minPct, Math.min(11, Math.max(p80 + 2.5, header.length * 0.9)));
     } else if (isUrlCol) {
       rawWeight = Math.max(minPct, Math.min(colCount >= 8 ? 19 : 24, Math.round(p80 * 0.45 + 5)));
+    } else if (colCount <= 3) {
+      rawWeight = Math.max(
+        minPct,
+        Math.min(155, Math.round(Math.min(p80, 260) * 0.5 + maxDataWord * 0.82 + 4)),
+      );
     } else {
       rawWeight = Math.max(minPct, Math.min(76, Math.round(p80 * 0.58 + maxDataWord * 0.82 + 4)));
     }

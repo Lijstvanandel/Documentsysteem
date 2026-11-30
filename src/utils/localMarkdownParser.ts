@@ -245,7 +245,9 @@ function parseSectionBody(
           i++;
           continue;
         }
-        lastHeadingOrCaption = cleanBoldSub;
+        if (!cleanBoldSub.endsWith(':') || TABLE_CAPTION_PREFIX_REGEX.test(cleanBoldSub)) {
+          lastHeadingOrCaption = cleanBoldSub;
+        }
         proseEntries.push({ kind: 'blank' });
         proseEntries.push({ kind: 'text', text: `**${cleanBoldSub}**` });
         proseEntries.push({ kind: 'blank' });
@@ -356,7 +358,6 @@ function parseSectionBody(
         proseEntries.push({ kind: 'blank' });
       }
       lastHeadingOrCaption = '';
-      activeSubheading = '';
       continue;
     }
 
@@ -466,7 +467,10 @@ function parseSectionBody(
     inOnderbouwingLabel = false;
     activeBulletIndent = null;
     lastHeadingOrCaption =
-      effectiveTrimmed.length <= 110 && !effectiveTrimmed.endsWith('.')
+      effectiveTrimmed.length <= 110 &&
+      !/^!\[/.test(effectiveTrimmed) &&
+      !effectiveTrimmed.endsWith('.') &&
+      (!effectiveTrimmed.endsWith(':') || TABLE_CAPTION_PREFIX_REGEX.test(effectiveTrimmed))
         ? effectiveTrimmed.replace(/^\*\*|\*\*$/g, '').trim()
         : '';
     proseEntries.push({ kind: 'text', text: effectiveTrimmed });

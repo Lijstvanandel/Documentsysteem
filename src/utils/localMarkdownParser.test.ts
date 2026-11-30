@@ -1,7 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { DEMO_PARTY_MANIFESTO, DEMO_RAW_RESEARCH } from '../data/demoReport.ts';
 import { parseMarkdownLocally } from './localMarkdownParser.ts';
+import {
+  bindNonBreakingUnits,
+  cleanDeepResearchArtifacts,
+  normalizeInlineLatexMath,
+  verifyReportIntegrity,
+} from './editorialPipeline.ts';
+import {
+  computeTableColumnWidths,
+  hasLongUnbrokenToken,
+  renderFormattedHtml,
+} from './reportHelpers.ts';
 
 test('parseMarkdownLocally extracts intro, numbered items, consensus meter, tables, quotes, conclusion, and bibliography without API key', () => {
   const report = parseMarkdownLocally(DEMO_RAW_RESEARCH, DEMO_PARTY_MANIFESTO, {
@@ -168,10 +181,6 @@ Alle kaarten worden rechtstreeks bevraagd zonder dataverlies.`;
     'Alle kaarten worden rechtstreeks bevraagd zonder dataverlies.',
   ]);
 });
-
-import fs from 'node:fs';
-import path from 'node:path';
-import { verifyReportIntegrity } from './editorialPipeline.ts';
 
 test('parseMarkdownLocally splits Google Docs trailing two-space hard breaks and preserves ordered blockquote clauses in order', () => {
   const md = `# **Testdossier**
@@ -511,8 +520,6 @@ test('end-to-end Decentrale Reisdocumenten 2026 preserves 9-col 62-row table, fe
   );
 });
 
-import { hasLongUnbrokenToken } from './reportHelpers.ts';
-
 test('end-to-end Politieke Analyse Nachtbus Steenwijkerland keeps all 10 parties inside Hoofdstuk 2, strips Hoofdstuk prefixes, uses subsection 3.5 table caption, cleans Lijn 42663/VO22/unknown_url, and avoids mid-word break-url on Dutch compound words', () => {
   const fixturePath = path.resolve(
     process.cwd(),
@@ -628,6 +635,126 @@ test('end-to-end Politieke Analyse Nachtbus Steenwijkerland keeps all 10 parties
     `Missing numbers in Nachtbus integrity check: ${JSON.stringify(integrity.missingNumbers)}`,
   );
 });
+
+test('end-to-end Warm Straatlicht in Steenwijkerland strips redundant Fase N prefixes, uses thematic subsection table captions without duplicating lead-in prose, cleans 3000K9/1.00012/Ra 708/unknown_url, and allocates balanced column widths', () => {
+  const fixturePath = path.resolve(
+    process.cwd(),
+    'public/assets/aistudio/Warm_Straatlicht_in_Steenwijkerland_760681cf.md',
+  );
+  const rawMd = fs.readFileSync(fixturePath, 'utf8');
+  const report = parseMarkdownLocally(rawMd);
+  const integrity = verifyReportIntegrity(rawMd, report);
+
+  // 1. Exact cover title from # H1
+  assert.equal(
+    report.cover.title,
+    'Dossier en motie warm straatlicht voor de gemeenteraad van Steenwijkerland',
+  );
+
+  // 2. Clean section titles without redundant "Fase 1:", "Fase 2:", "Fase 3:" prefixes
+  assert.deepEqual(
+    report.items.map((i) => ({ number: i.number, title: i.title })),
+    [
+      {
+        number: '1',
+        title: 'Feitenonderzoek en lokale context Steenwijkerland',
+      },
+      {
+        number: '2',
+        title: 'Kant-en-klare motie (maximaal 1 A4)',
+      },
+      {
+        number: '3',
+        title: 'Vlijmscherpe debatvoorbereiding (spiekbriefje)',
+      },
+    ],
+  );
+
+  // 3. All 5 tables inherit their thematic ### subsection heading as caption (not generic "kernoverzicht" and not duplicating conversational lead-in sentences ending in ':')
+  assert.deepEqual(
+    report.items[0].tables.map((t) => t.caption),
+    [
+      'Huidig verlichtingsbeleid Steenwijkerland en de beleidsgaten',
+      'Maatschappelijke, gezondheids- en natuurfeiten: van koud wit naar warm maatwerk',
+      'Kosten, techniek en veiligheidsrichtlijnen voor de debatverdediging',
+    ],
+  );
+  assert.deepEqual(
+    report.items[2].tables.map((t) => t.caption),
+    [
+      'De vijf sterkste tegenargumenten en uw dodelijke weerwoord',
+      'Politieke strategie en haakjes in de raad van Steenwijkerland',
+    ],
+  );
+
+  // 4. Glued Google Docs footnotes (3000K9, 1.00012, Ra ≥ 60 tot 708) and unknown_url cleaned
+  const serialized = JSON.stringify(report);
+  for (const leaked of ['3000K9', '1.00012', 'tot 708', 'unknown_url', 'http://docs.google.com/unknown_url']) {
+    assert.ok(!serialized.includes(leaked), `Found leaked token in Warm Straatlicht report: ${leaked}`);
+  }
+  assert.ok(serialized.includes('circa 26% meer dan bij 3000K.'));
+  assert.ok(serialized.includes('× 4.100 uur / 1.000.'));
+  assert.ok(serialized.includes('ondergrens van Ra ≥ 60 tot 70.'));
+  assert.ok(
+    report.bibliography.includes(
+      'Interne dossierverwijzing (bron-URL niet meegeëxporteerd vanuit Google Docs)',
+    ),
+  );
+
+  // 5. All 3 embedded PNG infographics preserved
+  const allProseParagraphs = [
+    ...report.introduction.paragraphs,
+    ...report.items.flatMap((i) => i.proseParagraphs),
+    ...report.conclusion.paragraphs,
+  ];
+  const imageParagraphs = allProseParagraphs.filter((p) =>
+    /^!\[[^\]]*\]\(data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+\)$/i.test(p.trim()),
+  );
+  assert.equal(imageParagraphs.length, 3, `Expected 3 inline data:image paragraphs, got ${imageParagraphs.length}`);
+
+  // 6. Table 3 (6 columns) gives column 2 ("Indicatief rendement") >= 11% width, and Table 4 (2 columns) gives 3-sentence rebuttal column >= 60% width
+  const tbl3Widths = computeTableColumnWidths(
+    report.items[0].tables[2].headers,
+    report.items[0].tables[2].rows,
+  ).map((w) => Number(w.replace('%', '')));
+  assert.ok(tbl3Widths[1] >= 11, `Expected Indicatief rendement column >= 11%, got ${tbl3Widths[1]}%`);
+
+  const tbl4Widths = computeTableColumnWidths(
+    report.items[2].tables[0].headers,
+    report.items[2].tables[0].rows,
+  ).map((w) => Number(w.replace('%', '')));
+  assert.ok(tbl4Widths[1] >= 60, `Expected 3-sentence rebuttal column >= 60%, got ${tbl4Widths[1]}%`);
+
+  // 7. Non-breaking currency & unit binding prevents stranded € sign and '/ jr' breaks at line wraps, plus inline LaTeX & <sup> support
+  assert.equal(
+    bindNonBreakingUnits('ruim € 600.000 en € 30,75 – € 51,25'),
+    'ruim €\u00A0600.000 en €\u00A030,75 – €\u00A051,25',
+  );
+  assert.equal(
+    bindNonBreakingUnits('ca. 155 lm/W en +€ 2.170 – +€ 3.620 / jr'),
+    'ca.\u00A0155\u00A0lm/W en +€\u00A02.170 – +€\u00A03.620\u00A0/\u00A0jr',
+  );
+  assert.equal(
+    normalizeInlineLatexMath('Nominaal vermogen $=2.400~lm/(lm/W);$ en $(CRI/Ra)$ met $Ra\\ge60$'),
+    'Nominaal vermogen = 2.400 lm/(lm/W); en (CRI/Ra) met Ra ≥ 60',
+  );
+  assert.equal(
+    renderFormattedHtml('Lichtmasten<sup>3</sup> en rendement[^12] bij $Ra\\ge60$'),
+    'Lichtmasten<sup class="os-sup">3</sup> en rendement<sup class="os-sup">12</sup> bij Ra ≥ 60',
+  );
+  assert.equal(
+    cleanDeepResearchArtifacts('circa 3.2003 lichtmasten3 bij 4000K9 en 1.00012.\n\n#### Geciteerd werk\n1. Bron A\n2. Bron B\n12. Bron C'),
+    'circa 3.200 lichtmasten bij 4000K en 1.000.\n\n#### Geciteerd werk\n1. Bron A\n2. Bron B\n12. Bron C',
+  );
+
+  // 8. Integrity check passes with 0 missing numbers
+  assert.equal(
+    integrity.missingNumbers.length,
+    0,
+    `Missing numbers in Warm Straatlicht integrity check: ${JSON.stringify(integrity.missingNumbers)}`,
+  );
+});
+
 
 
 
