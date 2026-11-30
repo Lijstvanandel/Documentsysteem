@@ -67,3 +67,34 @@ Bron: OV-bureau Groningen Drenthe (2026)
   assert.equal(report.items[0].showConsensusMeter, false);
   assert.equal(report.bibliography.length, 1);
 });
+
+test('parseMarkdownLocally keeps embedded headings and pipes inside fenced code blocks within their owning section', () => {
+  const md = `# Vliegradar Steenwijkerland
+## 1. Databasemodel en Master Prompt
+Onderstaande SQL en prompt worden exact bewaard:
+
+\`\`\`sql
+CREATE TABLE flights (
+  icao24 text not null
+);
+\`\`\`
+
+\`\`\`markdown
+## Embedded Prompt Heading
+| Pipe | Inside | Fence |
+| :--- | :--- | :--- |
+\`\`\`
+
+## 2. Bestuurlijke borging
+Vervolgtekst buiten het codeblok.`;
+
+  const report = parseMarkdownLocally(md);
+  assert.equal(report.items.length, 2);
+  assert.equal(report.items[0].number, '1');
+  assert.equal(report.items[0].tables.length, 0);
+  assert.ok(report.items[0].proseParagraphs.some((p) => p.includes('CREATE TABLE flights')));
+  assert.ok(report.items[0].proseParagraphs.some((p) => p.includes('## Embedded Prompt Heading')));
+  assert.equal(report.items[1].number, '2');
+  assert.equal(report.items[1].title, 'Bestuurlijke borging');
+});
+

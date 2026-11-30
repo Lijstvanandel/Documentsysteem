@@ -35,12 +35,17 @@ export interface PdfPageRange {
   endPage: number; // 1-based inclusive
 }
 
+export const DEFAULT_PDF_PAGES_PER_BATCH = 4;
+
 /**
  * Splits a multi-page PDF into balanced inclusive 1-based page ranges so large PDFs
- * (e.g., 45+ pages with infographics and dense tables) can be extracted concurrently
- * without exceeding output token limits or API timeouts.
+ * (e.g., 45-50+ pages with infographics, dense tables, or code blocks) can be extracted
+ * cleanly without exceeding output token limits or API deadlines.
  */
-export function computePdfPageRanges(totalPages: number, pagesPerChunk = 8): PdfPageRange[] {
+export function computePdfPageRanges(
+  totalPages: number,
+  pagesPerChunk = DEFAULT_PDF_PAGES_PER_BATCH,
+): PdfPageRange[] {
   if (!Number.isFinite(totalPages) || totalPages <= 0) return [];
   const step = Math.max(1, Math.floor(pagesPerChunk));
   const ranges: PdfPageRange[] = [];
@@ -152,9 +157,21 @@ export function stitchExtractedPdfChunks(
       }
     }
 
+    let inCodeFence = false;
     for (let i = startLine; i < lines.length; i++) {
       const line = lines[i];
       const trimmed = line.trim();
+
+      if (/^(?:```|~~~)/.test(trimmed)) {
+        inCodeFence = !inCodeFence;
+        keptLines.push(line);
+        continue;
+      }
+
+      if (inCodeFence) {
+        keptLines.push(line);
+        continue;
+      }
 
       if (idx === 0 && !rootTitleNormalized && /^#\s+\S/.test(trimmed)) {
         rootTitleNormalized = trimmed.replace(/^#\s+/, '').trim().toLowerCase();

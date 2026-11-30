@@ -78,10 +78,28 @@ function parseSectionBody(bodyLines: string[], fallbackTitle: string): ParsedSec
 
   let i = 0;
   let lastHeadingOrCaption = '';
+  let inCodeFence = false;
 
   while (i < bodyLines.length) {
     const line = bodyLines[i];
     const trimmed = line.trim();
+
+    if (/^(?:```|~~~)/.test(trimmed)) {
+      inCodeFence = !inCodeFence;
+      if (inCodeFence) {
+        proseLines.push('');
+      } else {
+        proseLines.push('');
+      }
+      i++;
+      continue;
+    }
+
+    if (inCodeFence) {
+      proseLines.push(line);
+      i++;
+      continue;
+    }
 
     if (!trimmed) {
       proseLines.push('');
@@ -299,8 +317,29 @@ export function parseMarkdownLocally(
   const preambleLines: string[] = [];
   const sections: RawSection[] = [];
   let currentSection: RawSection | null = null;
+  let inCodeFence = false;
 
   for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^(?:```|~~~)/.test(trimmed)) {
+      inCodeFence = !inCodeFence;
+      if (currentSection) {
+        currentSection.lines.push(line);
+      } else {
+        preambleLines.push(line);
+      }
+      continue;
+    }
+
+    if (inCodeFence) {
+      if (currentSection) {
+        currentSection.lines.push(line);
+      } else {
+        preambleLines.push(line);
+      }
+      continue;
+    }
+
     const h1 = line.match(/^#\s+(.+)$/);
     if (h1 && !inferredTitle && sections.length === 0 && !currentSection) {
       const h1Text = h1[1].trim();

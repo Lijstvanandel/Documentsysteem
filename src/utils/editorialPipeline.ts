@@ -439,8 +439,15 @@ function locateBibliographyBlock(rawMarkdown: string): {
   const nextTopHeadingRegex = /^#{1,3}\s+\S/;
 
   const candidateHeadingIndices: number[] = [];
+  let scanInCodeFence = false;
   for (let i = 0; i < lines.length; i++) {
-    if (headingRegex.test(lines[i].trim())) {
+    const trimmed = lines[i].trim();
+    if (/^(?:```|~~~)/.test(trimmed)) {
+      scanInCodeFence = !scanInCodeFence;
+      continue;
+    }
+    if (scanInCodeFence) continue;
+    if (headingRegex.test(trimmed)) {
       candidateHeadingIndices.push(i);
     }
   }
@@ -449,9 +456,14 @@ function locateBibliographyBlock(rawMarkdown: string): {
   for (let c = candidateHeadingIndices.length - 1; c >= 0; c--) {
     const idx = candidateHeadingIndices[c];
     let lookaheadListHits = 0;
+    let lookInCodeFence = false;
     for (let j = idx + 1; j < Math.min(lines.length, idx + 40); j++) {
       const t = lines[j].trim();
-      if (!t) continue;
+      if (/^(?:```|~~~)/.test(t)) {
+        lookInCodeFence = !lookInCodeFence;
+        continue;
+      }
+      if (lookInCodeFence || !t) continue;
       if (nextTopHeadingRegex.test(t) && !headingRegex.test(t)) break;
       if (BIB_TABLE_OR_VISUAL_REGEX.test(t)) continue;
       if (BIB_LIST_START_REGEX.test(t) || /https?:\/\//i.test(t)) {
@@ -473,9 +485,17 @@ function locateBibliographyBlock(rawMarkdown: string): {
   let currentEntry = '';
   let endLineIdx = lines.length - 1;
   let insideRescuedTable = false;
+  let bibInCodeFence = false;
 
   for (let i = selectedStartIdx + 1; i < lines.length; i++) {
     const trimmed = lines[i].trim();
+    if (/^(?:```|~~~)/.test(trimmed)) {
+      bibInCodeFence = !bibInCodeFence;
+      continue;
+    }
+    if (bibInCodeFence) {
+      continue;
+    }
 
     if (!trimmed) {
       insideRescuedTable = false;
@@ -657,6 +677,7 @@ export function splitMarkdownIntoChunks(rawMarkdown: string, maxChars = 22000): 
   let activeHeading = '';
   let activeTableHeader = '';
   let activeTableSeparator = '';
+  let inCodeFence = false;
 
   const flushChunk = (carryHeading: boolean, carryTable: boolean) => {
     const trimmed = current.trim();
@@ -677,6 +698,24 @@ export function splitMarkdownIntoChunks(rawMarkdown: string, maxChars = 22000): 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const trimmed = line.trim();
+
+    if (/^(?:```|~~~)/.test(trimmed)) {
+      inCodeFence = !inCodeFence;
+      current += `${line}\n`;
+      continue;
+    }
+
+    if (inCodeFence) {
+      // Never split inside a fenced code block unless it exceeds 1.6x maxChars on its own
+      if (current.length + line.length + 1 > Math.round(maxChars * 1.6) && current.trim().length > 0) {
+        current += '```\n';
+        flushChunk(true, false);
+        current += '```\n';
+      }
+      current += `${line}\n`;
+      continue;
+    }
+
     const isHeading = /^#{1,3}\s+\S/.test(trimmed);
     const isPipeRow = trimmed.startsWith('|');
 
@@ -1034,4 +1073,87 @@ export async function withTimeout<T>(
       clearTimeout(timer);
     }
   }
+}
+
+function getErrorDiagnosticText(err: unknown): string {
+  if (!err) return '';
+  if (typeof err === 'string') return err;
+  if (err instanceof Error) {
+    const maybeAny = err as Error & { status?: unknown; code?: unknown; cause?: unknown };
+    const extra = [maybeAny.status, maybeAny.code, maybeAny.cause instanceof Error ? maybeAny.cause.message : '']
+      .filter((v) => v !== undefined && v !== '')
+      .join(' ');
+    return `${err.message} ${extra}`.trim();
+  }
+  try {
+    return JSON.stringify(err);
+  } catch {
+    return String(err);
+  }
+}
+
+export function isRateLimitOrServiceError(err: unknown): boolean {
+  const msg = getErrorDiagnosticText(err);
+  if (!msg) return false;
+  if (/API_KEY_INVALID|PERMISSION_DENIED|MAX_TOKENS|\b400\b|\b401\b|\b403\b|\b404\b/i.test(msg)) {
+    return false;
+  }
+  return (
+    /429|RESOURCE_EXHAUSTED|503|UNAVAILABLE|502|BAD_GATEWAY|INTERNAL|ECONNRESET|ETIMEDOUT|EAI_AGAIN|fetch failed|socket hang up/i.test(
+      msg,
+    ) || /"code"\s*:\s*(?:429|500|502|503)/.test(msg)
+  );
+}
+
+export function isRetryableGeminiError(err: unknown): boolean {
+  const msg = getErrorDiagnosticText(err);
+  if (!msg) return false;
+  if (/API_KEY_INVALID|PERMISSION_DENIED|MAX_TOKENS|\b400\b|\b401\b|\b403\b|\b404\b/i.test(msg)) {
+    return false;
+  }
+  if (isRateLimitOrServiceError(err)) {
+    return true;
+  }
+  return (
+    /504|DEADLINE_EXCEEDED|time-out|timeout|timed out|abort|leeg antwoord terug/i.test(msg) ||
+    /"code"\s*:\s*504/.test(msg)
+  );
+}
+
+export async function withRetry<T>(
+  operation: (attempt: number) => Promise<T>,
+  options: {
+    maxAttempts?: number;
+    baseDelayMs?: number;
+    maxDelayMs?: number;
+    jitterRatio?: number;
+    shouldRetry?: (err: unknown, attempt: number) => boolean;
+    onRetry?: (err: unknown, attempt: number, delayMs: number) => void;
+  } = {},
+): Promise<T> {
+  const maxAttempts = Math.max(1, Math.floor(options.maxAttempts ?? 3));
+  const baseDelayMs = Math.max(0, options.baseDelayMs ?? 1500);
+  const maxDelayMs = Math.max(baseDelayMs, options.maxDelayMs ?? 10_000);
+  const jitterRatio = Math.min(1, Math.max(0, options.jitterRatio ?? 0.2));
+  const shouldRetry = options.shouldRetry ?? isRetryableGeminiError;
+
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await operation(attempt);
+    } catch (err) {
+      lastError = err;
+      if (attempt >= maxAttempts || !shouldRetry(err, attempt)) {
+        throw err;
+      }
+      const rawDelay = Math.min(maxDelayMs, baseDelayMs * Math.pow(2, attempt - 1));
+      const jitterOffset = jitterRatio > 0 ? rawDelay * jitterRatio * Math.random() : 0;
+      const delayMs = Math.round(rawDelay + jitterOffset);
+      options.onRetry?.(err, attempt, delayMs);
+      if (delayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
+  }
+  throw lastError;
 }

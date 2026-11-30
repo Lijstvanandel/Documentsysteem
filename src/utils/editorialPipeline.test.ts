@@ -5,6 +5,8 @@ import {
   extractBibliographyFromMarkdown,
   extractNumbersAndYears,
   findBlacklistMatches,
+  isRateLimitOrServiceError,
+  isRetryableGeminiError,
   mergePass1Chunks,
   normalizeTypography,
   parseInlineFormattingSegments,
@@ -12,6 +14,7 @@ import {
   splitMarkdownIntoChunks,
   stripBibliographyForLlmPass,
   verifyReportIntegrity,
+  withRetry,
   withTimeout,
 } from './editorialPipeline';
 import { normalizeReportData } from './reportHelpers';
@@ -290,3 +293,76 @@ test('normalizeTypography strips leaked Pass-1 IDs (Q005)/(F006), repairs comma 
   assert.ok(out.includes('direct te toepassing of fractienaam Met ingang 2026'));
   assert.ok(out.includes('https://example.org/a,b'));
 });
+
+test('isRetryableGeminiError classifies 504 DEADLINE_EXCEEDED and 429/503 as retryable, while rejecting auth/MAX_TOKENS errors', () => {
+  const err504 = new Error('{"error":{"code":504,"message":"The request timed out. Please try again.","status":"DEADLINE_EXCEEDED"}}');
+  const err429 = new Error('RESOURCE_EXHAUSTED (429)');
+  const err503 = new Error('503 Service Unavailable');
+  const err403 = new Error('PERMISSION_DENIED / API_KEY_INVALID');
+  const errMaxTokens = new Error('Pass 1 afgebroken door MAX_TOKENS; opsplitsen vereist.');
+
+  assert.equal(isRetryableGeminiError(err504), true);
+  assert.equal(isRateLimitOrServiceError(err504), false);
+  assert.equal(isRetryableGeminiError(err429), true);
+  assert.equal(isRateLimitOrServiceError(err429), true);
+  assert.equal(isRetryableGeminiError(err503), true);
+  assert.equal(isRetryableGeminiError(err403), false);
+  assert.equal(isRetryableGeminiError(errMaxTokens), false);
+});
+
+test('withRetry retries transient 504 DEADLINE_EXCEEDED errors and fails immediately on non-retryable errors', async () => {
+  let transientCalls = 0;
+  const recovered = await withRetry(
+    async () => {
+      transientCalls++;
+      if (transientCalls < 3) {
+        throw new Error('{"error":{"code":504,"message":"The request timed out.","status":"DEADLINE_EXCEEDED"}}');
+      }
+      return 'ok';
+    },
+    { maxAttempts: 3, baseDelayMs: 5, jitterRatio: 0 },
+  );
+  assert.equal(recovered, 'ok');
+  assert.equal(transientCalls, 3);
+
+  let authCalls = 0;
+  await assert.rejects(
+    () =>
+      withRetry(
+        async () => {
+          authCalls++;
+          throw new Error('API_KEY_INVALID');
+        },
+        { maxAttempts: 3, baseDelayMs: 5, jitterRatio: 0 },
+      ),
+    /API_KEY_INVALID/,
+  );
+  assert.equal(authCalls, 1);
+});
+
+test('splitMarkdownIntoChunks and stripBibliographyForLlmPass ignore headings inside fenced code blocks', () => {
+  const md = [
+    '# Vliegradar Blauwdruk',
+    '## 1. Master Prompt',
+    '```markdown',
+    '## Bronnen',
+    '1. Voorbeeldprompt regel',
+    '## 99. Nepsectie in codeblok',
+    '```',
+    '## 2. Database Schema',
+    '```sql',
+    'CREATE TABLE flights (id uuid primary key);',
+    '```',
+    '## Geciteerd werk',
+    '1. Echte bron https://example.org/radar',
+  ].join('\n');
+
+  const { bodyMarkdown, extractedBibliography } = stripBibliographyForLlmPass(md);
+  assert.deepEqual(extractedBibliography, ['Echte bron https://example.org/radar']);
+  assert.ok(bodyMarkdown.includes('## 99. Nepsectie in codeblok'));
+  assert.ok(bodyMarkdown.includes('CREATE TABLE flights'));
+
+  const chunks = splitMarkdownIntoChunks(bodyMarkdown, 140);
+  assert.ok(chunks.some((c) => c.includes('CREATE TABLE flights (id uuid primary key);')));
+});
+

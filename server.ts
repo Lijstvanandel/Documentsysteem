@@ -6,18 +6,22 @@ import { GoogleGenAI, Type } from '@google/genai';
 import { PDFDocument } from 'pdf-lib';
 import {
   extractBibliographyFromMarkdown,
+  isRateLimitOrServiceError,
+  isRetryableGeminiError,
   mergePass1Chunks,
   normalizeReportTypography,
   runWithConcurrency,
   splitMarkdownIntoChunks,
   stripBibliographyForLlmPass,
   verifyReportIntegrity,
+  withRetry,
   withTimeout,
 } from './src/utils/editorialPipeline.ts';
 import { normalizeReportData } from './src/utils/reportHelpers.ts';
 import { parseGeminiJson } from './src/utils/jsonRepair.ts';
 import {
   computePdfPageRanges,
+  DEFAULT_PDF_PAGES_PER_BATCH,
   stitchExtractedPdfChunks,
   SUPPORTED_IMPORT_MIME_TYPES,
   stripOuterMarkdownFence,
@@ -34,8 +38,10 @@ const PORT = Number(process.env.PORT || 3000);
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 const GEMINI_MODEL = 'gemini-2.5-flash';
 const PASS2_BATCH_SIZE = 3;
-const PDF_PAGES_PER_BATCH = 8;
+const PDF_PAGES_PER_BATCH = DEFAULT_PDF_PAGES_PER_BATCH;
+const PDF_EXTRACT_CONCURRENCY = 2;
 const LLM_CONCURRENCY = 3;
+const PDF_MULTI_PAGE_TIMEOUT_MS = 75_000;
 const GEMINI_CALL_TIMEOUT_MS = 120_000;
 
 function hasValidGeminiApiKey(apiKey?: string): apiKey is string {
@@ -422,23 +428,36 @@ async function callGeminiJson<T>({
   label: string;
   rejectOnMaxTokens?: boolean;
 }): Promise<{ data: T; finishReason?: string; repaired: boolean }> {
-  const response = await withTimeout(
-    (abortSignal) =>
-      ai.models.generateContent({
-        model: GEMINI_MODEL,
-        contents,
-        config: {
-          systemInstruction,
-          responseMimeType: 'application/json',
-          responseSchema: schema,
-          temperature: 0.1,
-          maxOutputTokens: 65536,
-          thinkingConfig: { thinkingBudget: 0 },
-          abortSignal,
-        },
-      }),
-    GEMINI_CALL_TIMEOUT_MS,
-    `${label} duurde langer dan ${Math.round(GEMINI_CALL_TIMEOUT_MS / 1000)} seconden (time-out).`,
+  const response = await withRetry(
+    () =>
+      withTimeout(
+        (abortSignal) =>
+          ai.models.generateContent({
+            model: GEMINI_MODEL,
+            contents,
+            config: {
+              systemInstruction,
+              responseMimeType: 'application/json',
+              responseSchema: schema,
+              temperature: 0.1,
+              maxOutputTokens: 65536,
+              thinkingConfig: { thinkingBudget: 0 },
+              abortSignal,
+            },
+          }),
+        GEMINI_CALL_TIMEOUT_MS,
+        `${label} duurde langer dan ${Math.round(GEMINI_CALL_TIMEOUT_MS / 1000)} seconden (time-out).`,
+      ),
+    {
+      maxAttempts: 3,
+      baseDelayMs: 1800,
+      shouldRetry: (err) => isRetryableGeminiError(err),
+      onRetry: (err, attempt, delayMs) => {
+        console.warn(
+          `[${label}] tijdelijke Gemini-fout bij poging ${attempt} (${err instanceof Error ? err.message : 'fout'}); nieuwe poging over ${delayMs}ms.`,
+        );
+      },
+    },
   );
 
   const finishReason = response.candidates?.[0]?.finishReason;
@@ -565,7 +584,8 @@ STRICTE REGELS (VOOR TEKST ÉN VISUELE STATISTIEKEN):
 3. NUL INFORMATIEVERLIES OP CIJFERS: Neem elk getal, bedrag (€), percentage (%), afstand (km), rijtijd (min), DRU-aantal, zetelaantal, stemcijfer, datum en bronvermelding exact en volledig over. Rond NOOIT af en schat NOOIT bij.
 4. HERSTEL WOORDGRENZEN & MEER-KOLOMS TABELLEN: Voeg nooit twee woorden samen (schrijf "voldoet juridisch", "direct te", "of fractienaam", "De Blesse", nooit "voldoetjuridisch", "directte", "offractienaam" of "deBlesse"), plaats altijd een spatie na een dubbele punt of komma buiten URL's en decimalen ("Data: Juridisch", "Kieswet, Juridische"), zet bullet-cirkels nooit als "O" vóór tekst ("Q4 2026", nooit "OQ4 2026"), controleer jaartallen ("2020", nooit "22020"), en herstel afgebroken woorden uit PDF-kolommen zonder losse regelbreuken midden in cellen of URL's.
 5. CITATEN & BRONNEN: Behoud letterlijke citaten tussen aanhalingstekens (\`"..."\`) intact en neem de volledige bronnenlijst / geciteerde werken onderaan op onder \`## Literatuurlijst\`, met aaneengesloten URL's zonder afgebroken regels.
-6. UITVOERFORMAAT: Geef UITSLUITEND schone Markdown terug (met \`#\`, \`##\`, alinea's en \`|\`-tabellen), zonder inleidende chattekst.`;
+6. UITVOERFORMAAT: Geef UITSLUITEND schone Markdown terug (met \`#\`, \`##\`, alinea's en \`|\`-tabellen), zonder inleidende chattekst.
+7. CODEBLOKKEN & TECHNISCHE SPECS: Als een pagina broncode, SQL-schema's, TypeScript-interfaces, JSON of prompt-sjablonen in een gekleurd of donker codevak bevat, zet die dan compact en exact over in een schoon Markdown-codeblok (\`\`\`sql, \`\`\`typescript, \`\`\`json of \`\`\`), zonder er een Markdown-tabel van te maken en zonder overbodige witregels of herhalingen.`;
 
 function mapGeminiHttpError(
   err: unknown,
@@ -581,18 +601,28 @@ function mapGeminiHttpError(
         'De Gemini API-sleutel is ongeldig of geweigerd. Controleer uw sleutel in .env of Settings > Secrets.',
     };
   }
-  if (message.includes('RESOURCE_EXHAUSTED') || message.includes('429')) {
+  if (message.includes('RESOURCE_EXHAUSTED') || /\b429\b/.test(message)) {
     return {
       statusCode: 429,
       error: 'API-quotum bereikt (429). Wacht even en probeer het opnieuw.',
     };
   }
+  if (/UNAVAILABLE|\b503\b|"code"\s*:\s*503/i.test(message)) {
+    return {
+      statusCode: 503,
+      error: `De Gemini-service is tijdelijk overbelast bij ${contextLabel} (503). Probeer het over enkele seconden opnieuw.`,
+    };
+  }
   if (
-    /time-out|timeout|timed out|abort/i.test(message)
+    /time-out|timeout|timed out|abort|DEADLINE_EXCEEDED|"code"\s*:\s*504/i.test(message)
   ) {
+    const cleanReason =
+      /DEADLINE_EXCEEDED|"code"\s*:\s*504/i.test(message)
+        ? 'de Gemini-server reageerde niet binnen de tijdslimiet (504 DEADLINE_EXCEEDED). Probeer het opnieuw of upload het document in kleinere delen.'
+        : message;
     return {
       statusCode: 504,
-      error: `Time-out bij ${contextLabel}: ${message}`,
+      error: `Time-out bij ${contextLabel}: ${cleanReason}`,
     };
   }
   return {
@@ -607,40 +637,57 @@ async function extractBinaryChunkWithGemini({
   cleanBase64,
   promptText,
   label,
+  timeoutMs = GEMINI_CALL_TIMEOUT_MS,
+  maxAttempts = 1,
+  shouldRetry = isRetryableGeminiError,
+  onRetry,
 }: {
   ai: GoogleGenAI;
   mimeType: string;
   cleanBase64: string;
   promptText: string;
   label: string;
+  timeoutMs?: number;
+  maxAttempts?: number;
+  shouldRetry?: (err: unknown) => boolean;
+  onRetry?: (err: unknown, attempt: number, delayMs: number) => void;
 }): Promise<{ markdown: string; truncated: boolean }> {
-  const response = await withTimeout(
-    (abortSignal) =>
-      ai.models.generateContent({
-        model: GEMINI_MODEL,
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType,
-                data: cleanBase64,
-              },
+  const response = await withRetry(
+    () =>
+      withTimeout(
+        (abortSignal) =>
+          ai.models.generateContent({
+            model: GEMINI_MODEL,
+            contents: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType,
+                    data: cleanBase64,
+                  },
+                },
+                {
+                  text: promptText,
+                },
+              ],
             },
-            {
-              text: promptText,
+            config: {
+              systemInstruction: PDF_EXTRACTION_INSTRUCTION,
+              temperature: 0.1,
+              maxOutputTokens: 65536,
+              thinkingConfig: { thinkingBudget: 0 },
+              abortSignal,
             },
-          ],
-        },
-        config: {
-          systemInstruction: PDF_EXTRACTION_INSTRUCTION,
-          temperature: 0.1,
-          maxOutputTokens: 65536,
-          thinkingConfig: { thinkingBudget: 0 },
-          abortSignal,
-        },
-      }),
-    GEMINI_CALL_TIMEOUT_MS,
-    `${label} duurde langer dan ${Math.round(GEMINI_CALL_TIMEOUT_MS / 1000)} seconden (time-out).`,
+          }),
+        timeoutMs,
+        `${label} duurde langer dan ${Math.round(timeoutMs / 1000)} seconden (time-out).`,
+      ),
+    {
+      maxAttempts,
+      baseDelayMs: 2000,
+      shouldRetry: (err) => shouldRetry(err),
+      onRetry,
+    },
   );
 
   const rawMarkdown = response.text?.trim();
@@ -683,6 +730,7 @@ async function extractPdfRangeWithBisectFallback({
   totalPages,
   startPage,
   endPage,
+  onProgress,
 }: {
   ai: GoogleGenAI;
   srcDoc: PDFDocument;
@@ -690,13 +738,16 @@ async function extractPdfRangeWithBisectFallback({
   totalPages: number;
   startPage: number;
   endPage: number;
+  onProgress?: (progress: string) => void;
 }): Promise<{ markdown: string; truncated: boolean }> {
   const rangeLabel =
     totalPages > 1 ? `pagina ${startPage}–${endPage} van ${totalPages}` : `"${fileName}"`;
   const promptText =
     totalPages > 1
-      ? `Dit sub-bestand bevat EXCLUSIEF pagina ${startPage} t/m ${endPage} van in totaal ${totalPages} pagina's uit "${fileName}" (pagina 1 in dit sub-bestand correspondeert met bronpagina ${startPage}; schrijf bij [Visuele statistiek/infographic uit pagina X] altijd het exacte bronpaginanummer tussen ${startPage} en ${endPage}, nooit 'pagina 1' tenzij het echt om bronpagina 1 gaat). Extraheer de volledige tekst, tabellen, grafieken/infographics en geciteerde bronnen strikt in leesvolgorde van boven naar onder. Begint pagina ${startPage} midden in een doorlopende tabel van de vorige pagina, schrijf die vervolgrijen dan direct bovenaan als \`| ... |\`-tabelrijen (zonder ze naar de literatuurlijst te verplaatsen). Herhaal géén hoofdtitel van andere pagina's.`
-      : `Extraheer de volledige tekst, alle meer-koloms tabellen, én alle visuele statistieken/grafieken/infographics/tijdlijnen uit "${fileName}" naar schoon Markdown. Zorg dat géén enkel getal, eurobedrag, percentage, eenheid of datum verloren gaat.`;
+      ? `Dit sub-bestand bevat EXCLUSIEF pagina ${startPage} t/m ${endPage} van in totaal ${totalPages} pagina's uit "${fileName}" (pagina 1 in dit sub-bestand correspondeert met bronpagina ${startPage}; schrijf bij [Visuele statistiek/infographic uit pagina X] altijd het exacte bronpaginanummer tussen ${startPage} en ${endPage}, nooit 'pagina 1' tenzij het echt om bronpagina 1 gaat). Extraheer de volledige tekst, codeblokken, tabellen, grafieken/infographics en geciteerde bronnen strikt in leesvolgorde van boven naar onder. Begint pagina ${startPage} midden in een doorlopende tabel van de vorige pagina, schrijf die vervolgrijen dan direct bovenaan als \`| ... |\`-tabelrijen (zonder ze naar de literatuurlijst te verplaatsen). Herhaal géén hoofdtitel van andere pagina's.`
+      : `Extraheer de volledige tekst, alle codeblokken, alle meer-koloms tabellen, én alle visuele statistieken/grafieken/infographics/tijdlijnen uit "${fileName}" naar schoon Markdown. Zorg dat géén enkel getal, eurobedrag, percentage, eenheid of datum verloren gaat.`;
+
+  const isLeafPage = endPage <= startPage;
 
   try {
     const chunkBase64 =
@@ -710,43 +761,64 @@ async function extractPdfRangeWithBisectFallback({
       cleanBase64: chunkBase64,
       promptText,
       label: rangeLabel,
+      timeoutMs: isLeafPage ? GEMINI_CALL_TIMEOUT_MS : PDF_MULTI_PAGE_TIMEOUT_MS,
+      maxAttempts: isLeafPage ? 3 : 2,
+      // On multi-page batches, retry transient 429/503 bursts once, but bisect immediately on 504/timeout
+      shouldRetry: isLeafPage ? isRetryableGeminiError : isRateLimitOrServiceError,
+      onRetry: (err, attempt, delayMs) => {
+        console.warn(
+          `[PDF extract] ${rangeLabel} tijdelijke fout bij poging ${attempt} (${err instanceof Error ? err.message : 'fout'}); opnieuw over ${delayMs}ms.`,
+        );
+        if (isLeafPage) {
+          onProgress?.(
+            `PDF uitlezen: ${rangeLabel} vertraagd (${attempt}/3); wordt opnieuw geprobeerd...`,
+          );
+        }
+      },
     });
 
-    if (!single.truncated || endPage <= startPage) {
+    if (!single.truncated || isLeafPage) {
       return single;
     }
 
     console.warn(
       `[PDF extract] ${rangeLabel} bereikte MAX_TOKENS; bereik wordt automatisch in tweeën gesplitst.`,
     );
+    onProgress?.(
+      `PDF uitlezen: ${rangeLabel} bevat veel tekst/code en wordt opgesplitst in kleinere delen...`,
+    );
   } catch (err) {
-    if (endPage <= startPage) {
+    if (isLeafPage) {
       throw err;
     }
     console.warn(
       `[PDF extract] ${rangeLabel} mislukte (${err instanceof Error ? err.message : 'fout'}); bereik wordt opgesplitst.`,
     );
+    onProgress?.(
+      `PDF uitlezen: ${rangeLabel} wordt opgesplitst in kleinere delen voor snellere verwerking...`,
+    );
   }
 
+  // Bisect sequentially so total concurrent Gemini PDF calls never exceeds PDF_EXTRACT_CONCURRENCY
   const mid = Math.floor((startPage + endPage) / 2);
-  const [left, right] = await Promise.all([
-    extractPdfRangeWithBisectFallback({
-      ai,
-      srcDoc,
-      fileName,
-      totalPages,
-      startPage,
-      endPage: mid,
-    }),
-    extractPdfRangeWithBisectFallback({
-      ai,
-      srcDoc,
-      fileName,
-      totalPages,
-      startPage: mid + 1,
-      endPage,
-    }),
-  ]);
+  const left = await extractPdfRangeWithBisectFallback({
+    ai,
+    srcDoc,
+    fileName,
+    totalPages,
+    startPage,
+    endPage: mid,
+    onProgress,
+  });
+  const right = await extractPdfRangeWithBisectFallback({
+    ai,
+    srcDoc,
+    fileName,
+    totalPages,
+    startPage: mid + 1,
+    endPage,
+    onProgress,
+  });
 
   return {
     markdown: stitchExtractedPdfChunks([
@@ -794,12 +866,12 @@ async function executePdfExtract(
         const ranges = computePdfPageRanges(totalPages, PDF_PAGES_PER_BATCH);
         let completedRanges = 0;
         onProgress?.(
-          `PDF telt ${totalPages} pagina's — opgesplitst in ${ranges.length} delen voor snelle parallelle uitlezing...`,
+          `PDF telt ${totalPages} pagina's — opgesplitst in ${ranges.length} compacte delen van max. ${PDF_PAGES_PER_BATCH} pagina's...`,
         );
 
         const extractedChunks = await runWithConcurrency(
           ranges,
-          LLM_CONCURRENCY,
+          PDF_EXTRACT_CONCURRENCY,
           async (range) => {
             const part = await extractPdfRangeWithBisectFallback({
               ai,
@@ -808,10 +880,11 @@ async function executePdfExtract(
               totalPages,
               startPage: range.startPage,
               endPage: range.endPage,
+              onProgress,
             });
             completedRanges += 1;
             onProgress?.(
-              `PDF uitlezen: ${completedRanges} van ${ranges.length} delen verwerkt (t/m pagina ${range.endPage} van ${totalPages})...`,
+              `PDF uitlezen: ${completedRanges} van ${ranges.length} delen verwerkt (${totalPages} pagina's totaal)...`,
             );
             return {
               startPage: range.startPage,
@@ -839,6 +912,7 @@ async function executePdfExtract(
           totalPages,
           startPage: 1,
           endPage: totalPages,
+          onProgress,
         });
       }
     }
@@ -849,8 +923,10 @@ async function executePdfExtract(
     ai,
     mimeType: params.mimeType,
     cleanBase64: params.cleanBase64,
-    promptText: `Extraheer de volledige tekst, alle meer-koloms tabellen, én alle visuele statistieken/grafieken/infographics/tijdlijnen uit "${params.fileName}" naar schoon Markdown. Zorg dat géén enkel getal, eurobedrag, percentage, eenheid of datum verloren gaat.`,
+    promptText: `Extraheer de volledige tekst, alle codeblokken, alle meer-koloms tabellen, én alle visuele statistieken/grafieken/infographics/tijdlijnen uit "${params.fileName}" naar schoon Markdown. Zorg dat géén enkel getal, eurobedrag, percentage, eenheid of datum verloren gaat.`,
     label: `PDF-extractie "${params.fileName}"`,
+    maxAttempts: 3,
+    shouldRetry: isRetryableGeminiError,
   });
 }
 

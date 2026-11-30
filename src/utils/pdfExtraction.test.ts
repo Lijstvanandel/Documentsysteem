@@ -5,6 +5,7 @@ import path from 'node:path';
 import { PDFDocument } from 'pdf-lib';
 import {
   computePdfPageRanges,
+  DEFAULT_PDF_PAGES_PER_BATCH,
   mergeExtractedMarkdownIntoResearch,
   resolveImportMimeType,
   stitchExtractedPdfChunks,
@@ -144,5 +145,53 @@ test('stitchExtractedPdfChunks seamlessly stitches split multi-page Markdown tab
   assert.ok(stitched.includes('| 4 | Boetegeld-terugsluis | Wp2000 (deel 1) |\n| 5 | Bestuurlijk overleg | Concessiewet |'));
   assert.ok(!stitched.includes('[Visuele statistiek/infographic uit pagina 33]'));
 });
+
+test('computePdfPageRanges defaults to 4 pages per batch and splits 50-page Vliegradar PDF into 13 valid sub-PDFs', async () => {
+  assert.equal(DEFAULT_PDF_PAGES_PER_BATCH, 4);
+  const pdfPath = path.resolve(
+    process.cwd(),
+    'public/assets/aistudio/Vliegradar_Steenwijkerland_Technische_Blauwdruk_e4816224.pdf',
+  );
+  const pdfBytes = await fs.readFile(pdfPath);
+  const srcDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
+  const totalPages = srcDoc.getPageCount();
+  assert.equal(totalPages, 50);
+
+  const ranges = computePdfPageRanges(totalPages);
+  assert.equal(ranges.length, 13);
+  assert.deepEqual(ranges[0], { startPage: 1, endPage: 4 });
+  assert.deepEqual(ranges[12], { startPage: 49, endPage: 50 });
+
+  for (const range of [ranges[0], ranges[3], ranges[12]]) {
+    const subDoc = await PDFDocument.create();
+    const indices: number[] = [];
+    for (let p = range.startPage; p <= range.endPage; p++) indices.push(p - 1);
+    const copied = await subDoc.copyPages(srcDoc, indices);
+    for (const page of copied) subDoc.addPage(page);
+    const saved = await subDoc.save();
+    const reloaded = await PDFDocument.load(saved);
+    assert.equal(reloaded.getPageCount(), range.endPage - range.startPage + 1);
+  }
+});
+
+test('stitchExtractedPdfChunks preserves # headings inside fenced code blocks across chunks', () => {
+  const stitched = stitchExtractedPdfChunks([
+    {
+      startPage: 1,
+      endPage: 4,
+      markdown: '# Technische Blauwdruk\n\n## 1. Architectuur\nTekst.',
+    },
+    {
+      startPage: 5,
+      endPage: 8,
+      markdown: '```markdown\n# Technische Blauwdruk\n## Master Prompt\n```\n\n## 2. Database\nSQL schema.',
+    },
+  ]);
+
+  assert.equal(stitched.match(/^# Technische Blauwdruk$/gm)?.length, 2);
+  assert.ok(stitched.includes('## Master Prompt'));
+  assert.ok(stitched.includes('## 2. Database'));
+});
+
 
 
