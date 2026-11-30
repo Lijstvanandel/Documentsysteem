@@ -1,6 +1,7 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { A4Preview } from './components/A4Preview';
 import { EditorPanel } from './components/EditorPanel';
+import { OslSsoLoginGate } from './components/OslSsoLoginGate';
 import { getBlockingIssuesCount } from './components/QualityControlPanel';
 import { StudioHeader } from './components/StudioHeader';
 import {
@@ -26,6 +27,18 @@ import {
   resolveImportMimeType,
 } from './utils/pdfExtraction';
 import { parseMarkdownLocally } from './utils/localMarkdownParser';
+import {
+  buildOslAuthorizeUrl,
+  createPkcePair,
+  isEmbeddedContext,
+  normalizeOslUserClaims,
+  OSL_SSO_DEFAULT_CLIENT_ID,
+  OSL_SSO_ISSUER,
+  OSL_SSO_SCOPE,
+  type OslSsoTokenResponse,
+  type OslSsoUserClaims,
+  type PendingExportAction,
+} from './utils/oslSso';
 
 export default function App() {
   const [report, setReport] = useState<ReportData>(DEMO_REPORT_DATA);
@@ -37,6 +50,7 @@ export default function App() {
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
   const [isRepairing, setIsRepairing] = useState<boolean>(false);
   const [isExtractingPdf, setIsExtractingPdf] = useState<boolean>(false);
+  const [isExportingDataset, setIsExportingDataset] = useState<'csv' | 'json' | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [copiedHtml, setCopiedHtml] = useState<boolean>(false);
@@ -46,6 +60,29 @@ export default function App() {
   const [paginationSync, setPaginationSync] = useState<
     { totalPages: number; overflowDetected: boolean } | undefined
   >(undefined);
+
+  // Centrale OSL SSO state (Bearer token kept strictly in React memory)
+  const [ssoAccessToken, setSsoAccessToken] = useState<string | null>(null);
+  const [ssoUser, setSsoUser] = useState<OslSsoUserClaims | null>(null);
+  const [ssoIssuer, setSsoIssuer] = useState<string>(OSL_SSO_ISSUER);
+  const [ssoClientId, setSsoClientId] = useState<string>(OSL_SSO_DEFAULT_CLIENT_ID);
+  const [ssoRedirectUri, setSsoRedirectUri] = useState<string>(() =>
+    typeof window !== 'undefined'
+      ? `${window.location.origin}/sso/callback`
+      : 'https://onafhankelijksteenwijkerland.nl/sso/callback',
+  );
+  const [isSsoLoggingIn, setIsSsoLoggingIn] = useState<boolean>(false);
+  const [ssoErrorMessage, setSsoErrorMessage] = useState<string | null>(null);
+
+  // PKCE verifier + state + pending export action held in memory ref
+  const pkceFlowRef = useRef<{
+    codeVerifier: string;
+    state: string;
+    redirectUri: string;
+    clientId: string;
+    pendingAction: PendingExportAction;
+  } | null>(null);
+  const pendingExportAfterAuthRef = useRef<PendingExportAction>(null);
 
   const handlePaginationMeasured = useCallback(
     (sync: { totalPages: number; overflowDetected: boolean }) => {
@@ -67,6 +104,336 @@ export default function App() {
 
   const blockingIssuesCount = getBlockingIssuesCount(integrityCheck, pipelineMode);
 
+  const getAuthHeaders = useCallback(
+    (extraHeaders?: Record<string, string>): Record<string, string> => {
+      const headers: Record<string, string> = { ...(extraHeaders ?? {}) };
+      if (ssoAccessToken) {
+        headers.Authorization = `Bearer ${ssoAccessToken}`;
+      }
+      return headers;
+    },
+    [ssoAccessToken],
+  );
+
+  const exchangeAuthorizationCode = useCallback(
+    async (params: {
+      code: string;
+      state: string;
+      expectedState?: string;
+      codeVerifier?: string;
+      redirectUri?: string;
+      clientId?: string;
+    }) => {
+      const activeFlow = pkceFlowRef.current;
+      const expectedState = params.expectedState ?? activeFlow?.state;
+      const codeVerifier = params.codeVerifier ?? activeFlow?.codeVerifier;
+      const redirectUri = params.redirectUri ?? activeFlow?.redirectUri ?? ssoRedirectUri;
+      const clientId = params.clientId ?? activeFlow?.clientId ?? ssoClientId;
+
+      if (expectedState && params.state !== expectedState) {
+        setSsoErrorMessage(
+          'Ongeldige OAuth state-parameter ontvangen. Start het inloggen opnieuw.',
+        );
+        setIsSsoLoggingIn(false);
+        return;
+      }
+
+      if (!codeVerifier) {
+        setSsoErrorMessage(
+          'PKCE code_verifier ontbreekt voor deze sessie. Klik opnieuw op "Inloggen met OSL SSO-account".',
+        );
+        setIsSsoLoggingIn(false);
+        return;
+      }
+
+      setIsSsoLoggingIn(true);
+      setSsoErrorMessage(null);
+      try {
+        const res = await fetch('/api/auth/token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            grant_type: 'authorization_code',
+            code: params.code,
+            code_verifier: codeVerifier,
+            redirect_uri: redirectUri,
+            client_id: clientId,
+          }),
+        });
+        const rawText = await res.text();
+        let data: Partial<OslSsoTokenResponse> & { error?: string } = {};
+        try {
+          data = rawText ? (JSON.parse(rawText) as typeof data) : {};
+        } catch {
+          data = { error: `Ongeldig antwoord bij token-inwisseling (HTTP ${res.status}).` };
+        }
+
+        if (!res.ok || !data.access_token) {
+          setSsoErrorMessage(
+            data.error || 'Inloggen bij OSL SSO is niet gelukt. Controleer uw rechten.',
+          );
+          return;
+        }
+
+        const pendingAction = activeFlow?.pendingAction ?? null;
+        pkceFlowRef.current = null;
+        const claims = normalizeOslUserClaims(
+          data.user as Record<string, unknown> | undefined,
+        );
+        setSsoAccessToken(data.access_token);
+        setSsoUser(claims);
+        setSsoErrorMessage(null);
+        if (pendingAction) {
+          pendingExportAfterAuthRef.current = pendingAction;
+        }
+      } catch (err) {
+        setSsoErrorMessage(
+          err instanceof Error
+            ? `Kon autorisatiecode niet inwisselen: ${err.message}`
+            : 'Verbinding met OSL SSO token-endpoint mislukt.',
+        );
+      } finally {
+        setIsSsoLoggingIn(false);
+      }
+    },
+    [ssoClientId, ssoRedirectUri],
+  );
+
+  // Load runtime OSL SSO config from server
+  useEffect(() => {
+    let mounted = true;
+    fetch('/api/auth/config')
+      .then((r) => (r.ok ? r.json() : null))
+      .then(
+        (
+          cfg: {
+            issuer?: string;
+            clientId?: string;
+            redirectUri?: string;
+          } | null,
+        ) => {
+          if (!mounted || !cfg) return;
+          if (cfg.issuer) setSsoIssuer(cfg.issuer);
+          if (cfg.clientId) setSsoClientId(cfg.clientId);
+          if (cfg.redirectUri) setSsoRedirectUri(cfg.redirectUri);
+        },
+      )
+      .catch(() => {
+        // Keep client defaults
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  // Listen for web_message / popup postMessage callback from https://onafhankelijksteenwijkerland.nl or own callback route
+  useEffect(() => {
+    const handleMessage = (event: MessageEvent) => {
+      const expectedIssuerOrigin = ssoIssuer.replace(/\/+$/, '');
+      const ownOrigin = window.location.origin;
+      if (event.origin !== expectedIssuerOrigin && event.origin !== ownOrigin) {
+        return;
+      }
+
+      const payload = event.data as {
+        type?: string;
+        code?: string;
+        state?: string;
+        iss?: string;
+        error?: string;
+        error_description?: string;
+      } | null;
+
+      if (!payload || payload.type !== 'osl-sso-callback') {
+        return;
+      }
+
+      if (payload.iss && payload.iss.replace(/\/+$/, '') !== expectedIssuerOrigin) {
+        setSsoErrorMessage(`Onbekende OSL SSO issuer ontvangen (${payload.iss}).`);
+        setIsSsoLoggingIn(false);
+        return;
+      }
+
+      if (payload.error) {
+        setSsoErrorMessage(
+          payload.error_description || `OSL SSO fout: ${payload.error}`,
+        );
+        setIsSsoLoggingIn(false);
+        return;
+      }
+
+      if (payload.code && payload.state) {
+        void exchangeAuthorizationCode({
+          code: payload.code,
+          state: payload.state,
+        });
+      }
+    };
+
+    window.addEventListener('message', handleMessage);
+    return () => window.removeEventListener('message', handleMessage);
+  }, [exchangeAuthorizationCode, ssoIssuer]);
+
+  const startOslSsoLogin = useCallback(
+    async (options?: {
+      pendingAction?: PendingExportAction;
+      clientIdOverride?: string;
+    }) => {
+      setSsoErrorMessage(null);
+      setIsSsoLoggingIn(true);
+      try {
+        const pkce = await createPkcePair();
+        const activeClientId =
+          options?.clientIdOverride?.trim() || ssoClientId || OSL_SSO_DEFAULT_CLIENT_ID;
+        if (options?.clientIdOverride?.trim()) {
+          setSsoClientId(activeClientId);
+        }
+
+        const redirectUri = `${window.location.origin}/sso/callback`;
+        pkceFlowRef.current = {
+          codeVerifier: pkce.codeVerifier,
+          state: pkce.state,
+          redirectUri,
+          clientId: activeClientId,
+          pendingAction: options?.pendingAction ?? null,
+        };
+
+        const embedded = isEmbeddedContext();
+        const authorizeUrl = buildOslAuthorizeUrl({
+          issuer: ssoIssuer,
+          clientId: activeClientId,
+          redirectUri,
+          state: pkce.state,
+          codeChallenge: pkce.codeChallenge,
+          scope: OSL_SSO_SCOPE,
+          useWebMessageMode: embedded,
+        });
+
+        const popup = window.open(
+          authorizeUrl,
+          'osl_sso_popup',
+          'width=560,height=720,menubar=no,toolbar=no,location=yes,status=no',
+        );
+
+        if (!popup) {
+          setIsSsoLoggingIn(false);
+          setSsoErrorMessage(
+            'Het inlogvenster werd geblokkeerd door de browser. Sta pop-ups toe voor deze pagina en probeer het opnieuw.',
+          );
+        }
+      } catch (err) {
+        setIsSsoLoggingIn(false);
+        setSsoErrorMessage(
+          err instanceof Error
+            ? `Kon PKCE S256 aanmelding niet voorbereiden: ${err.message}`
+            : 'Kon OSL SSO niet starten.',
+        );
+      }
+    },
+    [ssoClientId, ssoIssuer],
+  );
+
+  const handleSsoLogout = useCallback(async () => {
+    const tokenToRevoke = ssoAccessToken;
+    setSsoAccessToken(null);
+    setSsoUser(null);
+    pkceFlowRef.current = null;
+    if (tokenToRevoke) {
+      try {
+        await fetch('/api/auth/logout', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${tokenToRevoke}`,
+          },
+        });
+      } catch {
+        // Ignore network error on logout cleanup
+      }
+    }
+  }, [ssoAccessToken]);
+
+  const handleExportDataset = useCallback(
+    async (format: 'csv' | 'json') => {
+      setErrorMessage(null);
+      setStatusMessage(null);
+
+      if (!ssoAccessToken) {
+        void startOslSsoLogin({ pendingAction: format });
+        return;
+      }
+
+      setIsExportingDataset(format);
+      try {
+        const res = await fetch(`/api/export/${format}`, {
+          method: 'POST',
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ report }),
+        });
+
+        if (res.status === 401) {
+          setSsoAccessToken(null);
+          setSsoUser(null);
+          void startOslSsoLogin({ pendingAction: format });
+          return;
+        }
+
+        if (!res.ok) {
+          const errText = await res.text();
+          let errMsg = `Export naar .${format.toUpperCase()} geweigerd (HTTP ${res.status}).`;
+          try {
+            const parsed = JSON.parse(errText) as { error?: string };
+            if (parsed.error) errMsg = parsed.error;
+          } catch {
+            // Keep default message
+          }
+          setErrorMessage(errMsg);
+          return;
+        }
+
+        const blob = await res.blob();
+        const slug = (report.cover.dossierCode || 'OS-2026-RAPPORT')
+          .toLowerCase()
+          .replace(/[^a-z0-9-_]+/g, '-');
+        const fileName =
+          format === 'csv' ? `${slug}-dataset.csv` : `${slug}-rapport.json`;
+
+        const objectUrl = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = objectUrl;
+        anchor.download = fileName;
+        document.body.appendChild(anchor);
+        anchor.click();
+        document.body.removeChild(anchor);
+        setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+
+        setStatusMessage(
+          `Dataset succesvol geëxporteerd als ${fileName} (geverifieerd via OSL SSO Bearer token).`,
+        );
+      } catch (err) {
+        setErrorMessage(
+          err instanceof Error
+            ? `Fout tijdens .${format.toUpperCase()}-export: ${err.message}`
+            : `Kon .${format.toUpperCase()}-export niet voltooien.`,
+        );
+      } finally {
+        setIsExportingDataset(null);
+      }
+    },
+    [getAuthHeaders, report, ssoAccessToken, startOslSsoLogin],
+  );
+
+  // Resume pending export action right after OSL SSO callback completes
+  useEffect(() => {
+    if (!ssoAccessToken || !pendingExportAfterAuthRef.current) return;
+    const action = pendingExportAfterAuthRef.current;
+    pendingExportAfterAuthRef.current = null;
+    if (action === 'csv' || action === 'json') {
+      void handleExportDataset(action);
+    } else if (action === 'pdf') {
+      window.print();
+    }
+  }, [handleExportDataset, ssoAccessToken]);
+
   const pollAsyncJob = async <T,>(
     jobId: string,
     onProgress?: (progress: string) => void,
@@ -79,7 +446,9 @@ export default function App() {
       let res: Response;
       let text: string;
       try {
-        res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+        res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, {
+          headers: getAuthHeaders(),
+        });
         text = await res.text();
       } catch (networkErr) {
         consecutivePollFailures++;
@@ -87,6 +456,12 @@ export default function App() {
           throw networkErr;
         }
         continue;
+      }
+
+      if (res.status === 401) {
+        setSsoAccessToken(null);
+        setSsoUser(null);
+        throw new Error('Uw OSL SSO-sessie is verlopen. Log opnieuw in.');
       }
 
       if (res.status >= 500) {
@@ -129,7 +504,9 @@ export default function App() {
       }
     }
 
-    throw new Error('De verwerking duurde langer dan 15 minuten. Probeer het met een kleiner document of per hoofdstuk.');
+    throw new Error(
+      'De verwerking duurde langer dan 15 minuten. Probeer het met een kleiner document of per hoofdstuk.',
+    );
   };
 
   const stripUntouchedDemoCover = (
@@ -254,7 +631,7 @@ export default function App() {
     try {
       const response = await fetch('/api/parse-report/start', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           rawResearch,
           partyManifesto: effectiveManifesto,
@@ -262,6 +639,12 @@ export default function App() {
           pipelineMode,
         }),
       });
+
+      if (response.status === 401) {
+        setSsoAccessToken(null);
+        setSsoUser(null);
+        return;
+      }
 
       const rawResponseText = await response.text();
       let startPayload: {
@@ -385,13 +768,18 @@ export default function App() {
 
       const response = await fetch('/api/repair-report', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           rawResearch,
           report,
           pipelineMode,
         }),
       });
+      if (response.status === 401) {
+        setSsoAccessToken(null);
+        setSsoUser(null);
+        return;
+      }
       const rawText = await response.text();
       let payload: {
         report?: unknown;
@@ -498,13 +886,19 @@ export default function App() {
 
       const response = await fetch('/api/extract-pdf/start', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           fileName: file.name,
           mimeType,
           base64Data,
         }),
       });
+
+      if (response.status === 401) {
+        setSsoAccessToken(null);
+        setSsoUser(null);
+        return;
+      }
 
       const rawResponseText = await response.text();
       let startPayload: { jobId?: string; error?: string } = {};
@@ -550,6 +944,10 @@ export default function App() {
   };
 
   const handleCopyWebHtml = async () => {
+    if (!ssoAccessToken) {
+      void startOslSsoLogin({ pendingAction: 'html' });
+      return;
+    }
     const html = generateStandaloneWebHtml(report);
     try {
       if (navigator.clipboard && window.isSecureContext) {
@@ -576,6 +974,10 @@ export default function App() {
   };
 
   const handlePrintPdf = () => {
+    if (!ssoAccessToken) {
+      void startOslSsoLogin({ pendingAction: 'pdf' });
+      return;
+    }
     if (blockingIssuesCount > 0) {
       setExportConfirmOpen(true);
       return;
@@ -604,6 +1006,23 @@ export default function App() {
     setStatusMessage(null);
   };
 
+  // Top-level OSL SSO authentication gate: requires login before accessing the Studio
+  if (!ssoAccessToken || !ssoUser) {
+    return (
+      <OslSsoLoginGate
+        clientId={ssoClientId}
+        redirectUri={ssoRedirectUri}
+        isLoggingIn={isSsoLoggingIn}
+        errorMessage={ssoErrorMessage}
+        onStartLogin={(opts) => {
+          void startOslSsoLogin({
+            clientIdOverride: opts?.clientIdOverride,
+          });
+        }}
+      />
+    );
+  }
+
   return (
     <div className="min-h-screen lg:h-screen flex flex-col bg-[#F2F6F4] print-reset-layout">
       <StudioHeader
@@ -613,8 +1032,19 @@ export default function App() {
         onToggleEditor={() => setShowEditor((prev) => !prev)}
         onPrintPdf={handlePrintPdf}
         onCopyWebHtml={handleCopyWebHtml}
+        onExportCsv={() => {
+          void handleExportDataset('csv');
+        }}
+        onExportJson={() => {
+          void handleExportDataset('json');
+        }}
+        isExportingDataset={isExportingDataset}
         copiedHtml={copiedHtml}
         qualityIssueCount={blockingIssuesCount}
+        ssoUser={ssoUser}
+        onLogout={() => {
+          void handleSsoLogout();
+        }}
       />
 
       <div className="flex-1 flex flex-col lg:flex-row min-h-0 print-reset-layout">
@@ -745,22 +1175,22 @@ export default function App() {
           <div className="bg-white border border-[#D9E2DD] rounded-md shadow-xl max-w-2xl w-full p-5 space-y-3">
             <div className="flex items-center justify-between gap-4">
               <h2 id="html-modal-title" className="text-sm font-bold text-[#143627]">
-                Zelfstandige Web-HTML voor Onafhankelijksteenwijkerland.nl
+                Zelfstandige Web-HTML (kopieer handmatig met Ctrl+C / Cmd+C)
               </h2>
               <button
                 type="button"
                 onClick={() => setHtmlFallbackModal(null)}
-                className="text-xs font-semibold text-slate-600 hover:text-slate-900"
+                className="px-2.5 py-1 text-xs font-semibold text-slate-700 bg-[#F2F6F4] rounded hover:bg-[#E2E8F0]"
               >
                 Sluiten
               </button>
             </div>
             <textarea
               readOnly
-              rows={14}
+              rows={12}
               value={htmlFallbackModal}
               onFocus={(e) => e.currentTarget.select()}
-              className="w-full p-3 text-xs font-mono border border-[#D9E2DD] rounded bg-[#F8FAFC]"
+              className="w-full p-2.5 text-xs font-mono border border-[#D9E2DD] rounded bg-[#F8FAFC] text-slate-800"
             />
           </div>
         </div>

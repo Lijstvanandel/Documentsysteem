@@ -1,9 +1,18 @@
+import crypto from 'crypto';
 import dotenv from 'dotenv';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { PDFDocument } from 'pdf-lib';
+import {
+  normalizeOslUserClaims,
+  OSL_SSO_DEFAULT_CLIENT_ID,
+  OSL_SSO_ISSUER,
+  OSL_SSO_SCOPE,
+  serializeReportDatasetToCsv,
+  type OslSsoUserClaims,
+} from './src/utils/oslSso.ts';
 import {
   AI_CLICHE_BLACKLIST,
   checkBurstiness,
@@ -2161,16 +2170,519 @@ function validateParseReportBody(body: unknown):
   return { ok: true, rawResearch, partyManifesto, metadata, pipelineMode };
 }
 
+const OSL_ISSUER = (process.env.OSL_SSO_ISSUER || OSL_SSO_ISSUER).replace(/\/+$/, '');
+const OSL_CLIENT_ID = (process.env.OSL_SSO_CLIENT_ID || OSL_SSO_DEFAULT_CLIENT_ID).trim();
+const JWKS_CACHE_TTL_MS = 10 * 60 * 1000;
+
+interface JwkKeyEntry {
+  kid?: string;
+  kty: string;
+  alg?: string;
+  use?: string;
+  n?: string;
+  e?: string;
+  [key: string]: unknown;
+}
+
+let cachedJwks: { fetchedAt: number; keys: JwkKeyEntry[] } | null = null;
+
+async function fetchOslJwks(forceRefresh = false): Promise<JwkKeyEntry[]> {
+  if (
+    !forceRefresh &&
+    cachedJwks &&
+    Date.now() - cachedJwks.fetchedAt < JWKS_CACHE_TTL_MS &&
+    cachedJwks.keys.length > 0
+  ) {
+    return cachedJwks.keys;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 6000);
+  try {
+    const res = await fetch(`${OSL_ISSUER}/.well-known/jwks.json`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`JWKS HTTP ${res.status}`);
+    }
+    const body = (await res.json()) as { keys?: unknown };
+    const keys = Array.isArray(body?.keys)
+      ? (body.keys.filter((k): k is JwkKeyEntry => Boolean(k && typeof k === 'object')) as JwkKeyEntry[])
+      : [];
+    cachedJwks = { fetchedAt: Date.now(), keys };
+    return keys;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function decodeBase64UrlToBuffer(segment: string): Buffer {
+  const b64 = segment.replace(/-/g, '+').replace(/_/g, '/');
+  const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+  return Buffer.from(padded, 'base64');
+}
+
+async function verifyRs256JwtOffline(token: string): Promise<OslSsoUserClaims | null> {
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+
+  let header: { alg?: string; kid?: string };
+  let payload: Record<string, unknown>;
+  try {
+    header = JSON.parse(decodeBase64UrlToBuffer(parts[0]).toString('utf8')) as {
+      alg?: string;
+      kid?: string;
+    };
+    payload = JSON.parse(decodeBase64UrlToBuffer(parts[1]).toString('utf8')) as Record<
+      string,
+      unknown
+    >;
+  } catch {
+    return null;
+  }
+
+  if (header.alg !== 'RS256') return null;
+  const iss = typeof payload.iss === 'string' ? payload.iss.replace(/\/+$/, '') : '';
+  if (iss !== OSL_ISSUER) return null;
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof payload.exp === 'number' && payload.exp < nowSec - 30) {
+    return null;
+  }
+
+  let keys: JwkKeyEntry[] = [];
+  try {
+    keys = await fetchOslJwks(false);
+    if (header.kid && !keys.some((k) => k.kid === header.kid)) {
+      keys = await fetchOslJwks(true);
+    }
+  } catch {
+    return null;
+  }
+
+  const candidateKeys = header.kid
+    ? keys.filter((k) => k.kid === header.kid && k.kty === 'RSA')
+    : keys.filter((k) => k.kty === 'RSA');
+
+  const signingInput = Buffer.from(`${parts[0]}.${parts[1]}`, 'utf8');
+  const signature = decodeBase64UrlToBuffer(parts[2]);
+
+  for (const jwk of candidateKeys) {
+    try {
+      const publicKey = crypto.createPublicKey({
+        key: jwk as unknown as crypto.JsonWebKey,
+        format: 'jwk',
+      });
+      const verified = crypto.verify(
+        'RSA-SHA256',
+        signingInput,
+        publicKey,
+        signature,
+      );
+      if (verified) {
+        return normalizeOslUserClaims(payload);
+      }
+    } catch {
+      // Probe next key if present
+    }
+  }
+
+  return null;
+}
+
+async function verifyTokenViaOslEndpoint(token: string): Promise<OslSsoUserClaims | null> {
+  for (const endpoint of [`${OSL_ISSUER}/api/auth/verify`, `${OSL_ISSUER}/api/auth/userinfo`]) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 6000);
+    try {
+      const res = await fetch(endpoint, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        signal: controller.signal,
+      });
+      if (!res.ok) continue;
+      const body = (await res.json()) as Record<string, unknown>;
+      if (body && typeof body === 'object') {
+        if (body.valid === false || body.active === false) return null;
+        const userObj =
+          body.user && typeof body.user === 'object'
+            ? (body.user as Record<string, unknown>)
+            : body.claims && typeof body.claims === 'object'
+              ? (body.claims as Record<string, unknown>)
+              : body;
+        return normalizeOslUserClaims(userObj);
+      }
+    } catch {
+      // Try next fallback endpoint
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+  return null;
+}
+
+function extractBearerToken(req: express.Request): string | null {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || typeof authHeader !== 'string') return null;
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  return match && match[1].trim() ? match[1].trim() : null;
+}
+
+async function verifyOslBearerToken(token: string): Promise<OslSsoUserClaims | null> {
+  if (!token) return null;
+  const offlineClaims = await verifyRs256JwtOffline(token);
+  if (offlineClaims) return offlineClaims;
+  return verifyTokenViaOslEndpoint(token);
+}
+
+function hasRequiredScope(claims: OslSsoUserClaims, requiredScope: string): boolean {
+  const scopes = claims.scopes ?? [];
+  if (scopes.length === 0) return true;
+  return scopes.includes(requiredScope);
+}
+
+async function requireOslAuth(
+  req: express.Request,
+  res: express.Response,
+  requiredScope?: string,
+): Promise<OslSsoUserClaims | null> {
+  const token = extractBearerToken(req);
+  if (!token) {
+    res
+      .status(401)
+      .setHeader(
+        'WWW-Authenticate',
+        `Bearer realm="${OSL_ISSUER}", error="invalid_token", error_description="OSL SSO Bearer token vereist"`,
+      )
+      .json({
+        error: 'Niet ingelogd bij OSL SSO. Log eerst in via Onafhankelijk Steenwijkerland SSO.',
+        code: 'OSL_SSO_AUTH_REQUIRED',
+        issuer: OSL_ISSUER,
+      });
+    return null;
+  }
+
+  const claims = await verifyOslBearerToken(token);
+  if (!claims) {
+    res
+      .status(401)
+      .setHeader(
+        'WWW-Authenticate',
+        `Bearer realm="${OSL_ISSUER}", error="invalid_token", error_description="Ongeldig of verlopen OSL Bearer token"`,
+      )
+      .json({
+        error: 'Uw OSL SSO-sessie is verlopen of ongeldig. Log opnieuw in.',
+        code: 'OSL_SSO_TOKEN_INVALID',
+        issuer: OSL_ISSUER,
+      });
+    return null;
+  }
+
+  if (requiredScope && !hasRequiredScope(claims, requiredScope)) {
+    res.status(403).json({
+      error: `Uw OSL-account mist de vereiste export-scope (${requiredScope}).`,
+      code: 'OSL_SSO_INSUFFICIENT_SCOPE',
+      requiredScope,
+    });
+    return null;
+  }
+
+  return claims;
+}
+
 async function startServer() {
   const app = express();
   const jobStore = new AsyncJobStore();
   app.use(express.json({ limit: '35mb' }));
+  app.use(express.urlencoded({ extended: false }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
   });
 
-  app.get('/api/jobs/:jobId', (req, res) => {
+  app.get('/api/auth/config', (req, res) => {
+    const appUrlEnv = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+    const proto =
+      (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim() ||
+      req.protocol ||
+      'http';
+    const host =
+      (req.headers['x-forwarded-host'] as string)?.split(',')[0]?.trim() ||
+      req.get('host') ||
+      `localhost:${PORT}`;
+    const detectedOrigin = appUrlEnv && appUrlEnv !== 'MY_APP_URL' ? appUrlEnv : `${proto}://${host}`;
+    res.json({
+      issuer: OSL_ISSUER,
+      clientId: OSL_CLIENT_ID,
+      scope: OSL_SSO_SCOPE,
+      redirectUri: `${detectedOrigin}/sso/callback`,
+      authorizeEndpoint: `${OSL_ISSUER}/authorize`,
+      tokenEndpoint: `${OSL_ISSUER}/api/auth/token`,
+      verifyEndpoint: `${OSL_ISSUER}/api/auth/verify`,
+      userinfoEndpoint: `${OSL_ISSUER}/api/auth/userinfo`,
+      logoutEndpoint: `${OSL_ISSUER}/sso/logout`,
+    });
+  });
+
+  // Standalone / popup OAuth callback route (/sso/callback) that posts code+state back to opener or SPA root
+  app.get(['/sso/callback', '/sso/callback/', '/auth/callback', '/auth/callback/'], (req, res) => {
+    const code = typeof req.query.code === 'string' ? req.query.code : '';
+    const state = typeof req.query.state === 'string' ? req.query.state : '';
+    const error = typeof req.query.error === 'string' ? req.query.error : '';
+    const errorDescription =
+      typeof req.query.error_description === 'string' ? req.query.error_description : '';
+
+    const payloadJson = JSON.stringify({
+      type: 'osl-sso-callback',
+      code,
+      state,
+      error,
+      error_description: errorDescription,
+      iss: OSL_ISSUER,
+    }).replace(/</g, '\\u003c');
+
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(`<!doctype html>
+<html lang="nl">
+  <head>
+    <meta charset="utf-8" />
+    <title>OSL SSO Authenticatie — Onafhankelijk Steenwijkerland</title>
+    <style>
+      body { font-family: system-ui, -apple-system, sans-serif; background: #F2F6F4; color: #143627; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; }
+      .card { background: #fff; border: 1px solid #D9E2DD; border-top: 4px solid #143627; border-radius: 6px; padding: 24px 28px; max-width: 420px; text-align: center; box-shadow: 0 4px 12px rgba(20,54,39,0.08); }
+      h1 { font-size: 16px; margin: 0 0 8px; }
+      p { font-size: 13px; color: #475569; margin: 0; }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <h1>Inloggen via Onafhankelijk Steenwijkerland SSO...</h1>
+      <p>Een ogenblik geduld, uw sessie wordt geverifieerd.</p>
+    </div>
+    <script>
+      (function() {
+        var data = ${payloadJson};
+        try {
+          if (window.opener && !window.opener.closed) {
+            window.opener.postMessage(data, window.location.origin);
+            window.close();
+            return;
+          }
+        } catch (e) {}
+        var q = new URLSearchParams();
+        if (data.code) q.set('code', data.code);
+        if (data.state) q.set('state', data.state);
+        if (data.error) q.set('sso_error', data.error);
+        if (data.error_description) q.set('sso_error_description', data.error_description);
+        window.location.replace('/?' + q.toString());
+      })();
+    </script>
+  </body>
+</html>`);
+  });
+
+  // Backend PKCE authorization_code exchange proxy -> POST https://onafhankelijksteenwijkerland.nl/api/auth/token
+  app.post('/api/auth/token', async (req, res) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const code = typeof body.code === 'string' ? body.code.trim() : '';
+      const codeVerifier =
+        typeof body.code_verifier === 'string' ? body.code_verifier.trim() : '';
+      const redirectUri =
+        typeof body.redirect_uri === 'string' ? body.redirect_uri.trim() : '';
+      const clientId =
+        typeof body.client_id === 'string' && body.client_id.trim()
+          ? body.client_id.trim()
+          : OSL_CLIENT_ID;
+      const grantType =
+        typeof body.grant_type === 'string' && body.grant_type.trim()
+          ? body.grant_type.trim()
+          : 'authorization_code';
+
+      if (!code || !codeVerifier || !redirectUri) {
+        res.status(400).json({
+          error: 'Ontbrekende OAuth 2.0 PKCE parameters (code, code_verifier of redirect_uri).',
+        });
+        return;
+      }
+
+      const tokenPayload = {
+        grant_type: grantType,
+        code,
+        code_verifier: codeVerifier,
+        redirect_uri: redirectUri,
+        client_id: clientId,
+      };
+
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 10_000);
+      let upstreamRes: Response;
+      try {
+        upstreamRes = await fetch(`${OSL_ISSUER}/api/auth/token`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+          },
+          body: JSON.stringify(tokenPayload),
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timeout);
+      }
+
+      const rawText = await upstreamRes.text();
+      let parsed: Record<string, unknown> = {};
+      try {
+        parsed = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+      } catch {
+        parsed = { error: 'Ongeldig antwoord van OSL SSO token endpoint.' };
+      }
+
+      if (!upstreamRes.ok || typeof parsed.access_token !== 'string') {
+        res.status(upstreamRes.ok ? 401 : upstreamRes.status).json({
+          error:
+            (typeof parsed.error_description === 'string' && parsed.error_description) ||
+            (typeof parsed.error === 'string' && parsed.error) ||
+            'Kon autorisatiecode niet inwisselen bij OSL SSO.',
+        });
+        return;
+      }
+
+      const verifiedClaims =
+        (await verifyOslBearerToken(parsed.access_token)) ??
+        normalizeOslUserClaims(
+          parsed.user && typeof parsed.user === 'object'
+            ? (parsed.user as Record<string, unknown>)
+            : parsed,
+        );
+
+      res.json({
+        ...parsed,
+        user: verifiedClaims,
+      });
+    } catch (err) {
+      console.error('OSL SSO token exchange error:', err);
+      res.status(502).json({
+        error: 'Kon geen verbinding maken met de centrale OSL SSO Identity Provider.',
+      });
+    }
+  });
+
+  app.get('/api/auth/verify', async (req, res) => {
+    const claims = await requireOslAuth(req, res);
+    if (!claims) return;
+    res.json({
+      valid: true,
+      iss: OSL_ISSUER,
+      user: claims,
+    });
+  });
+
+  app.post('/api/auth/verify', async (req, res) => {
+    const claims = await requireOslAuth(req, res);
+    if (!claims) return;
+    res.json({
+      valid: true,
+      iss: OSL_ISSUER,
+      user: claims,
+    });
+  });
+
+  app.get('/api/auth/userinfo', async (req, res) => {
+    const claims = await requireOslAuth(req, res);
+    if (!claims) return;
+    res.json(claims);
+  });
+
+  app.post('/api/auth/logout', async (req, res) => {
+    const token = extractBearerToken(req);
+    if (token) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 5000);
+      try {
+        await fetch(`${OSL_ISSUER}/api/auth/logout`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: 'application/json',
+          },
+          signal: controller.signal,
+        });
+      } catch {
+        // Best-effort upstream logout notification
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+    res.json({ ok: true });
+  });
+
+  // Protected dataset export route: CSV (requires OSL Bearer token with export:csv scope)
+  app.post('/api/export/csv', async (req, res) => {
+    const claims = await requireOslAuth(req, res, 'export:csv');
+    if (!claims) return;
+
+    const body = (req.body ?? {}) as { report?: unknown };
+    if (!body.report || typeof body.report !== 'object') {
+      res.status(400).json({ error: 'Rapportgegevens ontbreken voor CSV-export.' });
+      return;
+    }
+
+    const normalized = normalizeReportData(body.report);
+    const csvContent = serializeReportDatasetToCsv(normalized);
+    const slug = (normalized.cover.dossierCode || 'OS-2026-RAPPORT')
+      .toLowerCase()
+      .replace(/[^a-z0-9-_]+/g, '-');
+    const fileName = `${slug}-dataset.csv`;
+
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    res.send('\uFEFF' + csvContent);
+  });
+
+  // Protected dataset export route: JSON (requires OSL Bearer token with export:json scope)
+  app.post('/api/export/json', async (req, res) => {
+    const claims = await requireOslAuth(req, res, 'export:json');
+    if (!claims) return;
+
+    const body = (req.body ?? {}) as { report?: unknown };
+    if (!body.report || typeof body.report !== 'object') {
+      res.status(400).json({ error: 'Rapportgegevens ontbreken voor JSON-export.' });
+      return;
+    }
+
+    const normalized = normalizeReportData(body.report);
+    const slug = (normalized.cover.dossierCode || 'OS-2026-RAPPORT')
+      .toLowerCase()
+      .replace(/[^a-z0-9-_]+/g, '-');
+    const fileName = `${slug}-rapport.json`;
+
+    const exportPayload = {
+      exportedAt: new Date().toISOString(),
+      issuer: OSL_ISSUER,
+      exportedBy: {
+        sub: claims.sub,
+        name: claims.name,
+        email: claims.email,
+        role: claims.role,
+      },
+      report: normalized,
+    };
+
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    res.send(JSON.stringify(exportPayload, null, 2));
+  });
+
+  app.get('/api/jobs/:jobId', async (req, res) => {
+    const claims = await requireOslAuth(req, res);
+    if (!claims) return;
     const job = jobStore.get(req.params.jobId);
     if (!job) {
       res.status(404).json({
@@ -2181,7 +2693,9 @@ async function startServer() {
     res.json(job);
   });
 
-  app.post('/api/extract-pdf/start', (req, res) => {
+  app.post('/api/extract-pdf/start', async (req, res) => {
+    const claims = await requireOslAuth(req, res);
+    if (!claims) return;
     const validated = validatePdfExtractBody(req.body);
     if (!validated.ok) {
       res.status(validated.status).json({ error: validated.error });
@@ -2210,6 +2724,8 @@ async function startServer() {
 
   app.post('/api/extract-pdf', async (req, res) => {
     try {
+      const claims = await requireOslAuth(req, res);
+      if (!claims) return;
       const validated = validatePdfExtractBody(req.body);
       if (!validated.ok) {
         res.status(validated.status).json({ error: validated.error });
@@ -2226,6 +2742,8 @@ async function startServer() {
   });
 
   app.post('/api/parse-report/start', async (req, res) => {
+    const claims = await requireOslAuth(req, res);
+    if (!claims) return;
     const validated = validateParseReportBody(req.body);
     if (!validated.ok) {
       res.status(validated.status).json({ error: validated.error });
@@ -2294,6 +2812,8 @@ async function startServer() {
 
   app.post('/api/parse-report', async (req, res) => {
     try {
+      const claims = await requireOslAuth(req, res);
+      if (!claims) return;
       const validated = validateParseReportBody(req.body);
       if (!validated.ok) {
         res.status(validated.status).json({ error: validated.error });
@@ -2314,6 +2834,8 @@ async function startServer() {
 
   app.post('/api/repair-report', async (req, res) => {
     try {
+      const claims = await requireOslAuth(req, res);
+      if (!claims) return;
       const parsedBody = (req.body ?? {}) as {
         rawResearch?: unknown;
         report?: unknown;
