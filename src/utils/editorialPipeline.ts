@@ -396,8 +396,13 @@ function wrapUnfencedDocsCodeBlocks(input: string): string {
 }
 
 function unwrapGoogleDocsMarkdownLinks(line: string): string {
-  // 1. Unwrap Docs URL links like `[https\://example.org/a](https://example.org/a)` keeping the clean URL
+  // 0. Replace broken Google Docs export placeholder `[unknown\_url](http://docs.google.com/unknown_url)` with a clean Dutch editorial note
   let out = line.replace(
+    /\[unknown\\?_url\]\(https?:\/\/docs\.google\.com\/unknown_url\/?\)/gi,
+    'Interne dossierverwijzing (bron-URL niet meegeëxporteerd vanuit Google Docs)',
+  );
+  // 1. Unwrap Docs URL links like `[https\://example.org/a](https://example.org/a)` keeping the clean URL
+  out = out.replace(
     /(?<!!)\[https?(?:\\?:)\/\/[^\]\n]+\]\((https?:\/\/[^)\s]+)\)/gi,
     '$1',
   );
@@ -528,9 +533,17 @@ function stripGoogleDocsPlainFootnoteDigits(
     (m, ident: string, num: string) => (isValidBibNum(num) ? ident : m),
   );
 
-  // Words (incl. 's plurals like `pagina's63`, `API's2`, CamelCase/lowerCamelCase like `GetCapabilities26`/`nextLink47`, and `ID`/`BE`/`DE`) ending directly in footnote digits
+  // 3-digit bus line numbers with glued footnote digits (4–6 digits total, e.g. `Lijn 42663.` -> `Lijn 426.`)
+  if (hasNumberedBib) {
+    s = s.replace(
+      /\b((?:[Ll]ijn|[Bb]uslijn|[Nn]achtbus|[Nn]achtlijn)\s+\d{3})([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/g,
+      (m, lineRef: string, num: string) => (isValidBibNum(num) ? lineRef : m),
+    );
+  }
+
+  // Words (incl. 's plurals like `pagina's63`, `API's2`, CamelCase/lowerCamelCase like `GetCapabilities26`/`nextLink47`, and 2-letter acronyms like `ID`/`BE`/`DE`/`VO`/`OV`/`RO`/`PO`/`BO`/`EU`) ending directly in footnote digits
   s = s.replace(
-    /\b([a-zà-öø-ÿ]{2,}(?:-[a-zà-öø-ÿ]{2,})*(?:['’]s)?|[a-zà-öø-ÿ]+(?:[A-Z][a-zà-öø-ÿ]+)+(?:['’]s)?|[A-Z]{2,5}['’]s|[A-Z]{3,5}|ID|DE|BE|EU|VS|VK|[A-Z][a-zà-öø-ÿ]+(?:[A-Z][a-zà-öø-ÿ]+)+(?:['’]s)?|[A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ]{2,}(?:-[A-ZÀ-ÖØ-Þa-zà-öø-ÿ]{2,})*(?:['’]s)?|[a-z]+-[A-Z]{2,5}['’]s)([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/g,
+    /\b([a-zà-öø-ÿ]{2,}(?:-[a-zà-öø-ÿ]{2,})*(?:['’]s)?|[a-zà-öø-ÿ]+(?:[A-Z][a-zà-öø-ÿ]+)+(?:['’]s)?|[A-Z]{2,5}['’]s|[A-Z]{3,5}|ID|DE|BE|EU|VS|VK|VO|OV|RO|PO|BO|VN|[A-Z][a-zà-öø-ÿ]+(?:[A-Z][a-zà-öø-ÿ]+)+(?:['’]s)?|[A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ]{2,}(?:-[A-ZÀ-ÖØ-Þa-zà-öø-ÿ]{2,})*(?:['’]s)?|[a-z]+-[A-Z]{2,5}['’]s)([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/g,
     (m, stem: string, num: string, offset: number, fullStr: string) => {
       if (!isValidBibNum(num)) return m;
       const hasPluralS = /['’]s$/i.test(stem);
@@ -538,7 +551,7 @@ function stripGoogleDocsPlainFootnoteDigits(
       const lowerBare = bareStem.toLowerCase();
       if (!hasPluralS && KNOWN_TECH_ALPHANUMERIC_STEMS.has(lowerBare)) return m;
       if (!hasPluralS && /^(?:base|sha|utf|crc|ipv|http|html|css|win)$/i.test(bareStem)) return m;
-      if (!hasPluralS && /^(?:ID|DE|BE|EU|VS|VK)$/.test(stem)) {
+      if (!hasPluralS && /^(?:ID|DE|BE|EU|VS|VK|VO|OV|RO|PO|BO|VN)$/.test(stem)) {
         const prevChar = offset > 0 ? fullStr[offset - 1] : '';
         return hasNumberedBib && (offset === 0 || /[\s/(\[]/.test(prevChar)) ? stem : m;
       }

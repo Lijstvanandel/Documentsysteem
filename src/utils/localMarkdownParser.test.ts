@@ -511,6 +511,125 @@ test('end-to-end Decentrale Reisdocumenten 2026 preserves 9-col 62-row table, fe
   );
 });
 
+import { hasLongUnbrokenToken } from './reportHelpers.ts';
+
+test('end-to-end Politieke Analyse Nachtbus Steenwijkerland keeps all 10 parties inside Hoofdstuk 2, strips Hoofdstuk prefixes, uses subsection 3.5 table caption, cleans Lijn 42663/VO22/unknown_url, and avoids mid-word break-url on Dutch compound words', () => {
+  const fixturePath = path.resolve(
+    process.cwd(),
+    'public/assets/aistudio/Politieke_Analyse_Nachtbus_Steenwijkerland_2a099629.md',
+  );
+  const rawMd = fs.readFileSync(fixturePath, 'utf8');
+  const report = parseMarkdownLocally(rawMd);
+  const integrity = verifyReportIntegrity(rawMd, report);
+
+  // 1. Exact cover title from # H1
+  assert.equal(
+    report.cover.title,
+    'Politieke Krachtenveldanalyse en Kritiektoets: Grensoverschrijdende Nachtbus in de Gemeenteraad van Steenwijkerland',
+  );
+
+  // 2. Chapters 1..6 + 7 (Bronnenoverzicht) with clean titles (no redundant "Hoofdstuk N:" prefix) and NO hijacked sub-points 3, 4, 5
+  assert.deepEqual(
+    report.items.map((i) => ({ number: i.number, title: i.title })),
+    [
+      {
+        number: '1',
+        title: 'Lokale Politieke en Bestuurlijke Context Steenwijkerland (Stand november 2026)',
+      },
+      {
+        number: '2',
+        title: 'Fractie-voor-Fractie Analyse (Alle 10 Raadsfracties)',
+      },
+      {
+        number: '3',
+        title: 'Thematische Kritiekanalyse (Politieke en Ambtelijke Red Team)',
+      },
+      {
+        number: '4',
+        title: 'Bestuurlijke en Procesmatige Dynamiek (Indiener, College en Stemmingsscenario’s)',
+      },
+      {
+        number: '5',
+        title: 'Overzichtelijke Draagvlak- en Kritiekmatrix',
+      },
+      {
+        number: '6',
+        title: 'Concrete Aanbevelingen om Kritiek Vooraf te Ondervangen',
+      },
+      {
+        number: '7',
+        title: 'Bronnenoverzicht (Gemeentelijke, Regionale en Lokale Bronnen)',
+      },
+    ],
+  );
+
+  // 3. All 10 council parties reside inside Chapter 2
+  const ch2Text = JSON.stringify(report.items[1]);
+  for (const party of [
+    '1. Buiten Gewoon Leefbaar (BGL) — 7 zetels (Coalitie)',
+    '2. PRO / GroenLinks-PvdA — 4 zetels (Coalitie)',
+    '3. Christelijke Partij Burgerbelangen (CPB) — 4 zetels (Coalitie)',
+    '4. VVD — 3 zetels (Coalitie)',
+    '5. CDA — 3 zetels (Oppositie)',
+    '6. D66 — 2 zetels (Oppositie)',
+    '7. Lijst van Andel — 2 zetels (Oppositie — Indiener conceptmotie)',
+    '8. Forum voor Democratie (FvD) — 2 zetels (Oppositie)',
+    '9. ChristenUnie (CU) — 1 zetel (Oppositie)',
+    '10. STEM Steenwijkerland — 1 zetel (Oppositie)',
+  ]) {
+    assert.ok(ch2Text.includes(party), `Expected party "${party}" inside Chapter 2`);
+  }
+
+  // 4. Table in Chapter 3 inherits subsection 3.5 heading as caption (not generic "Hoofdstuk 3... — kernoverzicht")
+  const ch3 = report.items[2];
+  assert.equal(ch3.tables.length, 1);
+  assert.equal(ch3.tables[0].caption, '3.5 Marktverstoring lokaal mkb en alternatievenafweging');
+
+  // 5. All 4 embedded PNG charts preserved
+  const allProseParagraphs = [
+    ...report.introduction.paragraphs,
+    ...report.items.flatMap((i) => i.proseParagraphs),
+    ...report.conclusion.paragraphs,
+  ];
+  const imageParagraphs = allProseParagraphs.filter((p) =>
+    /^!\[[^\]]*\]\(data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+\)$/i.test(p.trim()),
+  );
+  assert.equal(imageParagraphs.length, 4, `Expected 4 inline data:image paragraphs, got ${imageParagraphs.length}`);
+
+  // 6. Glued footnotes (Lijn 42663, VO22) & unknown_url cleaned while keeping Lijn 426 and Unilocatie VO.
+  const serialized = JSON.stringify(report);
+  for (const leaked of ['Lijn 42663', 'VO22', 'unknown_url', 'http://docs.google.com/unknown_url']) {
+    assert.ok(!serialized.includes(leaked), `Found leaked token in Nachtbus report: ${leaked}`);
+  }
+  assert.ok(serialized.includes('Lijn 426.'));
+  assert.ok(serialized.includes('Unilocatie VO.'));
+
+  // 7. Normal Dutch compound words in table cells do not trigger mid-word break-url
+  for (const compoundWord of [
+    'fietspadverlichting',
+    'binnenstadsveiligheid',
+    'Verlichtingsstandpunt',
+    'verkiezingsprogramma',
+    'streekvervoerconcessie',
+  ]) {
+    assert.equal(
+      hasLongUnbrokenToken(compoundWord),
+      false,
+      `Dutch compound word "${compoundWord}" should not trigger break-url`,
+    );
+  }
+  assert.equal(hasLongUnbrokenToken('https://steenwijkerland.bestuurlijkeinformatie.nl/Agenda/Index/123'), true);
+  assert.equal(hasLongUnbrokenToken('parameter_naam_met_underscores'), true);
+
+  // 8. Integrity verify passes with 0 missing numbers
+  assert.equal(
+    integrity.missingNumbers.length,
+    0,
+    `Missing numbers in Nachtbus integrity check: ${JSON.stringify(integrity.missingNumbers)}`,
+  );
+});
+
+
 
 
 

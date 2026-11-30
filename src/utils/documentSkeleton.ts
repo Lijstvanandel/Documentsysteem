@@ -160,6 +160,7 @@ export function extractLockedTablesFromMarkdown(
 
   let i = 0;
   let lastHeadingOrCaption = '';
+  let activeSubheading = '';
   let inCodeFence = false;
 
   while (i < lines.length) {
@@ -179,6 +180,12 @@ export function extractLockedTablesFromMarkdown(
       continue;
     }
 
+    if (!trimmed) {
+      proseLines.push(line);
+      i++;
+      continue;
+    }
+
     if (/^\[(?:visuele\s+statistiek|infographic|tabel)/i.test(trimmed)) {
       lastHeadingOrCaption = trimmed.replace(/^\[|\]$/g, '').trim();
       i++;
@@ -187,7 +194,9 @@ export function extractLockedTablesFromMarkdown(
 
     const subMatch = trimmed.match(/^#{3,6}\s+(.+)$/);
     if (subMatch) {
-      lastHeadingOrCaption = subMatch[1].replace(/^\*\*|\*\*$/g, '').trim();
+      const cleanSub = subMatch[1].replace(/^\*\*|\*\*$/g, '').trim();
+      lastHeadingOrCaption = cleanSub;
+      activeSubheading = cleanSub;
       proseLines.push(line);
       i++;
       continue;
@@ -243,10 +252,11 @@ export function extractLockedTablesFromMarkdown(
       }
 
       if (!isStubOrNoisePipeTable(headers, rows)) {
+        const candidatePreCaption = lastHeadingOrCaption || activeSubheading;
         const preliminaryCaption =
           postCaption ||
-          (lastHeadingOrCaption && !isCaptionJustHeaderList(lastHeadingOrCaption, headers)
-            ? lastHeadingOrCaption
+          (candidatePreCaption && !isCaptionJustHeaderList(candidatePreCaption, headers)
+            ? candidatePreCaption
             : '');
         const repairedTable = repairBannerHeaderTable({
           caption: preliminaryCaption,
@@ -267,6 +277,7 @@ export function extractLockedTablesFromMarkdown(
         });
       }
       lastHeadingOrCaption = '';
+      activeSubheading = '';
       continue;
     }
 
@@ -323,7 +334,7 @@ const SUBCARD_HEADING_HINT_REGEX =
   /^(?:concept|infokaart|kaart|visualisatie|figuur|stap|onderdeel|deel)\s+(?:\d+|[IVX]+)\b/i;
 
 const CHAPTER_HEADING_LINE_REGEX =
-  /^(?:#{1,3}\s+|\*\*)?(Hoofdstuk\s+\d+)\s*[:\-–]\s*(.+?)(?:\*\*)?$/i;
+  /^(?:#{1,3}\s+)?(?:\*\*)?(Hoofdstuk\s+\d+)\s*[:\-–]\s*(.+?)(?:\*\*)?$/i;
 
 const DEEL_HEADING_LINE_REGEX =
   /^(?:#{1,2}\s+)?(?:\*\*)?(Deel\s+\d+)\s*[:\-–]\s*(.+?)(?:\*\*)?$/i;
@@ -396,6 +407,7 @@ export function extractDocumentSkeleton(
     lines: string[];
     isDeelContainer?: boolean;
     deelLabel?: string;
+    fromH2?: boolean;
   }
 
   const preambleLines: string[] = [];
@@ -462,6 +474,7 @@ export function extractDocumentSkeleton(
           number: chapNum,
           title: chapTitle,
           lines: [],
+          fromH2: true,
         };
         continue;
       }
@@ -488,6 +501,7 @@ export function extractDocumentSkeleton(
           lines: [],
           isDeelContainer: true,
           deelLabel,
+          fromH2: true,
         };
         continue;
       }
@@ -527,6 +541,7 @@ export function extractDocumentSkeleton(
               number: rawNum,
               title: rawTitle,
               lines: inheritedBanner ? [`**${inheritedBanner}**`, ''] : [],
+              fromH2: true,
             };
             continue;
           }
@@ -574,8 +589,14 @@ export function extractDocumentSkeleton(
         ? trimmed.replace(/^\*\*|\*\*$/g, '').trim()
         : null;
 
+    const hasExplicitH2Sections =
+      treatHoofdstukAsSection ||
+      treatDeelAsStructure ||
+      slots.some((s) => s.kind === 'section' && s.fromH2) ||
+      Boolean(activeSlot && activeSlot.kind === 'section' && activeSlot.fromH2);
+
     const bareColonNumberedHeading: RegExpMatchArray | null =
-      !h2 && !line.includes('|') && activeSlot?.kind !== 'conclusion'
+      !h2 && !hasExplicitH2Sections && !line.includes('|') && activeSlot?.kind !== 'conclusion'
         ? trimmed.match(/^(?:\*\*)?(\d{1,2})\s*:\s+([A-ZÀ-ÖØ-Þ][^\n]{3,160}?)(?:\*\*)?$/)
         : null;
 
@@ -588,6 +609,7 @@ export function extractDocumentSkeleton(
 
     const rawBareDotMatch: RegExpMatchArray | null =
       !h2 &&
+      !hasExplicitH2Sections &&
       !line.includes('|') &&
       activeSlot?.kind !== 'conclusion' &&
       !trimmed.endsWith('.') &&
@@ -629,7 +651,7 @@ export function extractDocumentSkeleton(
     }
 
     const bareDecimalHeading: RegExpMatchArray | null =
-      !h2 && !line.includes('|') && !trimmed.endsWith('.')
+      !h2 && !hasExplicitH2Sections && !line.includes('|') && !trimmed.endsWith('.')
         ? trimmed.match(/^(\d+\.\d+\s+[A-ZÀ-ÖØ-Þ][^\n]{3,110})$/)
         : null;
 
@@ -708,6 +730,7 @@ export function extractDocumentSkeleton(
           number: rawNum,
           title: rawTitle,
           lines: [],
+          fromH2: Boolean(h2),
         };
         continue;
       }
@@ -747,6 +770,7 @@ export function extractDocumentSkeleton(
         number: assignedNum,
         title: candidateHeading,
         lines: [],
+        fromH2: Boolean(h2),
       };
       continue;
     }

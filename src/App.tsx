@@ -557,8 +557,27 @@ export default function App() {
   ) => {
     const sanitizedRaw = cleanDeepResearchArtifacts(sourceMarkdown);
     const skeleton = extractDocumentSkeleton(sanitizedRaw);
-    const localReport = parseMarkdownLocally(sourceMarkdown, manifestoText, fallbackCover);
-    const normalized = normalizeReportData(localReport, fallbackCover, {
+    const hasExplicitSourceTitle =
+      Boolean(skeleton.cover.title.trim()) &&
+      skeleton.cover.title !== 'Onderzoeksrapport';
+    const effectiveCover: ReportData['cover'] = hasExplicitSourceTitle
+      ? {
+          ...fallbackCover,
+          title: skeleton.cover.title,
+          chapterLabel:
+            skeleton.cover.chapterLabel &&
+            skeleton.cover.chapterLabel !== 'Onderzoeksdossier'
+              ? skeleton.cover.chapterLabel
+              : fallbackCover.chapterLabel,
+          subtitle:
+            skeleton.cover.subtitle &&
+            skeleton.cover.subtitle !== 'Onafhankelijk Steenwijkerland'
+              ? skeleton.cover.subtitle
+              : fallbackCover.subtitle,
+        }
+      : fallbackCover;
+    const localReport = parseMarkdownLocally(sourceMarkdown, manifestoText, effectiveCover);
+    const normalized = normalizeReportData(localReport, effectiveCover, {
       hasPartyManifesto: Boolean(manifestoText.trim()),
     });
     const grounding = auditAndEnforceSourceGrounding(sanitizedRaw, normalized, skeleton, {
@@ -838,7 +857,12 @@ export default function App() {
           setErrorMessage(`Het bestand '${file.name}' is leeg.`);
           return;
         }
-        const fallbackCover = stripUntouchedDemoCover(report.cover, textContent);
+        const freshImportCover: ReportData['cover'] = {
+          ...stripUntouchedDemoCover(report.cover, textContent),
+          title: '',
+          chapterLabel: '',
+          subtitle: '',
+        };
         const effectiveManifesto =
           partyManifesto.trim() === DEMO_PARTY_MANIFESTO.trim() ? '' : partyManifesto;
         resetDemoDefaultsOnCustomInput();
@@ -846,7 +870,7 @@ export default function App() {
         const finalLocal = buildLocalReportFromMarkdown(
           textContent,
           effectiveManifesto,
-          fallbackCover,
+          freshImportCover,
         );
         setStatusMessage(
           `Bestand '${file.name}' direct lokaal in de browser omgezet (€ 0,00 API-kosten): ${finalLocal.items.length} hoofdstukken en ${finalLocal.bibliography.length} bronnen.`,
@@ -999,7 +1023,13 @@ export default function App() {
     setPartyManifesto('');
     setReport((prev) => ({
       ...prev,
-      cover: stripUntouchedDemoCover(prev.cover, ''),
+      cover: {
+        ...prev.cover,
+        title: '',
+        chapterLabel: '',
+        subtitle: '',
+        dossierCode: '',
+      },
     }));
     setAuditMeta(null);
     setErrorMessage(null);

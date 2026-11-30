@@ -127,6 +127,7 @@ function parseSectionBody(
 
   let i = 0;
   let lastHeadingOrCaption = '';
+  let activeSubheading = '';
   let inCodeFence = false;
   let fenceBuffer: string[] = [];
   let inOnderbouwingLabel = false;
@@ -222,6 +223,7 @@ function parseSectionBody(
         continue;
       }
       lastHeadingOrCaption = cleanSub;
+      activeSubheading = cleanSub;
       proseEntries.push({ kind: 'blank' });
       proseEntries.push({ kind: 'text', text: `**${cleanSub}**` });
       proseEntries.push({ kind: 'blank' });
@@ -336,7 +338,7 @@ function parseSectionBody(
 
       if (rows.length > 0 && !(headers.length > 0 && headers.every((h) => !h.trim() || /^(?:kolom|column)(?:\s*\d+)?$/i.test(h.trim())))) {
         const repairedTable = repairBannerHeaderTable({
-          caption: postCaption || lastHeadingOrCaption || `${fallbackTitle} — kerncijfers`,
+          caption: postCaption || lastHeadingOrCaption || activeSubheading || `${fallbackTitle} — kerncijfers`,
           headers,
           rows,
         });
@@ -354,6 +356,7 @@ function parseSectionBody(
         proseEntries.push({ kind: 'blank' });
       }
       lastHeadingOrCaption = '';
+      activeSubheading = '';
       continue;
     }
 

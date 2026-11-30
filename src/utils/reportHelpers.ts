@@ -732,7 +732,7 @@ export function normalizeReportData(
           const escapedNum = number.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
           const rawTitle = (asString(obj.title).trim() || `Standpunt ${number}`)
             .replace(/^\*\*|\*\*$/g, '')
-            .replace(new RegExp(`^${escapedNum}\\\\?[.:)]?\\s+`), '')
+            .replace(new RegExp(`^(?:Hoofdstuk\\s+)?${escapedNum}\\\\?[.:–\\-)]?\\s+`, 'i'), '')
             .trim();
           const title = normalizeTypography(rawTitle);
           const rawContext = asString(obj.consensusContext).replace(/\*\*/g, '').trim();
@@ -1021,7 +1021,20 @@ export function hasConclusionContent(report: ReportData): boolean {
 }
 
 export function hasLongUnbrokenToken(text: string): boolean {
-  return /https?:\/\/\S+|[^\s]{16,}|[A-Za-z0-9]+_[A-Za-z0-9_]+/i.test(text);
+  if (/https?:\/\/\S+|[A-Za-z0-9]+_[A-Za-z0-9_]+/i.test(text)) {
+    return true;
+  }
+  const tokens = text.split(/\s+/);
+  for (const tok of tokens) {
+    if (tok.length >= 16 && /[/:=+?&@]/.test(tok)) {
+      return true;
+    }
+    const subparts = tok.split(/[-–—]/);
+    if (subparts.some((part) => part.length >= 28)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function buildTableOfContents(

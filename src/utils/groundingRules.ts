@@ -366,8 +366,13 @@ export function deduplicateBibliographyEntries(entries: string[]): string[] {
   const deduped: string[] = [];
 
   for (const entry of entries) {
-    const cleaned = stripLeadingBibliographyPrefix(entry).replace(/\s{2,}/g, ' ').trim();
-    if (!cleaned) continue;
+    const rawCleaned = stripLeadingBibliographyPrefix(entry).replace(/\s{2,}/g, ' ').trim();
+    if (!rawCleaned) continue;
+    const cleaned = /^(?:unknown_url\b.*|https?:\/\/docs\.google\.com\/unknown_url\/?)$/i.test(
+      rawCleaned,
+    )
+      ? 'Interne dossierverwijzing (bron-URL niet meegeëxporteerd vanuit Google Docs)'
+      : rawCleaned;
 
     const canonicalKey = cleaned
       .toLowerCase()

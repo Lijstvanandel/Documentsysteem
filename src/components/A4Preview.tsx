@@ -559,7 +559,13 @@ export function A4Preview({ report, zoom, onPaginationMeasured }: A4PreviewProps
                   {report.cover.chapterLabel || 'Dossier'}
                 </div>
 
-                <h1 className="chapter-header-title text-[36px] leading-[1.12] font-extrabold tracking-tight text-[#143627] text-balance max-w-[92%]">
+                <h1
+                  className={`chapter-header-title ${
+                    report.cover.title.length > 75
+                      ? 'text-[28px] leading-[1.16]'
+                      : 'text-[36px] leading-[1.12]'
+                  } font-extrabold tracking-tight text-[#143627] text-balance max-w-[94%]`}
+                >
                   {report.cover.title}
                 </h1>
 
@@ -936,7 +942,8 @@ function StandpuntContent({ item }: { item: ReportData['items'][number] }) {
       : 0;
 
   const hasMarginNotes = item.marginNotes.length > 0;
-  const proseMeasureClass = hasMarginNotes ? '' : 'max-w-[135mm]';
+  const isFullWidthReferenceSection = /\bbronnenoverzicht\b/i.test(item.title);
+  const proseMeasureClass = hasMarginNotes || isFullWidthReferenceSection ? '' : 'max-w-[135mm]';
   const inlineRenderedTableIndices = new Set<number>();
   for (const para of item.proseParagraphs) {
     const m = para.trim().match(/^\[\[OS_TABLE_(\d+)\]\]$/);
