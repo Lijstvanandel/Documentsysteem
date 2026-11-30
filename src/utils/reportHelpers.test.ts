@@ -7,6 +7,7 @@ import {
   generateStandaloneWebHtml,
   getConsensusDisplay,
   getMeterBadgeHeader,
+  groupItemsIntoSheets,
   isNumericCell,
   normalizeConsensusPercentage,
   normalizeReportData,
@@ -198,4 +199,110 @@ test('generateStandaloneWebHtml omits consensus meter when disabled or null and 
   assert.ok(html.includes('<strong>feiten</strong>'));
   assert.ok(html.includes('Onafhankelijk Steenwijkerland'));
 });
+
+test('normalizeReportData strips UI-filter tables, merges continuation tables, rejects (z.d.)/self-citations, blocks factor meters, and protects empty manifesto & custom cover', () => {
+  const report = normalizeReportData(
+    {
+      cover: { title: 'Intercitystatus Steenwijk' },
+      items: [
+        {
+          number: '1.3',
+          title: 'Data:Juridisch kader en weegfactor',
+          partyManifestoQuote: 'Verzonnen partijcitaat terwijl tekstvak 2 leeg is.',
+          consensusPercentage: 2,
+          showConsensusMeter: true,
+          consensusContext: 'Weegfactor voor wachttijd op het perron (factor 1,75 tot 2,0).',
+          proseParagraphs: ['Wachttijd weegt factor 2.'],
+          tables: [
+            {
+              caption: 'Dashboard filter',
+              headers: ['Alle stations', 'Legenda'],
+              rows: [
+                ['Steenwijk', ''],
+                ['Meppel', ''],
+              ],
+            },
+            {
+              caption: 'Overzicht maatregelen',
+              headers: ['Nr', 'Maatregel'],
+              rows: [['1', 'Verordening']],
+            },
+            {
+              caption: 'Overzicht maatregelen (pagina 2)',
+              headers: ['Nr', 'Maatregel'],
+              rows: [
+                ['1', 'Verordening'],
+                ['2', 'Zienswijze'],
+              ],
+            },
+          ],
+          evidenceQuotes: [
+            {
+              quote: 'Dit is een gewone zin uit het onderzoeksrapport die nooit geciteerd mag worden.',
+              apaCitation: 'Sammy van Andel, Onafhankelijksteenwijkerland.nl (z.d.).',
+            },
+            {
+              quote: 'De reiziger kiest bij een directe intercityverbinding aantoonbaar vaker voor het spoor.',
+              apaCitation: 'KiM Kennisinstituut voor Mobiliteitsbeleid. (2024). Spooranalyse.',
+            },
+          ],
+        },
+        {
+          number: 'c.',
+          title: 'Reistijdverkorting Zwolle',
+          consensusPercentage: 9.2,
+          showConsensusMeter: true,
+          consensusContext: '9,2% reistijdverkorting op het traject Steenwijk-Zwolle.',
+          proseParagraphs: ['Reistijd daalt met 9,2%.'],
+        },
+      ],
+    },
+    { title: '', chapterLabel: '', dossierCode: '' },
+    { hasPartyManifesto: false },
+  );
+
+  // Neutral custom cover fallback instead of demo Hoofdstuk 10 / OS-2026-H10
+  assert.equal(report.cover.chapterLabel, 'Onderzoeksdossier');
+  assert.equal(report.cover.dossierCode, 'OS-2026');
+
+  // Empty manifesto input -> strictly blank
+  assert.equal(report.items[0].partyManifestoQuote, '');
+  assert.equal(report.items[0].title, 'Data: Juridisch kader en weegfactor');
+
+  // Factor 2 rejected from consensus meter
+  assert.equal(report.items[0].showConsensusMeter, false);
+  assert.equal(report.items[0].consensusPercentage, null);
+
+  // UI filter table dropped, continuation table merged into 1 clean table with 2 unique rows
+  assert.equal(report.items[0].tables.length, 1);
+  assert.equal(report.items[0].tables[0].rows.length, 2);
+
+  // Self-citation / (z.d.) rejected, valid external 2024 citation kept
+  assert.equal(report.items[0].evidenceQuotes.length, 1);
+  assert.ok(report.items[0].evidenceQuotes[0].apaCitation.includes('2024'));
+
+  // Decimal 9.2 preserved and formatted in Dutch, labeled Kernpercentage (not Peiling / Aandeel)
+  assert.equal(report.items[1].consensusPercentage, 9.2);
+  const meter = getMeterBadgeHeader(report.items[1].consensusPercentage, report.items[1].consensusContext);
+  assert.equal(meter.percentageText, '9,2%');
+  assert.equal(meter.badge, 'Kernpercentage');
+});
+
+test('groupItemsIntoSheets bundles stub parent section with its first child section to avoid near-blank pages', () => {
+  const report = normalizeReportData({
+    items: [
+      { number: '1', title: 'Uitgebreid punt', proseParagraphs: ['A'.repeat(300)] },
+      { number: '2', title: 'Hoofdstukkop zonder eigen data', proseParagraphs: ['Korte inleidende zin.'] },
+      { number: '2.1', title: 'Eerste subpunt', proseParagraphs: ['B'.repeat(300)] },
+    ],
+  });
+
+  const grouped = groupItemsIntoSheets(report.items, true);
+  assert.equal(grouped.sheets.length, 2);
+  assert.deepEqual(grouped.itemToSheetOffset, [0, 1, 1]);
+  assert.equal(grouped.sheets[1].items.length, 2);
+  assert.equal(grouped.sheets[1].items[0].item.number, '2');
+  assert.equal(grouped.sheets[1].items[1].item.number, '2.1');
+});
+
 

@@ -10,7 +10,7 @@ import type {
   ReportTable,
   TocEntry,
 } from '../types/report';
-import { parseInlineFormattingSegments } from './editorialPipeline';
+import { normalizeTypography, parseInlineFormattingSegments } from './editorialPipeline';
 
 export const DEFAULT_METADATA: ReportMetadata = {
   title: 'Consensusanalyse 2022–2026',
@@ -105,44 +105,146 @@ function normalizeMarginNotes(value: unknown): MarginNote[] {
     .slice(0, 2);
 }
 
+function isUiNoiseTable(caption: string, headers: string[], rows: string[][]): boolean {
+  if (rows.length === 0) return true;
+  const totalCells = rows.reduce((sum, row) => sum + row.length, 0);
+  if (totalCells === 0) return true;
+  const nonEmptyCells = rows.reduce(
+    (sum, row) => sum + row.filter((c) => c.trim().length > 0).length,
+    0,
+  );
+  const emptyRatio = 1 - nonEmptyCells / totalCells;
+
+  const combinedHeaderText = `${caption} ${headers.join(' ')}`.toLowerCase();
+  const looksLikeUiChrome =
+    /\b(?:legenda|alle\s+stations|filter(?:s|en|optie)?|actoren\s+en\s+harde\s+deadline|navigatie)\b/i.test(
+      combinedHeaderText,
+    );
+
+  // Drop UI filter/legend blocks where data cells are mostly blank or single-column chips
+  if (looksLikeUiChrome && (emptyRatio >= 0.35 || headers.length <= 2)) {
+    return true;
+  }
+  if (emptyRatio >= 0.7 && rows.length <= 6) {
+    return true;
+  }
+  return false;
+}
+
+function tableSignature(headers: string[]): string {
+  return headers
+    .map((h) => h.trim().toLowerCase().replace(/\s+/g, ' '))
+    .filter(Boolean)
+    .join('|');
+}
+
+function rowSignature(row: string[]): string {
+  return row.map((c) => c.trim().toLowerCase().replace(/\s+/g, ' ')).join('|');
+}
+
 function normalizeTables(value: unknown): ReportTable[] {
   if (!Array.isArray(value)) return [];
-  return value
+  const cleanedTables = value
     .map((table): ReportTable | null => {
       if (!table || typeof table !== 'object') return null;
       const obj = table as Record<string, unknown>;
       const headers = Array.isArray(obj.headers)
-        ? obj.headers.map((h) => (typeof h === 'string' ? h : String(h ?? '')))
+        ? obj.headers.map((h) => (typeof h === 'string' ? h.trim() : String(h ?? '').trim()))
         : [];
       const rows = Array.isArray(obj.rows)
         ? obj.rows
             .filter((r): r is unknown[] => Array.isArray(r))
-            .map((row) => row.map((cell) => (typeof cell === 'string' ? cell : String(cell ?? ''))))
+            .map((row) =>
+              row.map((cell) => (typeof cell === 'string' ? cell.trim() : String(cell ?? '').trim())),
+            )
+            .filter((row) => row.some((cell) => cell.length > 0))
         : [];
-      const caption = asString(obj.caption);
+      const caption = asString(obj.caption).trim();
       const unitAndSource = asString(obj.unitAndSource).trim() || undefined;
       if (headers.length === 0 && rows.length === 0) return null;
+      if (isUiNoiseTable(caption, headers, rows)) return null;
       return { caption, headers, rows, unitAndSource };
     })
     .filter((entry): entry is ReportTable => entry !== null);
+
+  // Deduplicate exact-row duplicates and merge continuation tables sharing identical headers
+  const merged: ReportTable[] = [];
+  for (const tbl of cleanedTables) {
+    const hdrSig = tableSignature(tbl.headers);
+    const tblRowsSig = tbl.rows.map(rowSignature).join('\n');
+
+    const exactRowDuplicate = merged.some(
+      (existing) => existing.rows.map(rowSignature).join('\n') === tblRowsSig,
+    );
+    if (exactRowDuplicate) {
+      continue;
+    }
+
+    const headerMatch = hdrSig
+      ? merged.find((existing) => tableSignature(existing.headers) === hdrSig)
+      : undefined;
+
+    if (headerMatch) {
+      const existingRowSet = new Set(headerMatch.rows.map(rowSignature));
+      for (const row of tbl.rows) {
+        const rSig = rowSignature(row);
+        if (!existingRowSet.has(rSig)) {
+          existingRowSet.add(rSig);
+          headerMatch.rows.push(row);
+        }
+      }
+      if (!headerMatch.unitAndSource && tbl.unitAndSource) {
+        headerMatch.unitAndSource = tbl.unitAndSource;
+      }
+      continue;
+    }
+
+    merged.push(tbl);
+  }
+
+  return merged;
 }
 
 function normalizeEvidenceQuotes(value: unknown): EvidenceQuote[] {
   if (!Array.isArray(value)) return [];
+  const seenQuotes = new Set<string>();
   return value
-    .map((q) => {
+    .map((q): EvidenceQuote | null => {
       if (!q || typeof q !== 'object') return null;
       const obj = q as Record<string, unknown>;
       const quote = asString(obj.quote).trim();
       const apaCitation = asString(obj.apaCitation).trim();
       if (!quote && !apaCitation) return null;
+
       const quoteWords = quote.split(/\s+/).filter(Boolean).length;
+      const hasValidYear = /\b(?:18|19|20)\d{2}\b/.test(apaCitation);
       const isSyntheticUndated =
-        /\bz\.d\.?\b/i.test(apaCitation) ||
-        /\b(?:onbekende?\s+bron|auteur\s+onbekend|diverse\s+bronnen)\b/i.test(apaCitation);
-      if (quote && quoteWords < 5 && isSyntheticUndated) {
+        /\bz\.?\s*d\.?\b/i.test(apaCitation) ||
+        /\b(?:onbekende?\s+bron|auteur\s+onbekend|diverse\s+bronnen|deep\s+research)\b/i.test(
+          apaCitation,
+        );
+      const isSelfCitation =
+        /\bsammy\s+van\s+andel\b|\bonafhankelijksteenwijkerland\.nl\b/i.test(apaCitation) ||
+        (/\bonafhankelijk\s+steenwijkerland\b/i.test(apaCitation) && !hasValidYear);
+
+      if (isSyntheticUndated || isSelfCitation) {
         return null;
       }
+      if (quote && quoteWords < 6 && !hasValidYear) {
+        return null;
+      }
+      if (quote && quoteWords < 4) {
+        return null;
+      }
+
+      const normKey = quote.toLowerCase().replace(/\s+/g, ' ');
+      if (normKey && seenQuotes.has(normKey)) {
+        return null;
+      }
+      if (normKey) {
+        seenQuotes.add(normKey);
+      }
+
       return { quote, apaCitation };
     })
     .filter((entry): entry is EvidenceQuote => entry !== null);
@@ -165,10 +267,12 @@ export function normalizeConsensusPercentage(value: unknown): number | null {
     if (!trimmed || /onbekend/i.test(trimmed)) return null;
     const parsed = Number(trimmed.replace('%', '').replace(',', '.'));
     if (!Number.isFinite(parsed)) return null;
-    return Math.min(100, Math.max(0, Math.round(parsed)));
+    const clamped = Math.min(100, Math.max(0, parsed));
+    return Math.round(clamped * 10) / 10;
   }
   if (typeof value === 'number' && Number.isFinite(value)) {
-    return Math.min(100, Math.max(0, Math.round(value)));
+    const clamped = Math.min(100, Math.max(0, value));
+    return Math.round(clamped * 10) / 10;
   }
   return null;
 }
@@ -179,9 +283,36 @@ export function isNumericCell(cell: string): boolean {
   return /^[€+\-▲▼]?\s*\d[\d.,/\s%-]*(?:zetels?|%|miljoen|mln)?$/i.test(trimmed);
 }
 
+export interface NormalizeReportOptions {
+  hasPartyManifesto?: boolean;
+}
+
+function isMultiplierNotRatioContext(context: string): boolean {
+  const trimmed = context.trim();
+  if (!trimmed) return false;
+  if (/\b(?:weeg)?factor\b|\bkeer\s+zo\b|\bx\s+zwaarder\b|\bvermenigvuldig/i.test(trimmed)) {
+    return !trimmed.includes('%') && !/\bvan\s+de\s+\d+/i.test(trimmed);
+  }
+  return false;
+}
+
+export function isStubParentSection(item: ReportItem): boolean {
+  const totalProseChars = item.proseParagraphs.join(' ').trim().length;
+  return (
+    totalProseChars < 240 &&
+    item.tables.length === 0 &&
+    item.analysisBullets.length === 0 &&
+    item.evidenceQuotes.length === 0 &&
+    !item.partyManifestoQuote.trim() &&
+    !(item.showConsensusMeter && item.consensusPercentage !== null) &&
+    !item.concreteAction
+  );
+}
+
 export function normalizeReportData(
   raw: unknown,
   fallbackMetadata: Partial<ReportMetadata> = {},
+  options: NormalizeReportOptions = {},
 ): ReportData {
   const source = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const rawCover =
@@ -197,6 +328,9 @@ export function normalizeReportData(
       ? (source.conclusion as Record<string, unknown>)
       : {};
 
+  const hasCustomCoverContext =
+    'chapterLabel' in fallbackMetadata || 'dossierCode' in fallbackMetadata;
+
   const cover: ReportMetadata = {
     title:
       fallbackMetadata.title?.trim() ||
@@ -205,11 +339,11 @@ export function normalizeReportData(
     chapterLabel:
       fallbackMetadata.chapterLabel?.trim() ||
       asString(rawCover.chapterLabel).trim() ||
-      DEFAULT_METADATA.chapterLabel,
+      (hasCustomCoverContext ? 'Onderzoeksdossier' : DEFAULT_METADATA.chapterLabel),
     subtitle:
       fallbackMetadata.subtitle?.trim() ||
       asString(rawCover.subtitle).trim() ||
-      DEFAULT_METADATA.subtitle,
+      (hasCustomCoverContext ? 'Onafhankelijk Steenwijkerland' : DEFAULT_METADATA.subtitle),
     author:
       fallbackMetadata.author?.trim() ||
       asString(rawCover.author).trim() ||
@@ -225,21 +359,26 @@ export function normalizeReportData(
     dossierCode:
       fallbackMetadata.dossierCode?.trim() ||
       asString(rawCover.dossierCode).trim() ||
-      DEFAULT_METADATA.dossierCode,
+      (hasCustomCoverContext ? 'OS-2026' : DEFAULT_METADATA.dossierCode),
     colofon:
       fallbackMetadata.colofon?.trim() ||
       asString(rawCover.colofon).trim() ||
       DEFAULT_METADATA.colofon,
   };
 
-  const items: ReportItem[] = Array.isArray(source.items)
+  const rawItems: ReportItem[] = Array.isArray(source.items)
     ? source.items
         .map((item, idx): ReportItem | null => {
           if (!item || typeof item !== 'object') return null;
           const obj = item as Record<string, unknown>;
           const number = asString(obj.number).trim() || String(idx + 1);
-          const title = asString(obj.title).trim() || `Standpunt ${number}`;
-          const consensusPercentage = normalizeConsensusPercentage(obj.consensusPercentage);
+          const rawTitle = asString(obj.title).trim() || `Standpunt ${number}`;
+          const title = normalizeTypography(rawTitle);
+          const consensusContext = asString(obj.consensusContext);
+          let consensusPercentage = normalizeConsensusPercentage(obj.consensusPercentage);
+          if (consensusPercentage !== null && isMultiplierNotRatioContext(consensusContext)) {
+            consensusPercentage = null;
+          }
           const tables = normalizeTables(obj.tables);
           const concreteAction = normalizeConcreteAction(obj.concreteAction);
 
@@ -255,14 +394,17 @@ export function normalizeReportData(
               ? obj.showConsensusMeter
               : consensusPercentage !== null;
 
+          const partyManifestoQuote =
+            options.hasPartyManifesto === false ? '' : asString(obj.partyManifestoQuote);
+
           return {
             number,
             title,
             archetype: normalizeArchetype(obj.archetype, defaultArchetype),
-            partyManifestoQuote: asString(obj.partyManifestoQuote),
+            partyManifestoQuote,
             showConsensusMeter: consensusPercentage !== null && explicitShow,
             consensusPercentage,
-            consensusContext: asString(obj.consensusContext),
+            consensusContext,
             proseParagraphs: asStringArray(obj.proseParagraphs),
             analysisBullets: normalizeBullets(obj.analysisBullets),
             marginNotes: normalizeMarginNotes(obj.marginNotes),
@@ -273,6 +415,28 @@ export function normalizeReportData(
         })
         .filter((entry): entry is ReportItem => entry !== null)
     : [];
+
+  // Deduplicate accidental consecutive duplicate sections sharing identical number + title
+  const items: ReportItem[] = [];
+  for (const item of rawItems) {
+    const prev = items[items.length - 1];
+    if (
+      prev &&
+      prev.number.toLowerCase() === item.number.toLowerCase() &&
+      prev.title.toLowerCase() === item.title.toLowerCase()
+    ) {
+      prev.proseParagraphs = Array.from(
+        new Set([...prev.proseParagraphs, ...item.proseParagraphs]),
+      );
+      prev.tables = normalizeTables([...prev.tables, ...item.tables]);
+      prev.evidenceQuotes = normalizeEvidenceQuotes([
+        ...prev.evidenceQuotes,
+        ...item.evidenceQuotes,
+      ]);
+      continue;
+    }
+    items.push(item);
+  }
 
   return {
     cover,
@@ -298,6 +462,13 @@ export interface ConsensusDisplay {
   tone: 'high' | 'medium' | 'low' | 'unknown';
 }
 
+function formatPercentageNl(value: number): string {
+  const clamped = Math.min(100, Math.max(0, Math.round(value * 10) / 10));
+  return Number.isInteger(clamped)
+    ? `${clamped}%`
+    : `${clamped.toFixed(1).replace('.', ',')}%`;
+}
+
 export function getConsensusDisplay(percentage: number | null): ConsensusDisplay {
   if (percentage === null || !Number.isFinite(percentage)) {
     return {
@@ -306,24 +477,25 @@ export function getConsensusDisplay(percentage: number | null): ConsensusDisplay
       tone: 'unknown',
     };
   }
-  const clamped = Math.min(100, Math.max(0, Math.round(percentage)));
+  const clamped = Math.min(100, Math.max(0, Math.round(percentage * 10) / 10));
+  const percentageText = formatPercentageNl(clamped);
   if (clamped >= 70) {
     return {
       label: 'Brede raadsconsensus',
-      percentageText: `${clamped}%`,
+      percentageText,
       tone: 'high',
     };
   }
   if (clamped >= 40) {
     return {
       label: 'Verdeelde consensus',
-      percentageText: `${clamped}%`,
+      percentageText,
       tone: 'medium',
     };
   }
   return {
     label: 'Geringe consensus',
-    percentageText: `${clamped}%`,
+    percentageText,
     tone: 'low',
   };
 }
@@ -337,6 +509,8 @@ export interface MeterBadgeHeader {
 
 const COUNCIL_RATIO_REGEX =
   /\b(?:raad|raadszetel|raadszetels|zetel|zetels|motie|moties|amendement|fractie|fracties|stemmen|raadsmeerderheid|gemeenteraad)\b/i;
+const POLL_SHARE_REGEX =
+  /\b(?:peiling|ondervraag|respondenten|steun|draagvlak|stemmers|kiezers|aandeel|procent\s+van\s+de)\b/i;
 
 export function getMeterBadgeHeader(
   percentage: number | null,
@@ -351,9 +525,15 @@ export function getMeterBadgeHeader(
       tone: consensus.tone,
     };
   }
+  const badge =
+    percentage === null
+      ? 'Geen verhouding'
+      : !context.trim() || POLL_SHARE_REGEX.test(context)
+        ? 'Peiling / Aandeel'
+        : 'Kernpercentage';
   return {
     title: 'Datagebonden kerncijfer',
-    badge: percentage !== null ? 'Peiling / Aandeel' : 'Geen verhouding',
+    badge,
     percentageText: consensus.percentageText,
     tone: consensus.tone,
   };
@@ -388,6 +568,61 @@ export function computeSectionPageStarts(
     starts,
     totalPages: cursor - 1,
   };
+}
+
+export interface ItemSheetGroup {
+  items: Array<{ item: ReportItem; originalIdx: number }>;
+}
+
+/**
+ * Groups report items into A4 sheet buckets. When pagePerItem is enabled, stub parent
+ * sections (e.g. a bare "2. Theme" heading with only a short lead sentence and no tables/quotes)
+ * are bundled with the following sub-section so print output never emits near-blank 1-line pages.
+ */
+export function groupItemsIntoSheets(
+  items: ReportItem[],
+  pagePerItem: boolean,
+): { sheets: ItemSheetGroup[]; itemToSheetOffset: number[] } {
+  if (items.length === 0) {
+    return { sheets: [], itemToSheetOffset: [] };
+  }
+
+  if (!pagePerItem) {
+    return {
+      sheets: [{ items: items.map((item, originalIdx) => ({ item, originalIdx })) }],
+      itemToSheetOffset: items.map(() => 0),
+    };
+  }
+
+  const sheets: ItemSheetGroup[] = [];
+  const itemToSheetOffset = new Array<number>(items.length);
+  let pendingStubs: Array<{ item: ReportItem; originalIdx: number }> = [];
+
+  for (let i = 0; i < items.length; i++) {
+    const entry = { item: items[i], originalIdx: i };
+    if (isStubParentSection(items[i]) && i < items.length - 1) {
+      pendingStubs.push(entry);
+      continue;
+    }
+
+    const sheetIdx = sheets.length;
+    const grouped = [...pendingStubs, entry];
+    pendingStubs = [];
+    for (const member of grouped) {
+      itemToSheetOffset[member.originalIdx] = sheetIdx;
+    }
+    sheets.push({ items: grouped });
+  }
+
+  if (pendingStubs.length > 0) {
+    const sheetIdx = sheets.length;
+    for (const member of pendingStubs) {
+      itemToSheetOffset[member.originalIdx] = sheetIdx;
+    }
+    sheets.push({ items: pendingStubs });
+  }
+
+  return { sheets, itemToSheetOffset };
 }
 
 export function buildTableOfContents(report: ReportData): TocEntry[] {

@@ -112,3 +112,37 @@ test('pdf-lib splits the attached 45-page Intercitystatus PDF cleanly into 6 sub
   }
 });
 
+test('stitchExtractedPdfChunks seamlessly stitches split multi-page Markdown tables across chunk boundaries', () => {
+  const stitched = stitchExtractedPdfChunks([
+    {
+      startPage: 25,
+      endPage: 32,
+      markdown: [
+        '## 4. Strategische inzet: de zeven harde knoppen',
+        '',
+        '| Nr | Knop | Juridische basis |',
+        '| :--- | :--- | :--- |',
+        '| 1 | Verordening | Wp2000 |',
+        '| 4 | Boetegeld-terugsluis | Wp2000 (deel 1) |',
+      ].join('\n'),
+    },
+    {
+      startPage: 33,
+      endPage: 40,
+      markdown: [
+        '[Visuele statistiek/infographic uit pagina 33]',
+        '| Nr | Knop | Juridische basis |',
+        '| :--- | :--- | :--- |',
+        '| 5 | Bestuurlijk overleg | Concessiewet |',
+        '| 7 | Bovenregionale lobby | Rijksoverheid |',
+      ].join('\n'),
+    },
+  ]);
+
+  // Header should appear once and rows 1..7 remain inside one continuous table without blank lines
+  assert.equal(stitched.match(/\| Nr \| Knop \| Juridische basis \|/g)?.length, 1);
+  assert.ok(stitched.includes('| 4 | Boetegeld-terugsluis | Wp2000 (deel 1) |\n| 5 | Bestuurlijk overleg | Concessiewet |'));
+  assert.ok(!stitched.includes('[Visuele statistiek/infographic uit pagina 33]'));
+});
+
+

@@ -56,10 +56,43 @@ export function computePdfPageRanges(totalPages: number, pagesPerChunk = 8): Pdf
 const PDF_BIB_HEADING_REGEX =
   /^(?:#{1,4}\s*)?(?:\d+\.?\s*)?(?:geciteerd\s+werk|literatuurlijst|bronnen(?:lijst)?|bronvermelding|referenties)(?:\s*\([^)]*\))?:?\s*$/i;
 const PDF_TOP_HEADING_REGEX = /^#{1,3}\s+\S/;
+const PDF_VISUAL_ANNOTATION_REGEX = /^\[(?:visuele\s+statistiek|infographic|tabel)[^\]]*\]$/i;
+const PDF_TABLE_SEPARATOR_REGEX = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/;
+
+function normalizeHeaderLine(line: string): string {
+  return line
+    .trim()
+    .replace(/^\|/, '')
+    .replace(/\|$/, '')
+    .split('|')
+    .map((c) => c.trim().toLowerCase())
+    .join('|');
+}
+
+function getTrailingTableHeader(part: string): string | null {
+  const lines = part.split('\n');
+  let sawPipeAtBottom = false;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) {
+      if (sawPipeAtBottom) break;
+      continue;
+    }
+    if (!trimmed.startsWith('|')) {
+      break;
+    }
+    sawPipeAtBottom = true;
+    if (PDF_TABLE_SEPARATOR_REGEX.test(trimmed) && i > 0 && lines[i - 1].trim().startsWith('|')) {
+      return normalizeHeaderLine(lines[i - 1]);
+    }
+  }
+  return null;
+}
 
 /**
  * Stitches ordered Markdown fragments extracted from PDF page chunks into one coherent document,
- * deduplicating repeated cover H1 titles and repeated bibliography headings across chunk boundaries.
+ * deduplicating repeated cover H1 titles, merging continuation tables across page breaks,
+ * and merging repeated bibliography headings across chunk boundaries.
  */
 export function stitchExtractedPdfChunks(
   chunks: ReadonlyArray<{ startPage: number; endPage: number; markdown: string }>,
@@ -81,7 +114,45 @@ export function stitchExtractedPdfChunks(
     const keptLines: string[] = [];
     let skippedLeadingDuplicateTitle = false;
 
-    for (let i = 0; i < lines.length; i++) {
+    const prevPart = stitchedParts.length > 0 ? stitchedParts[stitchedParts.length - 1] : '';
+    const prevTrailingHeader = prevPart ? getTrailingTableHeader(prevPart) : null;
+
+    let startLine = 0;
+    if (prevTrailingHeader) {
+      // Skip optional leading whitespace / visual annotation / duplicate table header on continuation chunk
+      let cursor = 0;
+      while (cursor < lines.length && lines[cursor].trim() === '') {
+        cursor++;
+      }
+      if (cursor < lines.length && PDF_VISUAL_ANNOTATION_REGEX.test(lines[cursor].trim())) {
+        let lookahead = cursor + 1;
+        while (lookahead < lines.length && lines[lookahead].trim() === '') lookahead++;
+        if (lookahead < lines.length && lines[lookahead].trim().startsWith('|')) {
+          cursor = lookahead;
+        }
+      }
+      if (
+        cursor + 1 < lines.length &&
+        lines[cursor].trim().startsWith('|') &&
+        PDF_TABLE_SEPARATOR_REGEX.test(lines[cursor + 1].trim()) &&
+        normalizeHeaderLine(lines[cursor]) === prevTrailingHeader
+      ) {
+        startLine = cursor + 2;
+      } else if (
+        cursor < lines.length &&
+        lines[cursor].trim().startsWith('|') &&
+        !PDF_TABLE_SEPARATOR_REGEX.test(lines[cursor].trim()) &&
+        !(
+          cursor + 1 < lines.length &&
+          PDF_TABLE_SEPARATOR_REGEX.test(lines[cursor + 1].trim())
+        )
+      ) {
+        // Direct headerless continuation pipe rows -> attach right below previous table
+        startLine = cursor;
+      }
+    }
+
+    for (let i = startLine; i < lines.length; i++) {
       const line = lines[i];
       const trimmed = line.trim();
 
@@ -117,7 +188,17 @@ export function stitchExtractedPdfChunks(
     }
 
     const cleanedPart = keptLines.join('\n').trim();
-    if (cleanedPart) {
+    if (!cleanedPart) continue;
+
+    if (
+      stitchedParts.length > 0 &&
+      prevTrailingHeader &&
+      cleanedPart.startsWith('|') &&
+      !PDF_TABLE_SEPARATOR_REGEX.test(cleanedPart.split('\n')[1]?.trim() ?? '')
+    ) {
+      // Join continuation table rows directly without blank line so Markdown table stays intact
+      stitchedParts[stitchedParts.length - 1] = `${stitchedParts[stitchedParts.length - 1]}\n${cleanedPart}`;
+    } else {
       stitchedParts.push(cleanedPart);
     }
   }

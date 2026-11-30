@@ -5,9 +5,11 @@ import {
   extractBibliographyFromMarkdown,
   extractNumbersAndYears,
   findBlacklistMatches,
+  mergePass1Chunks,
   normalizeTypography,
   parseInlineFormattingSegments,
   runWithConcurrency,
+  splitMarkdownIntoChunks,
   stripBibliographyForLlmPass,
   verifyReportIntegrity,
   withTimeout,
@@ -139,4 +141,141 @@ test('withTimeout rejects stalled operations cleanly and passes fast ones', asyn
     /Time-out bereikt/,
   );
 });
+
+test('normalizeTypography repairs colon spacing and PDF word-join glitches without corrupting URLs', () => {
+  const fixed = normalizeTypography(
+    'Data:Juridisch en voldoetjuridisch om directte melden in deBlesse vanaf OQ4 2026 via https://example.org/openbaar:vervoer.',
+  );
+  assert.ok(fixed.includes('Data: Juridisch'));
+  assert.ok(fixed.includes('voldoet juridisch'));
+  assert.ok(fixed.includes('direct te'));
+  assert.ok(fixed.includes('De Blesse'));
+  assert.ok(fixed.includes('Q4 2026'));
+  assert.ok(fixed.includes('https://example.org/openbaar:vervoer'));
+});
+
+test('extractBibliographyFromMarkdown ignores leaked pipe tables, rescues them to body, and stitches wrapped URL fragments like eer_vervoer', () => {
+  const md = `# Dossier
+## 4. Knoppen
+Deel 1.
+
+## Geciteerd werk
+77. Stads- en streekvervoer in Drenthe. https://www.ovbureau.nl/stads-en-streekv
+
+eer_vervoer
+[Visuele statistiek/infographic uit pagina 1]
+| Nr | Knop | Basis |
+| :--- | :--- | :--- |
+| 5 | Bestuurlijk overleg | Concessiewet |
+78. Dienstregeling lijn 70. https://www.qbuzz.nl/lijn70
+106. eer_vervoer`;
+
+  const { bodyMarkdown, extractedBibliography } = stripBibliographyForLlmPass(md);
+  assert.equal(extractedBibliography.length, 2);
+  assert.ok(extractedBibliography[0].includes('https://www.ovbureau.nl/stads-en-streekveer_vervoer'));
+  assert.ok(extractedBibliography[1].includes('Dienstregeling lijn 70'));
+  assert.ok(bodyMarkdown.includes('| 5 | Bestuurlijk overleg | Concessiewet |'));
+});
+
+test('splitMarkdownIntoChunks carries active headings and mergePass1Chunks merges split section tables losslessly', () => {
+  const longText = 'Alinea met analyse over Steenwijkerland.\n\n'.repeat(120);
+  const md = [
+    '## 4. De zeven harde knoppen',
+    longText,
+    '| Nr | Knop |',
+    '| :--- | :--- |',
+    '| 1 | Verordening |',
+    '| 2 | Zienswijze |',
+  ].join('\n');
+
+  const chunks = splitMarkdownIntoChunks(md, 1500);
+  assert.ok(chunks.length >= 2);
+  assert.ok(chunks[1].startsWith('## 4. De zeven harde knoppen'));
+
+  const merged = mergePass1Chunks([
+    {
+      cover: {
+        title: 'Intercitystatus Steenwijk',
+        chapterLabel: 'Dossier',
+        subtitle: '',
+        author: 'Sammy van Andel',
+        locationDate: '',
+        website: 'Onafhankelijksteenwijkerland.nl',
+      },
+      introductionText: 'Inleiding.',
+      lockedFacts: [{ factId: 'F001', claimWithExactNumbers: '2.994 reizigers', apaKey: 'APA-1' }],
+      lockedQuotes: [],
+      sections: [
+        {
+          number: '4',
+          title: 'De zeven harde knoppen',
+          partyManifestoQuote: '',
+          exactRatioPercentage: null,
+          ratioContext: '',
+          factIds: ['F001'],
+          quoteIds: [],
+          rawText: 'Deel 1 tekst.',
+          tables: [
+            {
+              caption: 'Zeven harde knoppen',
+              headers: ['Nr', 'Knop'],
+              rows: [
+                ['1', 'Verordening'],
+                ['4', 'Boetegeld-terugsluis (deel 1)'],
+              ],
+            },
+          ],
+        },
+      ],
+      conclusionText: '',
+      bibliography: [],
+    },
+    {
+      cover: {
+        title: 'Intercitystatus Steenwijk',
+        chapterLabel: 'Dossier',
+        subtitle: '',
+        author: 'Sammy van Andel',
+        locationDate: '',
+        website: 'Onafhankelijksteenwijkerland.nl',
+      },
+      introductionText: '',
+      lockedFacts: [],
+      lockedQuotes: [],
+      sections: [
+        {
+          number: '4',
+          title: 'De zeven harde knoppen',
+          partyManifestoQuote: '',
+          exactRatioPercentage: null,
+          ratioContext: '',
+          factIds: ['F002'],
+          quoteIds: [],
+          rawText: 'Vervolgtekst knoppen 5-7.',
+          tables: [
+            {
+              caption: 'Zeven harde knoppen (vervolg)',
+              headers: ['Nr', 'Knop'],
+              rows: [
+                ['4', 'Boetegeld-terugsluis (deel 1)'],
+                ['5', 'Bestuurlijk overleg'],
+                ['7', 'Lobby'],
+              ],
+            },
+          ],
+        },
+      ],
+      conclusionText: 'Slotconclusie.',
+      bibliography: [],
+    },
+  ]);
+
+  assert.equal(merged.sections.length, 1);
+  assert.ok(merged.sections[0].rawText.includes('Deel 1 tekst.'));
+  assert.ok(merged.sections[0].rawText.includes('Vervolgtekst knoppen 5-7.'));
+  assert.equal(merged.sections[0].tables.length, 1);
+  assert.equal(merged.sections[0].tables[0].rows.length, 4);
+  assert.equal(merged.conclusionText, 'Slotconclusie.');
+});
+
 

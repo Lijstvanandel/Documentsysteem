@@ -6,12 +6,15 @@ import { GoogleGenAI, Type } from '@google/genai';
 import { PDFDocument } from 'pdf-lib';
 import {
   extractBibliographyFromMarkdown,
+  mergePass1Chunks,
   normalizeReportTypography,
   runWithConcurrency,
+  splitMarkdownIntoChunks,
   stripBibliographyForLlmPass,
   verifyReportIntegrity,
   withTimeout,
 } from './src/utils/editorialPipeline.ts';
+import { normalizeReportData } from './src/utils/reportHelpers.ts';
 import { parseGeminiJson } from './src/utils/jsonRepair.ts';
 import {
   computePdfPageRanges,
@@ -103,14 +106,15 @@ const PASS1_SYSTEM_INSTRUCTION = `Je bent een forensisch data-archivaris voor de
 OPDRACHT: Zet het aangeleverde ruwe Deep Research-rapport (en eventuele verkiezingsprogramma-standpunten) om naar een verliesvrije, compacte JSON-databoom als invoer voor de redactionele stap.
 
 HARDE BEPERKINGEN (ZERO-HALLUCINATION & COMPACTE JSON):
-1. Verwijder, verander, rond af of herformuleer GEEN enkel getal, bedrag, percentage, jaartal of meeteenheid.
-2. Bewaar UITSLUITEND echte letterlijke citaten van minimaal 6 woorden met een traceerbare spreker of bron uit de brontekst karakter-voor-karakter als apart citaat-object met QuoteID (Q001, Q002...). Extraheer NOOIT losse kernwoorden of korte frasen van 1 tot 5 woorden (zoals "mienskip" of "Den Haag") als citaat, en verzin NOOIT een "(z.d.)"-bronvermelding.
+1. Verwijder, verander, rond af of herformuleer GEEN enkel getal, bedrag, percentage, jaartal of meeteenheid (zoals 2.994 of 9,2%).
+2. Bewaar UITSLUITEND echte letterlijke citaten van minimaal 6 woorden met een traceerbare externe spreker of gedateerde bron (met jaartal) uit de brontekst karakter-voor-karakter als apart citaat-object met QuoteID (Q001, Q002...). Extraheer NOOIT gewone zinnen uit het rapport zelf als citaat met "(z.d.)" of met "Sammy van Andel" / "Onafhankelijksteenwijkerland.nl" als bron, en extraheer NOOIT losse kernwoorden van 1 tot 5 woorden.
 3. lockedFacts: noteer uitsluitend compacte atomaire feitenregels (max. 1 korte zin per feit) met exacte cijfers/jaartallen/bedragen en APA-sleutel (F001, F002...); herhaal GEEN volledige alinea's in lockedFacts.
-4. Zet alle ruwe Markdown-tabellen om naar gestructureerde header- en rij-arrays in tables[] met ALLE kolommen en ALLE rijen intact, zonder cellen samen te voegen of in te korten. Laat Markdown-tabelregels weg uit rawText zodat tabellen niet dubbel worden opgeslagen.
+4. Zet alle ruwe Markdown-tabellen om naar gestructureerde header- en rij-arrays in tables[] met ALLE kolommen en ALLE rijen intact, zonder cellen samen te voegen of in te korten. Sla lege website-filterbalken of legenda's (zoals "Alle stations" / "Legenda" zonder inhoudelijke datarijen) over, en voeg vervolgtabellen met identieke koppen samen tot één tabel. Laat Markdown-tabelregels weg uit rawText zodat tabellen niet dubbel worden opgeslagen.
 5. Voeg GEEN interpretatie of politiek commentaar toe.
-6. exactRatioPercentage: vul UITSLUITEND een getal (0-100) in als de brontekst expliciet een berekend aandeel of verhouding vermeldt voor dat punt (vermeld in ratioContext duidelijk of het gaat om een raadszetelverhouding of een publiekspeiling/onderzoekspercentage); laat dit strikt null als er geen exacte cijfermatige ratio in de brontekst staat.
+6. exactRatioPercentage: vul UITSLUITEND een getal (0-100) in als de brontekst expliciet een echte procentuele verhouding of deel-van-geheel-aandeel geeft (bijv. "20 van 24 raadszetels = 83%" of "57% van ondervraagden is voor"). Gebruik dit NOOIT voor weegfactoren (zoals "factor 1,75 tot 2,0" of "2x"), reistijdmutaties, eurobedragen of willekeurige getallen; laat dit bij twijfel strikt null.
 7. partyManifestoQuote: neem uitsluitend tekst uit TEKSTVAK 2 over wanneer dat partijstandpunt inhoudelijk over exact hetzelfde onderwerp gaat als deze sectie. Is TEKSTVAK 2 leeg of gaat het over een ander beleidsterrein, laat partyManifestoQuote strikt leeg "".
-8. bibliography: neem alle genummerde bronvermeldingen en volledige URL's uit het bronblok (zoals Geciteerd werk / Literatuurlijst / Bronnen) onverkort over; kort de lijst NOOIT in en verzin NOOIT ontbrekende geraadpleegd-datums of nieuwe bronnen.`;
+8. bibliography: neem alle genummerde bronvermeldingen en volledige URL's uit het bronblok (zoals Geciteerd werk / Literatuurlijst / Bronnen) onverkort over; kort de lijst NOOIT in en verzin NOOIT ontbrekende geraadpleegd-datums of nieuwe bronnen.
+9. SECTIENUMMERING & OMSLAG: Behoud de exacte hoofdstuk- en subsectienummers uit de brontekst (bijv. "1", "1.1", "2", "2.1") zonder nummers te verdubbelen (nooit twee keer "2.1") en zonder willekeurige losse lijstnummers (zoals "8") tot hoofdniveau te promoveren. Als omslag-velden leeg "" zijn, leid titel, ondertitel en dossiercode (bijv. OS-2026) uitsluitend af uit het brondocument — verzin NOOIT "Deel 1 van 8" of "Hoofdstuk 10" als dat niet in het brondocument staat.`;
 
 const PASS1_SCHEMA = {
   type: Type.OBJECT,
@@ -226,13 +230,13 @@ ARCHETYPEN & CONSENSUSMETER-REGELS:
    - "A4_DATA_EVIDENCE" zodra een tabel 3+ kolommen telt of meerdere kerncijfers groepeert; geef de tabel een actieve, concluderende titel met kerncijfer en een unitAndSource-regel. Behoud ALLE rijen en ALLE kolommen uit Pass 1 volledig en zonder weglatingen!
    - "A3_ANALYSIS_MARGIN" voor verdiepende analyse met maximaal 2 beknopte marginNotes (max. 25 woorden: "quote", "apa" of "begrip" met inhoudelijke duiding). Herhaal nooit losse termen uit lopende tekst in zowel marginNotes als evidenceQuotes. Wijs nooit meer dan 2 opeenvolgende secties zonder anker toe aan A3.
    - "A5_DECISION_ACTION" als een sectie direct uitmondt in raadswerk, en vul concreteAction aan het einde van conclusie (en relevante actiesecties) met een concreet raadsinstrument (Motie / Amendement / Schriftelijke vragen).
-2. showConsensusMeter: zet dit UITSLUITEND op true als Pass 1 voor die sectie een expliciet exactRatioPercentage (getal 0-100) uit de brontekst heeft vastgesteld. Vermeld in consensusContext expliciet de aard van het cijfer (bijv. "20 van 24 raadszetels" of "57% van de ondervraagde Nederlanders in Ipsos I&O-peiling"). Bij null of ontbrekende ratio MOET showConsensusMeter false zijn en consensusPercentage null!
+2. showConsensusMeter: zet dit UITSLUITEND op true als Pass 1 voor die sectie een expliciet exactRatioPercentage (getal 0-100) voor een echte zetelverhouding of peilings-/draagvlakratio heeft vastgesteld. Zet showConsensusMeter NOOIT op true voor weegfactoren ("factor 1,75 tot 2,0"), eurobedragen of reistijdpercentages; bij null of twijfel MOET showConsensusMeter false zijn en consensusPercentage null!
 
 STRIKTE FEITEN- EN BRONINTEGRITEIT:
 - Vul in lockedFactIdsUsed, lockedQuotesPreserved en lockedApaKeysUsed UITSLUITEND korte ID's/sleutels in (zoals "F001", "Q001", "APA-1"), GEEN volledige geciteerde teksten herhalen!
 - Elk getal, percentage, bedrag en jaartal uit Pass 1 MOET ongewijzigd behouden blijven.
-- Elke geciteerde uitspraak uit lockedQuotes (min. 6 woorden) blijft karakter-voor-karakter gelijk in evidenceQuotes; plaats NOOIT losse termen van 1-5 woorden of verzonnen "(z.d.)"-verwijzingen in evidenceQuotes.
-- partyManifestoQuote blijft leeg ("") als het in Pass 1 leeg was.`;
+- Elke geciteerde uitspraak uit lockedQuotes (min. 6 woorden) blijft karakter-voor-karakter gelijk in evidenceQuotes; plaats NOOIT losse termen van 1-5 woorden, gewone onderzoekszinnen of verzonnen "(z.d.)"- / "Sammy van Andel"-verwijzingen in evidenceQuotes.
+- partyManifestoQuote blijft strikt leeg ("") als het in Pass 1 leeg was.`;
 
 const PASS2_ITEM_SCHEMA = {
   type: Type.OBJECT,
@@ -457,71 +461,7 @@ async function callGeminiJson<T>({
   return { data: parsed.data, finishReason, repaired: parsed.repaired };
 }
 
-function splitMarkdownIntoChunks(rawMarkdown: string, maxChars = 18000): string[] {
-  if (rawMarkdown.length <= maxChars) return [rawMarkdown];
-  const lines = rawMarkdown.split('\n');
-  const chunks: string[] = [];
-  let current = '';
-
-  for (const line of lines) {
-    const isHeading = /^#{1,3}\s+/.test(line);
-    if (isHeading && current.length > maxChars * 0.65) {
-      chunks.push(current.trim());
-      current = `${line}\n`;
-    } else if (current.length + line.length + 1 > maxChars && current.trim().length > 0) {
-      chunks.push(current.trim());
-      current = `${line}\n`;
-    } else {
-      current += `${line}\n`;
-    }
-  }
-  if (current.trim().length > 0) {
-    chunks.push(current.trim());
-  }
-  return chunks.length > 0 ? chunks : [rawMarkdown];
-}
-
-function mergePass1Chunks(chunks: Pass1Result[]): Pass1Result {
-  const first = chunks[0];
-  const seenSections = new Set<string>();
-  const mergedSections: Pass1Section[] = [];
-  const mergedFacts: Pass1Fact[] = [];
-  const mergedQuotes: Pass1Quote[] = [];
-  const mergedBib = new Set<string>();
-  let intro = first.introductionText || '';
-  let conclusion = '';
-
-  for (const chunk of chunks) {
-    if (!intro && chunk.introductionText) intro = chunk.introductionText;
-    if (chunk.conclusionText) conclusion = chunk.conclusionText;
-    for (const f of chunk.lockedFacts ?? []) {
-      mergedFacts.push(f);
-    }
-    for (const q of chunk.lockedQuotes ?? []) {
-      mergedQuotes.push(q);
-    }
-    for (const s of chunk.sections ?? []) {
-      const key = `${s.number}::${s.title}`.toLowerCase();
-      if (!seenSections.has(key)) {
-        seenSections.add(key);
-        mergedSections.push(s);
-      }
-    }
-    for (const b of chunk.bibliography ?? []) {
-      if (b?.trim()) mergedBib.add(b.trim());
-    }
-  }
-
-  return {
-    cover: first.cover,
-    introductionText: intro,
-    lockedFacts: mergedFacts,
-    lockedQuotes: mergedQuotes,
-    sections: mergedSections,
-    conclusionText: conclusion || first.conclusionText || '',
-    bibliography: Array.from(mergedBib),
-  };
-}
+// splitMarkdownIntoChunks en mergePass1Chunks worden gedeeld geïmporteerd uit ./src/utils/editorialPipeline.ts
 
 function buildPass2BatchInput(
   pass1: Pass1Result,
@@ -619,11 +559,11 @@ const PDF_EXTRACTION_INSTRUCTION = `Je bent een forensisch document- en statisti
 OPDRACHT: Zet de aangeleverde PDF of afbeelding (inclusief alle ingebedde grafieken, infographics, KPI-blokken, tijdlijnen en meer-koloms tabellen) om naar één volledig, schoon en direct bruikbaar Markdown-onderzoeksdocument voor verdere rapportverwerking.
 
 STRICTE REGELS (VOOR TEKST ÉN VISUELE STATISTIEKEN):
-1. LEES ELKE PAGINA VISUEEL EN TEKSTUEEL: Sla geen enkele pagina over. Veel pagina's bevatten statistieken, staafdiagrammen, kostenvergelijkingen, routetrajecten of tijdlijnen als afbeelding zonder selecteerbare tekstlaag — lees álle cijfers en labels rechtstreeks uit het beeld.
-2. DIGITALISEER ALLE VISUELE STATISTIEKEN NAAR MARKDOWN-TABELLEN: Zet elk KPI-blok, staafdiagram, trajecttabel, kostenoverzicht of tijdlijn om naar een nette Markdown-tabel (\`| Kolom | ... |\`) direct onder het bijbehorende hoofdstuk of kopje, voorafgegaan door \`[Visuele statistiek/infographic uit pagina X]\`.
+1. LEES ELKE PAGINA IN EXACTE LEESVOLGORDE: Sla geen enkele pagina over en behoud strikt de volgorde van boven naar onder per pagina. Plaats vervolgrijen van een tabel bovenaan een pagina DIRECT bovenaan op die plek (en NOOIT onderaan na de literatuurlijst).
+2. DIGITALISEER VISUELE STATISTIEKEN ZONDER UI-RUIS: Zet echte KPI-blokken, staafdiagrammen, trajecttabellen, kostenoverzichten of tijdlijnen om naar nette Markdown-tabellen (\`| Kolom | ... |\`). Sla decoratieve dashboard-filterknoppen en losse legenda's (zoals "Alle stations", "Legenda", "Filter op..." zonder echte datarijen) over. Voeg een doorlopende tabel met identieke kolommen over meerdere pagina's samen tot één tabel zonder een tweede kopje.
 3. NUL INFORMATIEVERLIES OP CIJFERS: Neem elk getal, bedrag (€), percentage (%), afstand (km), rijtijd (min), DRU-aantal, zetelaantal, stemcijfer, datum en bronvermelding exact en volledig over. Rond NOOIT af en schat NOOIT bij.
-4. MEER-KOLOMS TABELLEN & VOETNOTEN: Herstel afgebroken woorden uit PDF-kolommen (zoals "portefeuil-le" -> "portefeuille") en breng meer-koloms tabellen samen tot zuivere Markdown-tabellen zonder losse regelbreuken midden in cellen.
-5. CITATEN & BRONNEN: Behoud letterlijke citaten tussen aanhalingstekens (\`"..."\`) intact en neem de volledige bronnenlijst / geciteerde werken onderaan op onder \`## Literatuurlijst\`.
+4. HERSTEL WOORDGRENZEN & MEER-KOLOMS TABELLEN: Voeg nooit twee woorden samen (schrijf "voldoet juridisch", "direct te", "De Blesse", nooit "voldoetjuridisch", "directte" of "deBlesse"), plaats altijd een spatie na een dubbele punt buiten URL's ("Data: Juridisch"), zet bullet-cirkels nooit als "O" vóór tekst ("Q4 2026", nooit "OQ4 2026"), controleer jaartallen ("2020", nooit "22020"), en herstel afgebroken woorden uit PDF-kolommen zonder losse regelbreuken midden in cellen of URL's.
+5. CITATEN & BRONNEN: Behoud letterlijke citaten tussen aanhalingstekens (\`"..."\`) intact en neem de volledige bronnenlijst / geciteerde werken onderaan op onder \`## Literatuurlijst\`, met aaneengesloten URL's zonder afgebroken regels.
 6. UITVOERFORMAAT: Geef UITSLUITEND schone Markdown terug (met \`#\`, \`##\`, alinea's en \`|\`-tabellen), zonder inleidende chattekst.`;
 
 function mapGeminiHttpError(
@@ -754,7 +694,7 @@ async function extractPdfRangeWithBisectFallback({
     totalPages > 1 ? `pagina ${startPage}–${endPage} van ${totalPages}` : `"${fileName}"`;
   const promptText =
     totalPages > 1
-      ? `Dit is paginabereik ${startPage} t/m ${endPage} van in totaal ${totalPages} pagina's uit "${fileName}". Extraheer UITSLUITEND de volledige tekst, alle meer-koloms tabellen, grafieken/infographics én eventuele geciteerde bronnen van deze pagina's naar schoon Markdown. Gebruik exact paginanummers ${startPage}–${endPage} bij '[Visuele statistiek/infographic uit pagina X]'. Herhaal géén hoofdtitel of tekst van andere pagina's.`
+      ? `Dit sub-bestand bevat EXCLUSIEF pagina ${startPage} t/m ${endPage} van in totaal ${totalPages} pagina's uit "${fileName}" (pagina 1 in dit sub-bestand correspondeert met bronpagina ${startPage}; schrijf bij [Visuele statistiek/infographic uit pagina X] altijd het exacte bronpaginanummer tussen ${startPage} en ${endPage}, nooit 'pagina 1' tenzij het echt om bronpagina 1 gaat). Extraheer de volledige tekst, tabellen, grafieken/infographics en geciteerde bronnen strikt in leesvolgorde van boven naar onder. Begint pagina ${startPage} midden in een doorlopende tabel van de vorige pagina, schrijf die vervolgrijen dan direct bovenaan als \`| ... |\`-tabelrijen (zonder ze naar de literatuurlijst te verplaatsen). Herhaal géén hoofdtitel van andere pagina's.`
       : `Extraheer de volledige tekst, alle meer-koloms tabellen, én alle visuele statistieken/grafieken/infographics/tijdlijnen uit "${fileName}" naar schoon Markdown. Zorg dat géén enkel getal, eurobedrag, percentage, eenheid of datum verloren gaat.`;
 
   try {
@@ -1015,8 +955,8 @@ async function executeParseReport(
   onProgress?.('Pass 1: bronfeiten, citaten en tabellen verliesvrij extraheren...');
   let pass1Data: Pass1Result;
   const chunks =
-    bodyMarkdown.length > 15000
-      ? splitMarkdownIntoChunks(bodyMarkdown, 13000)
+    bodyMarkdown.length > 26000
+      ? splitMarkdownIntoChunks(bodyMarkdown, 22000)
       : [bodyMarkdown];
 
   if (chunks.length === 1) {
@@ -1024,7 +964,7 @@ async function executeParseReport(
       const singleParts = await runPass1ChunkWithSplit(chunks[0], 'Pass 1 (extractie)');
       pass1Data = singleParts.length === 1 ? singleParts[0] : mergePass1Chunks(singleParts);
     } catch (firstErr) {
-      const fallbackChunks = splitMarkdownIntoChunks(bodyMarkdown, 9000);
+      const fallbackChunks = splitMarkdownIntoChunks(bodyMarkdown, 11000);
       if (fallbackChunks.length <= 1) {
         throw firstErr;
       }
@@ -1066,6 +1006,14 @@ async function executeParseReport(
       },
     );
     pass1Data = mergePass1Chunks(chunkNestedResults.flat());
+  }
+
+  // Deterministische manifesto-guard na Pass 1: leeg Tekstvak 2 = altijd lege partyManifestoQuote
+  if (!params.partyManifesto.trim() && Array.isArray(pass1Data.sections)) {
+    pass1Data.sections = pass1Data.sections.map((sec) => ({
+      ...sec,
+      partyManifestoQuote: '',
+    }));
   }
 
   // Deterministische bronherstel-stap: behoud alle genummerde bronnen/URL's uit het brondossier
@@ -1187,8 +1135,16 @@ async function executeParseReport(
       const itemObj = rawItem as Record<string, unknown>;
       const itemNum = String(itemObj.number ?? '').trim();
       const p1Match = pass1ByNumber.get(itemNum) ?? allSections[idx];
+      const safeManifestoQuote =
+        !params.partyManifesto.trim() || !p1Match?.partyManifestoQuote?.trim()
+          ? ''
+          : itemObj.partyManifestoQuote;
+
       if (!p1Match || !Array.isArray(p1Match.tables) || p1Match.tables.length === 0) {
-        return rawItem;
+        return {
+          ...itemObj,
+          partyManifestoQuote: safeManifestoQuote,
+        };
       }
 
       const p2Tables = Array.isArray(itemObj.tables)
@@ -1222,6 +1178,7 @@ async function executeParseReport(
 
       return {
         ...itemObj,
+        partyManifestoQuote: safeManifestoQuote,
         tables: mergedTables,
       };
     });
@@ -1239,10 +1196,13 @@ async function executeParseReport(
     };
   }
 
-  onProgress?.('Pass 3: typografie en getallen controleren...');
-  const normalizedTypography = normalizeReportTypography(
-    finalReportRaw as Parameters<typeof normalizeReportTypography>[0],
+  onProgress?.('Pass 3: typografie, tabellen, bronnen en getallen controleren...');
+  const guardedReport = normalizeReportData(
+    finalReportRaw,
+    params.metadata as Record<string, string>,
+    { hasPartyManifesto: Boolean(params.partyManifesto.trim()) },
   );
+  const normalizedTypography = normalizeReportTypography(guardedReport);
   const integrity = verifyReportIntegrity(params.rawResearch, normalizedTypography);
 
   return {

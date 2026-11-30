@@ -173,7 +173,9 @@ export default function App() {
 
     if (pipelineMode === 'local') {
       const localReport = parseMarkdownLocally(rawResearch, effectiveManifesto, fallbackCover);
-      const normalized = normalizeReportData(localReport, fallbackCover);
+      const normalized = normalizeReportData(localReport, fallbackCover, {
+        hasPartyManifesto: Boolean(effectiveManifesto.trim()),
+      });
       setReport(normalized);
       const meterCount = normalized.items.filter(
         (item) => item.showConsensusMeter && item.consensusPercentage !== null,
@@ -246,7 +248,9 @@ export default function App() {
         return;
       }
 
-      const normalized = normalizeReportData(finalPayload.report, fallbackCover);
+      const normalized = normalizeReportData(finalPayload.report, fallbackCover, {
+        hasPartyManifesto: Boolean(effectiveManifesto.trim()),
+      });
       setReport(normalized);
       const meterCount = normalized.items.filter(
         (item) => item.showConsensusMeter && item.consensusPercentage !== null,

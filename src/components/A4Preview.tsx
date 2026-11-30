@@ -5,6 +5,7 @@ import {
   buildTableOfContents,
   computeSectionPageStarts,
   getMeterBadgeHeader,
+  groupItemsIntoSheets,
   isNumericCell,
 } from '../utils/reportHelpers';
 
@@ -76,7 +77,8 @@ export function A4Preview({ report, zoom }: A4PreviewProps) {
   const [pageLayout, setPageLayout] = useState<{ starts: number[]; totalPages: number } | null>(null);
 
   const toc = buildTableOfContents(report);
-  const fallbackConclusionPage = pagePerItem ? 4 + report.items.length : 5;
+  const { sheets: itemSheets, itemToSheetOffset } = groupItemsIntoSheets(report.items, pagePerItem);
+  const fallbackConclusionPage = 4 + itemSheets.length;
   const fallbackTotalPages = fallbackConclusionPage + 1;
 
   useLayoutEffect(() => {
@@ -87,14 +89,20 @@ export function A4Preview({ report, zoom }: A4PreviewProps) {
       const sheets = Array.from(container.querySelectorAll<HTMLElement>('.a4-sheet'));
       if (sheets.length === 0) return;
 
-      const minHeightCss = parseFloat(getComputedStyle(sheets[0]).minHeight);
-      const singleSheetPx =
-        Number.isFinite(minHeightCss) && minHeightCss > 200
-          ? minHeightCss
-          : Math.max(sheets[0].offsetHeight, 900);
-      const overflowPagePx = singleSheetPx * (253 / 297);
-      const heights = sheets.map((el) => el.scrollHeight);
-      const nextLayout = computeSectionPageStarts(heights, singleSheetPx, overflowPagePx);
+      const sheetWidthPx = sheets[0].offsetWidth;
+      const pxPerMm = sheetWidthPx > 100 ? sheetWidthPx / 210 : 96 / 25.4;
+      const printablePagePx = Math.max(400, 253 * pxPerMm);
+
+      const heights = sheets.map((sheet, idx) => {
+        if (idx === 0) return printablePagePx;
+        const bodyEl = sheet.querySelector<HTMLElement>('[data-sheet-body]');
+        if (bodyEl) {
+          return bodyEl.offsetHeight;
+        }
+        return Math.max(printablePagePx, sheet.scrollHeight - 80 * pxPerMm);
+      });
+
+      const nextLayout = computeSectionPageStarts(heights, printablePagePx, printablePagePx);
 
       setPageLayout((prev) => {
         if (
@@ -130,16 +138,14 @@ export function A4Preview({ report, zoom }: A4PreviewProps) {
   const totalPages = pageLayout?.totalPages ?? fallbackTotalPages;
   const introPageNumber = pageLayout?.starts[1] ?? 2;
   const tocPageNumber = pageLayout?.starts[2] ?? 3;
-  const getItemPageNumber = (idx: number) =>
-    pagePerItem
-      ? (pageLayout?.starts[3 + idx] ?? 4 + idx)
-      : (pageLayout?.starts[3] ?? 4);
-  const conclusionPageNumber = pagePerItem
-    ? (pageLayout?.starts[3 + report.items.length] ?? fallbackConclusionPage)
-    : (pageLayout?.starts[4] ?? 5);
-  const bibliographyPageNumber = pagePerItem
-    ? (pageLayout?.starts[4 + report.items.length] ?? fallbackTotalPages)
-    : (pageLayout?.starts[5] ?? 6);
+  const getItemPageNumber = (idx: number) => {
+    const sheetOffset = itemToSheetOffset[idx] ?? 0;
+    return pageLayout?.starts[3 + sheetOffset] ?? 4 + sheetOffset;
+  };
+  const conclusionPageNumber =
+    pageLayout?.starts[3 + itemSheets.length] ?? fallbackConclusionPage;
+  const bibliographyPageNumber =
+    pageLayout?.starts[4 + itemSheets.length] ?? fallbackTotalPages;
 
   const scrollToSection = (anchorId: string) => {
     const el = document.getElementById(anchorId);
@@ -274,7 +280,7 @@ export function A4Preview({ report, zoom }: A4PreviewProps) {
             >
               <RunningHeader chapterTitle={report.cover.chapterLabel || report.cover.title} />
 
-              <div className="space-y-5">
+              <div data-sheet-body className="space-y-4">
                 <div className="border-b border-[#D9E2DD] pb-3">
                   <div className="text-xs font-bold tracking-wide text-[#A16207] mb-1">
                     {report.cover.chapterLabel}
@@ -335,7 +341,7 @@ export function A4Preview({ report, zoom }: A4PreviewProps) {
             >
               <RunningHeader chapterTitle="Inhoudsopgave" />
 
-              <div className="space-y-6">
+              <div data-sheet-body className="space-y-5">
                 <div className="border-b border-[#D9E2DD] pb-3">
                   <h2 className="text-2xl font-extrabold text-[#143627]">Inhoudsopgave</h2>
                   <p className="text-xs text-slate-500 mt-1">
@@ -353,7 +359,7 @@ export function A4Preview({ report, zoom }: A4PreviewProps) {
                             ? bibliographyPageNumber
                             : getItemPageNumber(idx);
                       return (
-                        <li key={entry.anchorId} className="py-2.5">
+                        <li key={entry.anchorId} className="py-2">
                           <a
                             href={`#${entry.anchorId}`}
                             onClick={(e) => {
@@ -369,7 +375,7 @@ export function A4Preview({ report, zoom }: A4PreviewProps) {
                                 </span>
                               ) : (
                                 <span className="font-mono font-semibold text-slate-400 shrink-0 w-10">
-                                  {idx + 1}.
+                                  {entry.numberLabel}
                                 </span>
                               )}
                               <span
@@ -399,47 +405,42 @@ export function A4Preview({ report, zoom }: A4PreviewProps) {
             </section>
 
             {/* STANDPUNT-SECTIES */}
-            {pagePerItem ? (
-              report.items.map((item, idx) => (
+            {itemSheets.map((sheetGroup, sheetIdx) => {
+              const primaryMember = sheetGroup.items[sheetGroup.items.length - 1];
+              const headerTitle =
+                sheetGroup.items.length === 1
+                  ? `${primaryMember.item.number} · ${primaryMember.item.title}`
+                  : pagePerItem
+                    ? `${sheetGroup.items[0].item.number} · ${sheetGroup.items[0].item.title}`
+                    : report.cover.chapterLabel || report.cover.title;
+              const sheetPageNumber = pageLayout?.starts[3 + sheetIdx] ?? 4 + sheetIdx;
+
+              return (
                 <section
-                  key={`${item.number}-${idx}`}
-                  id={`standpunt-${idx + 1}`}
-                  aria-label={`Standpunt ${item.number}: ${item.title}`}
+                  key={`sheet-${sheetIdx}-${sheetGroup.items.map((m) => m.originalIdx).join('-')}`}
+                  aria-label={headerTitle}
                   className="a4-sheet print-page-break"
                 >
-                  <RunningHeader chapterTitle={`${item.number} · ${item.title}`} />
-                  <StandpuntContent item={item} />
+                  <RunningHeader chapterTitle={headerTitle} />
+                  <div data-sheet-body className={sheetGroup.items.length > 1 ? 'space-y-7' : ''}>
+                    {sheetGroup.items.map(({ item, originalIdx }, memberIdx) => (
+                      <div
+                        key={`${item.number}-${originalIdx}`}
+                        id={`standpunt-${originalIdx + 1}`}
+                        className={memberIdx > 0 ? 'pt-6 border-t border-[#E7EEEA]' : ''}
+                      >
+                        <StandpuntContent item={item} />
+                      </div>
+                    ))}
+                  </div>
                   <RunningFooter
                     dossierCode={report.cover.dossierCode}
-                    pageNumber={getItemPageNumber(idx)}
+                    pageNumber={sheetPageNumber}
                     totalPages={totalPages}
                   />
                 </section>
-              ))
-            ) : (
-              <section
-                aria-label="Standpunt-secties"
-                className="a4-sheet print-page-break"
-              >
-                <RunningHeader chapterTitle={report.cover.chapterLabel || report.cover.title} />
-                <div className="space-y-10">
-                  {report.items.map((item, idx) => (
-                    <div
-                      key={`${item.number}-${idx}`}
-                      id={`standpunt-${idx + 1}`}
-                      className={idx > 0 ? 'pt-8 border-t-2 border-[#E7EEEA]' : ''}
-                    >
-                      <StandpuntContent item={item} />
-                    </div>
-                  ))}
-                </div>
-                <RunningFooter
-                  dossierCode={report.cover.dossierCode}
-                  pageNumber={getItemPageNumber(0)}
-                  totalPages={totalPages}
-                />
-              </section>
-            )}
+              );
+            })}
 
             {/* CONCLUSIE (op nieuwe pagina, A5_DECISION_ACTION) */}
             <section
@@ -449,7 +450,7 @@ export function A4Preview({ report, zoom }: A4PreviewProps) {
             >
               <RunningHeader chapterTitle={report.conclusion.title || 'Conclusie'} />
 
-              <div className="space-y-6">
+              <div data-sheet-body className="space-y-6">
                 <div className="border-b border-[#D9E2DD] pb-3">
                   <div className="text-xs font-bold tracking-wide text-[#A16207] mb-1">
                     Bestuurlijke synthese
@@ -498,7 +499,7 @@ export function A4Preview({ report, zoom }: A4PreviewProps) {
             >
               <RunningHeader chapterTitle="Literatuurlijst" />
 
-              <div className="space-y-5">
+              <div data-sheet-body className="space-y-5">
                 <div className="border-b border-[#D9E2DD] pb-3">
                   <div className="text-xs font-bold tracking-wide text-[#A16207] mb-1">
                     Bronverantwoording (APA)

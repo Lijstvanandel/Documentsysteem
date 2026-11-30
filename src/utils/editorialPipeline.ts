@@ -22,29 +22,59 @@ export const AI_CLICHE_BLACKLIST: readonly string[] = [
   'de vraag is niet of maar hoe',
 ];
 
+function mapOutsideUrls(input: string, transform: (segment: string) => string): string {
+  const urlRegex = /https?:\/\/[^\s<>"')\]]+/gi;
+  let result = '';
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  while ((match = urlRegex.exec(input)) !== null) {
+    if (match.index > cursor) {
+      result += transform(input.slice(cursor, match.index));
+    }
+    result += match[0];
+    cursor = match.index + match[0].length;
+  }
+  if (cursor < input.length) {
+    result += transform(input.slice(cursor));
+  }
+  return result || transform(input);
+}
+
 /**
  * Normalizes straight quotes and double hyphens into typographic curly quotes and en-dashes
- * without altering URLs, HTML tags, or numeric tokens.
+ * without altering URLs, HTML tags, or numeric tokens, and cleans common PDF OCR spacing glitches.
  */
 export function normalizeTypography(input: string): string {
   if (!input) return input;
 
-  let output = input;
+  return mapOutsideUrls(input, (segment) => {
+    let output = segment;
 
-  // Replace spaced double hyphens with en-dash (e.g. " -- " -> " – ")
-  output = output.replace(/\s--\s/g, ' – ');
+    // Replace spaced double hyphens with en-dash (e.g. " -- " -> " – ")
+    output = output.replace(/\s--\s/g, ' – ');
 
-  // Replace straight double quotes around text with Dutch/typographic curly quotes
-  output = output.replace(/(^|[\s(\[„])"([^"\n]+)"/g, '$1“$2”');
+    // Replace straight double quotes around text with Dutch/typographic curly quotes
+    output = output.replace(/(^|[\s(\[„])"([^"\n]+)"/g, '$1“$2”');
 
-  // Replace apostrophes inside words (e.g. alinea's, risico's, 't)
-  output = output.replace(/([a-zA-Z0-9À-ÿ])'([a-zA-Z0-9À-ÿ])/g, '$1’$2');
-  output = output.replace(/(^|\s)'([a-zA-ZÀ-ÿ])/g, '$1‘$2');
+    // Replace apostrophes inside words (e.g. alinea's, risico's, 't)
+    output = output.replace(/([a-zA-Z0-9À-ÿ])'([a-zA-Z0-9À-ÿ])/g, '$1’$2');
+    output = output.replace(/(^|\s)'([a-zA-ZÀ-ÿ])/g, '$1‘$2');
 
-  // Collapse accidental double spaces (preserving leading indentation/newlines)
-  output = output.replace(/([^\n ]) {2,}/g, '$1 ');
+    // Fix missing space after colon before a word outside URLs (e.g. "Data:Juridisch" -> "Data: Juridisch")
+    output = output.replace(/([a-zA-ZÀ-ÿ]):([A-ZÀ-ÖØ-Þa-zà-öø-ÿ])/g, '$1: $2');
 
-  return output;
+    // Fix unambiguous PDF extraction word-join & bullet-O glitches
+    output = output
+      .replace(/\bvoldoetjuridisch\b/gi, 'voldoet juridisch')
+      .replace(/\bdirectte\b/gi, 'direct te')
+      .replace(/\bdeBlesse\b/g, 'De Blesse')
+      .replace(/\bOQ([1-4]\s+20\d{2})\b/g, 'Q$1');
+
+    // Collapse accidental double spaces (preserving leading indentation/newlines)
+    output = output.replace(/([^\n ]) {2,}/g, '$1 ');
+
+    return output;
+  });
 }
 
 /**
@@ -321,11 +351,36 @@ export function parseInlineFormattingSegments(input: string): InlineFormatSegmen
   return segments;
 }
 
+const BIB_TABLE_OR_VISUAL_REGEX =
+  /^(?:\|.*|\[(?:visuele\s+statistiek|infographic|tabel)[^\]]*\])$/i;
+const BIB_PAGE_MARKER_REGEX = /^(?:pagina\s+\d+(?:\s+van\s+\d+)?|\d{1,3})$/i;
+const BIB_LIST_START_REGEX = /^(?:\[(\d{1,4})\]|(\d{1,4})[.)]|[-*•])\s+(.+)$/;
+
+function isUrlFragmentContinuation(existing: string, nextLine: string): boolean {
+  const prev = existing.trimEnd();
+  const next = nextLine.trim();
+  if (!prev || !next) return false;
+  if (/^https?:\/\//i.test(next) || /^www\./i.test(next)) return false;
+  if (BIB_LIST_START_REGEX.test(next) || BIB_TABLE_OR_VISUAL_REGEX.test(next) || /^#/.test(next)) {
+    return false;
+  }
+  const prevTokens = prev.split(/\s+/);
+  const lastPrevToken = prevTokens[prevTokens.length - 1] ?? '';
+  if (!/^https?:\/\/\S+$/i.test(lastPrevToken)) return false;
+  if (/\s/.test(next)) return false;
+  // Single-token URL/path continuation (e.g. "sinterklaas-2024", "eer_vervoer", ".pdf")
+  return /^[a-z0-9._~:/?#[\]@!$&'()*+,;=%-]+$/i.test(next) && !/^[A-ZÀ-Ö]/.test(next);
+}
+
 function joinWrappedCitationLines(existing: string, continuation: string): string {
   const prev = existing.trimEnd();
   const next = continuation.trim();
   if (!prev) return next;
   if (!next) return prev;
+
+  if (isUrlFragmentContinuation(prev, next)) {
+    return `${prev}${next}`;
+  }
 
   const prevTokens = prev.split(/\s+/);
   const lastPrevToken = prevTokens[prevTokens.length - 1] ?? '';
@@ -342,6 +397,7 @@ function joinWrappedCitationLines(existing: string, continuation: string): strin
 
 interface BibliographyBlock {
   entries: string[];
+  rescuedBodyLines: string[];
   startLineIdx: number;
   endLineIdx: number; // inclusive
 }
@@ -356,7 +412,6 @@ function locateBibliographyBlock(rawMarkdown: string): {
   const headingRegex =
     /^(?:#{1,4}\s*)?(?:\d+\.?\s*)?(?:geciteerd\s+werk|literatuurlijst|bronnen(?:lijst)?|bronvermelding|referenties)(?:\s*\([^)]*\))?:?\s*$/i;
   const nextTopHeadingRegex = /^#{1,3}\s+\S/;
-  const listStartRegex = /^(?:\[(\d{1,4})\]|(\d{1,4})[.)]|[-*•])\s+(.+)$/;
 
   const candidateHeadingIndices: number[] = [];
   for (let i = 0; i < lines.length; i++) {
@@ -373,7 +428,8 @@ function locateBibliographyBlock(rawMarkdown: string): {
       const t = lines[j].trim();
       if (!t) continue;
       if (nextTopHeadingRegex.test(t) && !headingRegex.test(t)) break;
-      if (listStartRegex.test(t) || /https?:\/\//i.test(t)) {
+      if (BIB_TABLE_OR_VISUAL_REGEX.test(t)) continue;
+      if (BIB_LIST_START_REGEX.test(t) || /https?:\/\//i.test(t)) {
         lookaheadListHits++;
       }
     }
@@ -388,14 +444,28 @@ function locateBibliographyBlock(rawMarkdown: string): {
   }
 
   const entries: string[] = [];
+  const rescuedBodyLines: string[] = [];
   let currentEntry = '';
   let endLineIdx = lines.length - 1;
+  let insideRescuedTable = false;
 
   for (let i = selectedStartIdx + 1; i < lines.length; i++) {
     const trimmed = lines[i].trim();
 
     if (!trimmed) {
+      insideRescuedTable = false;
+      // Peek ahead past blank lines and page numbers so a wrapped URL fragment (e.g. "eer_vervoer") isn't split into a fake entry
       if (currentEntry) {
+        let peekIdx = i + 1;
+        while (
+          peekIdx < lines.length &&
+          (!lines[peekIdx].trim() || BIB_PAGE_MARKER_REGEX.test(lines[peekIdx].trim()))
+        ) {
+          peekIdx++;
+        }
+        if (peekIdx < lines.length && isUrlFragmentContinuation(currentEntry, lines[peekIdx])) {
+          continue;
+        }
         entries.push(currentEntry.trim());
         currentEntry = '';
       }
@@ -408,23 +478,71 @@ function locateBibliographyBlock(rawMarkdown: string): {
     }
 
     // Ignore stray PDF page markers like "19" or "Pagina 19 van 22"
-    if (/^(?:pagina\s+\d+(?:\s+van\s+\d+)?|\d{1,3})$/i.test(trimmed)) {
+    if (BIB_PAGE_MARKER_REGEX.test(trimmed)) {
       continue;
     }
 
-    const startMatch = trimmed.match(listStartRegex);
+    // Never absorb Markdown tables or [Visuele statistiek...] annotations into bibliography entries
+    if (
+      /^\[(?:visuele\s+statistiek|infographic|tabel)/i.test(trimmed) ||
+      trimmed.startsWith('|')
+    ) {
+      if (currentEntry) {
+        entries.push(currentEntry.trim());
+        currentEntry = '';
+      }
+      insideRescuedTable = true;
+      rescuedBodyLines.push(lines[i]);
+      continue;
+    }
+
+    if (insideRescuedTable && /^(?:bron|eenheid|data)\s*:/i.test(trimmed)) {
+      rescuedBodyLines.push(lines[i]);
+      insideRescuedTable = false;
+      continue;
+    }
+    insideRescuedTable = false;
+
+    const startMatch = trimmed.match(BIB_LIST_START_REGEX);
     if (startMatch) {
+      const candidateBody = startMatch[3].trim();
+      // Guard against orphaned 1-token URL fragments numbered as list items (e.g. "106. eer_vervoer")
+      if (
+        !/\s/.test(candidateBody) &&
+        !/^https?:\/\//i.test(candidateBody) &&
+        entries.length > 0 &&
+        isUrlFragmentContinuation(entries[entries.length - 1], candidateBody)
+      ) {
+        entries[entries.length - 1] = joinWrappedCitationLines(
+          entries[entries.length - 1],
+          candidateBody,
+        );
+        continue;
+      }
       if (currentEntry) {
         entries.push(currentEntry.trim());
       }
-      currentEntry = startMatch[3].trim();
+      currentEntry = candidateBody;
       continue;
     }
 
     if (currentEntry) {
       currentEntry = joinWrappedCitationLines(currentEntry, trimmed);
     } else {
-      currentEntry = trimmed;
+      // Avoid turning stray dangling single-token URL slugs into standalone bibliography entries
+      if (
+        !/\s/.test(trimmed) &&
+        !/^https?:\/\//i.test(trimmed) &&
+        entries.length > 0 &&
+        isUrlFragmentContinuation(entries[entries.length - 1], trimmed)
+      ) {
+        entries[entries.length - 1] = joinWrappedCitationLines(
+          entries[entries.length - 1],
+          trimmed,
+        );
+      } else {
+        currentEntry = trimmed;
+      }
     }
   }
 
@@ -436,7 +554,7 @@ function locateBibliographyBlock(rawMarkdown: string): {
   const unique: string[] = [];
   for (const entry of entries) {
     const cleaned = entry.replace(/\s{2,}/g, ' ').trim();
-    if (!cleaned || seen.has(cleaned)) continue;
+    if (!cleaned || BIB_TABLE_OR_VISUAL_REGEX.test(cleaned) || seen.has(cleaned)) continue;
     seen.add(cleaned);
     unique.push(cleaned);
   }
@@ -447,6 +565,7 @@ function locateBibliographyBlock(rawMarkdown: string): {
       unique.length > 0
         ? {
             entries: unique,
+            rescuedBodyLines,
             startLineIdx: selectedStartIdx,
             endLineIdx,
           }
@@ -466,7 +585,8 @@ export function extractBibliographyFromMarkdown(rawMarkdown: string): string[] {
 /**
  * Strips the deterministically extracted bibliography block from raw Markdown before sending
  * body text to LLM Pass 1/Pass 2 so multi-page URL lists (e.g. 150+ citations) do not bloat
- * LLM chunk counts or token output budgets.
+ * LLM chunk counts or token output budgets. Any pipe tables accidentally stranded inside the
+ * bibliography region are rescued back into bodyMarkdown before the placeholder.
  */
 export function stripBibliographyForLlmPass(rawMarkdown: string): {
   bodyMarkdown: string;
@@ -481,7 +601,12 @@ export function stripBibliographyForLlmPass(rawMarkdown: string): {
   const after = lines.slice(block.endLineIdx + 1);
   const placeholder = `<!-- Literatuurlijst (${block.entries.length} bronnen) deterministisch behouden -->`;
 
-  const bodyMarkdown = [...before, placeholder, ...after]
+  const bodyMarkdown = [
+    ...before,
+    ...(block.rescuedBodyLines.length > 0 ? ['', ...block.rescuedBodyLines, ''] : []),
+    placeholder,
+    ...after,
+  ]
     .join('\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
@@ -489,6 +614,334 @@ export function stripBibliographyForLlmPass(rawMarkdown: string): {
   return {
     bodyMarkdown,
     extractedBibliography: block.entries,
+  };
+}
+
+const TABLE_SEP_REGEX = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?\s*$/;
+
+/**
+ * Splits large Markdown documents along clean heading boundaries without cutting inside
+ * Markdown pipe tables, and carries forward active section headings (and table headers if forced)
+ * so Pass 1 never loses continuation paragraphs or table rows.
+ */
+export function splitMarkdownIntoChunks(rawMarkdown: string, maxChars = 22000): string[] {
+  if (rawMarkdown.length <= maxChars) return [rawMarkdown];
+  const lines = rawMarkdown.replace(/\r\n/g, '\n').split('\n');
+  const chunks: string[] = [];
+  let current = '';
+  let activeHeading = '';
+  let activeTableHeader = '';
+  let activeTableSeparator = '';
+
+  const flushChunk = (carryHeading: boolean, carryTable: boolean) => {
+    const trimmed = current.trim();
+    if (trimmed) {
+      chunks.push(trimmed);
+    }
+    const prefixLines: string[] = [];
+    if (carryHeading && activeHeading) {
+      prefixLines.push(activeHeading);
+    }
+    if (carryTable && activeTableHeader && activeTableSeparator) {
+      if (prefixLines.length > 0) prefixLines.push('');
+      prefixLines.push(activeTableHeader, activeTableSeparator);
+    }
+    current = prefixLines.length > 0 ? `${prefixLines.join('\n')}\n` : '';
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    const isHeading = /^#{1,3}\s+\S/.test(trimmed);
+    const isPipeRow = trimmed.startsWith('|');
+
+    if (isHeading) {
+      activeHeading = trimmed;
+      activeTableHeader = '';
+      activeTableSeparator = '';
+    } else if (
+      isPipeRow &&
+      i + 1 < lines.length &&
+      TABLE_SEP_REGEX.test(lines[i + 1].trim())
+    ) {
+      activeTableHeader = trimmed;
+      activeTableSeparator = lines[i + 1].trim();
+    } else if (!isPipeRow && trimmed !== '') {
+      activeTableHeader = '';
+      activeTableSeparator = '';
+    }
+
+    const insideTable = Boolean(activeTableHeader && isPipeRow);
+    const effectiveLimit = insideTable ? Math.round(maxChars * 1.25) : maxChars;
+
+    if (isHeading && current.length > maxChars * 0.55) {
+      flushChunk(false, false);
+      current += `${line}\n`;
+    } else if (
+      !insideTable &&
+      current.length + line.length + 1 > effectiveLimit &&
+      current.trim().length > 0
+    ) {
+      flushChunk(true, false);
+      current += `${line}\n`;
+    } else if (
+      insideTable &&
+      current.length + line.length + 1 > effectiveLimit &&
+      !TABLE_SEP_REGEX.test(trimmed) &&
+      trimmed !== activeTableHeader &&
+      current.trim().length > 0
+    ) {
+      flushChunk(true, true);
+      current += `${line}\n`;
+    } else {
+      current += `${line}\n`;
+    }
+  }
+
+  if (current.trim().length > 0) {
+    chunks.push(current.trim());
+  }
+  return chunks.length > 0 ? chunks : [rawMarkdown];
+}
+
+export interface Pass1MergeableFact {
+  factId: string;
+  claimWithExactNumbers: string;
+  apaKey: string;
+}
+
+export interface Pass1MergeableQuote {
+  quoteId: string;
+  exactQuote: string;
+  apaCitation: string;
+}
+
+export interface Pass1MergeableTable {
+  caption: string;
+  headers: string[];
+  rows: string[][];
+  unitAndSource?: string;
+}
+
+export interface Pass1MergeableSection {
+  number: string;
+  title: string;
+  partyManifestoQuote: string;
+  exactRatioPercentage: number | null;
+  ratioContext: string;
+  factIds: string[];
+  quoteIds: string[];
+  rawText: string;
+  tables: Pass1MergeableTable[];
+}
+
+export interface Pass1MergeableResult {
+  cover: {
+    title: string;
+    chapterLabel: string;
+    subtitle: string;
+    author: string;
+    locationDate: string;
+    website: string;
+    dossierCode?: string;
+  };
+  introductionText: string;
+  lockedFacts: Pass1MergeableFact[];
+  lockedQuotes: Pass1MergeableQuote[];
+  sections: Pass1MergeableSection[];
+  conclusionText: string;
+  bibliography: string[];
+}
+
+function normalizeSectionKey(number: string, title: string): string {
+  const normNum = number.trim().toLowerCase().replace(/\.$/, '');
+  const normTitle = title.trim().toLowerCase().replace(/\s+/g, ' ');
+  return `${normNum}::${normTitle}`;
+}
+
+function mergeTablesLosslessly(
+  existingTables: Pass1MergeableTable[],
+  incomingTables: Pass1MergeableTable[],
+): Pass1MergeableTable[] {
+  const merged = existingTables.map((t) => ({
+    ...t,
+    headers: [...(t.headers ?? [])],
+    rows: [...(t.rows ?? []).map((r) => [...r])],
+  }));
+
+  for (const incoming of incomingTables) {
+    const incomingHeadersKey = (incoming.headers ?? [])
+      .map((h) => h.trim().toLowerCase())
+      .join('|');
+    const incomingRows = incoming.rows ?? [];
+    if (incomingRows.length === 0 && (incoming.headers ?? []).length === 0) continue;
+
+    const match = merged.find((existing) => {
+      const existingHeadersKey = existing.headers
+        .map((h) => h.trim().toLowerCase())
+        .join('|');
+      return existingHeadersKey.length > 0 && existingHeadersKey === incomingHeadersKey;
+    });
+
+    if (!match) {
+      merged.push({
+        caption: incoming.caption,
+        headers: [...(incoming.headers ?? [])],
+        rows: incomingRows.map((r) => [...r]),
+        unitAndSource: incoming.unitAndSource,
+      });
+      continue;
+    }
+
+    // Merge unique rows from continuation table without duplicating already-present rows
+    const seenRowKeys = new Set(
+      match.rows.map((r) => r.map((c) => c.trim().toLowerCase()).join('|')),
+    );
+    for (const row of incomingRows) {
+      const rowKey = row.map((c) => c.trim().toLowerCase()).join('|');
+      if (!seenRowKeys.has(rowKey)) {
+        seenRowKeys.add(rowKey);
+        match.rows.push([...row]);
+      }
+    }
+    if (!match.unitAndSource && incoming.unitAndSource) {
+      match.unitAndSource = incoming.unitAndSource;
+    }
+  }
+
+  return merged;
+}
+
+/**
+ * Losslessly merges parallel Pass 1 chunk results: preserves continuation text,
+ * facts, quotes, and split/continuation tables whenever a section spans chunk boundaries.
+ */
+export function mergePass1Chunks<T extends Pass1MergeableResult>(chunks: T[]): T {
+  const first = chunks[0];
+  const sectionIndexByKey = new Map<string, number>();
+  const sectionIndexByNumber = new Map<string, number>();
+  const mergedSections: Pass1MergeableSection[] = [];
+  const mergedFacts: Pass1MergeableFact[] = [];
+  const seenFacts = new Set<string>();
+  const mergedQuotes: Pass1MergeableQuote[] = [];
+  const seenQuotes = new Set<string>();
+  const mergedBib = new Set<string>();
+  let intro = first.introductionText || '';
+  let conclusion = '';
+
+  for (const chunk of chunks) {
+    if (!intro && chunk.introductionText) intro = chunk.introductionText;
+    if (chunk.conclusionText) conclusion = chunk.conclusionText;
+
+    for (const f of chunk.lockedFacts ?? []) {
+      const fKey = `${f.factId}::${f.claimWithExactNumbers}`.trim();
+      if (!seenFacts.has(fKey)) {
+        seenFacts.add(fKey);
+        mergedFacts.push(f);
+      }
+    }
+    for (const q of chunk.lockedQuotes ?? []) {
+      const qKey = q.exactQuote.trim().toLowerCase();
+      if (qKey && !seenQuotes.has(qKey)) {
+        seenQuotes.add(qKey);
+        mergedQuotes.push(q);
+      }
+    }
+
+    for (const s of chunk.sections ?? []) {
+      const cleanNum = String(s.number ?? '').trim();
+      const cleanTitle = String(s.title ?? '').trim();
+      const fullKey = normalizeSectionKey(cleanNum, cleanTitle);
+      const numKey = cleanNum.toLowerCase().replace(/\.$/, '');
+
+      let existingIdx = sectionIndexByKey.get(fullKey);
+      if (existingIdx === undefined && numKey) {
+        const candidateIdx = sectionIndexByNumber.get(numKey);
+        if (candidateIdx !== undefined) {
+          const existingTitle = mergedSections[candidateIdx].title.trim().toLowerCase();
+          const incTitle = cleanTitle.toLowerCase();
+          if (
+            existingTitle === incTitle ||
+            existingTitle.includes(incTitle) ||
+            incTitle.includes(existingTitle)
+          ) {
+            existingIdx = candidateIdx;
+          }
+        }
+      }
+
+      if (existingIdx === undefined) {
+        const newIdx = mergedSections.length;
+        sectionIndexByKey.set(fullKey, newIdx);
+        if (numKey && !sectionIndexByNumber.has(numKey)) {
+          sectionIndexByNumber.set(numKey, newIdx);
+        }
+        mergedSections.push({
+          ...s,
+          factIds: [...(s.factIds ?? [])],
+          quoteIds: [...(s.quoteIds ?? [])],
+          tables: [...(s.tables ?? [])],
+        });
+      } else {
+        const existing = mergedSections[existingIdx];
+        if (!existing.partyManifestoQuote && s.partyManifestoQuote) {
+          existing.partyManifestoQuote = s.partyManifestoQuote;
+        }
+        if (existing.exactRatioPercentage === null && s.exactRatioPercentage !== null) {
+          existing.exactRatioPercentage = s.exactRatioPercentage;
+          existing.ratioContext = s.ratioContext || existing.ratioContext;
+        }
+
+        const existingParas = new Set(
+          existing.rawText
+            .split(/\n\s*\n/)
+            .map((p) => p.trim())
+            .filter(Boolean),
+        );
+        const newParas = String(s.rawText || '')
+          .split(/\n\s*\n/)
+          .map((p) => p.trim())
+          .filter((p) => p && !existingParas.has(p));
+        if (newParas.length > 0) {
+          existing.rawText = existing.rawText
+            ? `${existing.rawText.trim()}\n\n${newParas.join('\n\n')}`
+            : newParas.join('\n\n');
+        }
+
+        const factSet = new Set(existing.factIds);
+        for (const fid of s.factIds ?? []) {
+          if (!factSet.has(fid)) {
+            factSet.add(fid);
+            existing.factIds.push(fid);
+          }
+        }
+
+        const quoteSet = new Set(existing.quoteIds);
+        for (const qid of s.quoteIds ?? []) {
+          if (!quoteSet.has(qid)) {
+            quoteSet.add(qid);
+            existing.quoteIds.push(qid);
+          }
+        }
+
+        existing.tables = mergeTablesLosslessly(existing.tables ?? [], s.tables ?? []);
+      }
+    }
+
+    for (const b of chunk.bibliography ?? []) {
+      if (b?.trim()) mergedBib.add(b.trim());
+    }
+  }
+
+  return {
+    ...first,
+    cover: first.cover,
+    introductionText: intro,
+    lockedFacts: mergedFacts,
+    lockedQuotes: mergedQuotes,
+    sections: mergedSections,
+    conclusionText: conclusion || first.conclusionText || '',
+    bibliography: Array.from(mergedBib),
   };
 }
 

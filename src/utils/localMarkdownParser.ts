@@ -12,6 +12,7 @@ import {
   extractBibliographyFromMarkdown,
   normalizeReportTypography,
 } from './editorialPipeline.ts';
+import { normalizeReportData } from './reportHelpers.ts';
 
 function parsePartyManifestoMap(partyManifesto: string): Map<string, string> {
   const map = new Map<string, string>();
@@ -95,7 +96,7 @@ function parseSectionBody(bodyLines: string[], fallbackTitle: string): ParsedSec
     if (consensusMatch && consensusPercentage === null) {
       const parsedNum = Number(consensusMatch[1].replace(',', '.'));
       if (Number.isFinite(parsedNum) && parsedNum >= 0 && parsedNum <= 100) {
-        consensusPercentage = Math.round(parsedNum);
+        consensusPercentage = Math.round(parsedNum * 10) / 10;
         consensusContext = (consensusMatch[2] || consensusMatch[3] || '').trim();
         showConsensusMeter = true;
         i++;
@@ -474,5 +475,9 @@ export function parseMarkdownLocally(
     bibliography,
   };
 
-  return normalizeReportTypography(rawReport);
+  const guarded = normalizeReportData(rawReport, metadata, {
+    hasPartyManifesto: Boolean(partyManifesto.trim()),
+  });
+
+  return normalizeReportTypography(guarded);
 }
