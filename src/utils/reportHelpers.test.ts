@@ -624,3 +624,72 @@ test('isGenuineSectionConsensusRatio blocks descriptive policy/spatial percentag
   );
 });
 
+test('generateStandaloneWebHtml renders inline [[OS_TABLE_0]] before subsequent prose and enforces pure-numeric column alignment', () => {
+  const report = normalizeReportData({
+    cover: { title: 'Beleidsopties Test' },
+    items: [
+      {
+        number: '1',
+        title: 'Marktdruk',
+        proseParagraphs: [
+          'Onderstaande tabel toont de verdeling:',
+          '[[OS_TABLE_0]]',
+          'Rekenkundige toelichting volgt direct hierna.',
+        ],
+        tables: [
+          {
+            caption: 'Woningbehoefte per inkomensgroep',
+            headers: ['Inkomenssegment', 'Aandeel doelgroep', 'Aantal woningen'],
+            rows: [
+              ['Lage inkomens', '30% (475–625 woningen)', '550'],
+              ['Middeninkomens', '10%', '190'],
+            ],
+          },
+        ],
+      },
+    ],
+  });
+
+  const html = generateStandaloneWebHtml(report);
+  assert.ok(!html.includes('[[OS_TABLE_0]]'), 'Placeholder must not leak into HTML');
+
+  const introIdx = html.indexOf('Onderstaande tabel toont de verdeling:');
+  const tableIdx = html.indexOf('<table class="os-tufte-table">');
+  const noteIdx = html.indexOf('Rekenkundige toelichting volgt direct hierna.');
+  assert.ok(introIdx >= 0 && tableIdx > introIdx && noteIdx > tableIdx, 'Table must appear inline between intro and note');
+
+  // Column 1 has mixed "30% (475–625 woningen)" and "10%" -> neither header nor cells get right-aligned .num
+  assert.ok(html.includes('<th>Aandeel doelgroep</th>'));
+  assert.ok(!html.includes('<th class="num">Aandeel doelgroep</th>'));
+  assert.ok(html.includes('<td>10%</td>'));
+  // Column 2 has only pure numbers ("550", "190") -> both header and cells get .num
+  assert.ok(html.includes('<th class="num">Aantal woningen</th>'));
+  assert.ok(html.includes('<td class="num">550</td>'));
+});
+
+test('computeTableColumnWidths gives 5-column Dutch compound tables generous width for 26-char words', () => {
+  const widths = computeTableColumnWidths(
+    ['Maatregel', 'Doelgroep', 'Wettelijke Grondslag', 'Direct Effect (0–2 jaar)', 'Risico / Knelpunt'],
+    [
+      [
+        'Huisvestingsverordening (lokaal maatwerk)',
+        'Starters 18–30 jaar',
+        'Huisvestingswet art. 14',
+        'Tot 50% voorrang bij nieuwbouw',
+        'Beperkt tot maximaal 50% van toewijzingen',
+      ],
+      [
+        'Startersleningsverordening aanpassen',
+        'Kopers tot € 325.000',
+        'Gemeentelijke verordening (SVn)',
+        'Directe koopkrachtverruiming',
+        'Revolverend fonds kan uitgeput raken',
+      ],
+    ],
+  );
+  assert.equal(widths.length, 5);
+  const col0Pct = parseFloat(widths[0]);
+  assert.ok(col0Pct >= 18, `Expected Maatregel column >= 18% to fit Dutch compound words, got ${col0Pct}%`);
+});
+
+

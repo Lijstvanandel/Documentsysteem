@@ -175,7 +175,7 @@ export default function App() {
 
   const handleRawResearchChange = (nextValue: string) => {
     const wasDemo = rawResearch.trim() === DEMO_RAW_RESEARCH.trim();
-    if (wasDemo && nextValue.trim() && nextValue.trim() !== DEMO_RAW_RESEARCH.trim()) {
+    if (wasDemo && nextValue.trim() !== DEMO_RAW_RESEARCH.trim()) {
       resetDemoDefaultsOnCustomInput();
     }
     setAuditMeta(null);
@@ -414,10 +414,40 @@ export default function App() {
     setErrorMessage(null);
     setStatusMessage(null);
 
+    const isPlainMarkdownOrText =
+      /\.(?:md|markdown|txt)$/i.test(file.name.trim()) ||
+      file.type === 'text/markdown' ||
+      file.type === 'text/plain';
+
+    if (isPlainMarkdownOrText) {
+      if (file.size > MAX_PDF_UPLOAD_BYTES) {
+        setErrorMessage(
+          'Het bestand is groter dan 20 MB. Splits het document of upload een kleiner bestand.',
+        );
+        return;
+      }
+      try {
+        const textContent = (await file.text()).replace(/^\uFEFF/, '');
+        if (!textContent.trim()) {
+          setErrorMessage(`Het bestand '${file.name}' is leeg.`);
+          return;
+        }
+        resetDemoDefaultsOnCustomInput();
+        setAuditMeta(null);
+        setRawResearch(textContent);
+        setStatusMessage(
+          `Bestand '${file.name}' geladen (${textContent.length.toLocaleString('nl-NL')} tekens). Klik op "Genereer Rapportstructuur" om het rapport op te bouwen.`,
+        );
+      } catch {
+        setErrorMessage(`Kon het bestand '${file.name}' niet lezen.`);
+      }
+      return;
+    }
+
     const mimeType = resolveImportMimeType(file.name, file.type);
     if (!mimeType) {
       setErrorMessage(
-        'Niet-ondersteund bestandstype. Kies een .pdf-bestand of een afbeelding (.png, .jpg, .webp) van uw statistieken.',
+        'Niet-ondersteund bestandstype. Kies een Markdown-bestand (.md/.txt), een .pdf-bestand of een afbeelding (.png, .jpg, .webp).',
       );
       return;
     }

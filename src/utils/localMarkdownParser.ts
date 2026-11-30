@@ -302,17 +302,23 @@ function parseSectionBody(bodyLines: string[], fallbackTitle: string): ParsedSec
         break;
       }
 
-      const repairedTable = repairBannerHeaderTable({
-        caption: postCaption || lastHeadingOrCaption || `${fallbackTitle} — kerncijfers`,
-        headers,
-        rows,
-      });
-      tables.push({
-        caption: repairedTable.caption,
-        headers: repairedTable.headers,
-        rows: repairedTable.rows,
-        unitAndSource,
-      });
+      if (rows.length > 0 && !(headers.length > 0 && headers.every((h) => !h.trim() || /^(?:kolom|column)(?:\s*\d+)?$/i.test(h.trim())))) {
+        const repairedTable = repairBannerHeaderTable({
+          caption: postCaption || lastHeadingOrCaption || `${fallbackTitle} — kerncijfers`,
+          headers,
+          rows,
+        });
+        const tableIndex = tables.length;
+        tables.push({
+          caption: repairedTable.caption,
+          headers: repairedTable.headers,
+          rows: repairedTable.rows,
+          unitAndSource,
+        });
+        proseLines.push('');
+        proseLines.push(`[[OS_TABLE_${tableIndex}]]`);
+        proseLines.push('');
+      }
       lastHeadingOrCaption = '';
       continue;
     }

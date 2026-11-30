@@ -429,7 +429,7 @@ function stripGoogleDocsPlainFootnoteDigits(
     .replace(/((?:19\d{2}|20[0-4]\d)[*_]{1,2})([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/g, (m, pre: string, num: string) =>
       isValidBibNum(num) ? pre : m,
     )
-    .replace(/(\*\*\d[\d.,]*\*\*)([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/g, (m, pre: string, num: string) =>
+    .replace(/(\*\*(?:€\s*)?\d[\d.,]*\*\*)([1-9]\d{0,2})(?=[.,;:!?)\]\s"”’]|$)/g, (m, pre: string, num: string) =>
       isValidBibNum(num) ? pre : m,
     );
 
@@ -853,7 +853,11 @@ export function collectReportProse(report: ReportData): string {
 
   for (const item of report.items) {
     chunks.push(item.number, item.title, item.partyManifestoQuote, item.consensusContext);
-    chunks.push(...item.proseParagraphs.map(stripDataImageUris));
+    chunks.push(
+      ...item.proseParagraphs
+        .filter((p) => !/^\[\[OS_TABLE_\d+\]\]$/.test(p.trim()))
+        .map(stripDataImageUris),
+    );
     for (const b of item.analysisBullets) {
       chunks.push(b.boldLead, b.text);
     }
@@ -925,7 +929,7 @@ export function verifyReportIntegrity(
     ...report.introduction.paragraphs,
     ...report.items.flatMap((item) => item.proseParagraphs),
     ...report.conclusion.paragraphs,
-  ];
+  ].filter((p) => !/^\[\[OS_TABLE_\d+\]\]$/.test(p.trim()));
 
   let uniformBurstinessParagraphs = 0;
   for (const p of paragraphsToCheck) {

@@ -55,19 +55,33 @@ function ProseParagraphList({
   paragraphs,
   measureClass = '',
   leadFirst = false,
+  tables = [],
+  onRenderTable,
 }: {
   paragraphs: string[];
   measureClass?: string;
   leadFirst?: boolean;
+  tables?: ReportTable[];
+  onRenderTable?: (idx: number) => void;
 }) {
   if (paragraphs.length === 0) return null;
   return (
-    <div className="space-y-3">
+    <div className="space-y-2.5">
       {paragraphs.map((paragraph, idx) => {
         const trimmed = paragraph.trim();
+
+        const inlineTableMatch = trimmed.match(/^\[\[OS_TABLE_(\d+)\]\]$/);
+        if (inlineTableMatch) {
+          const tableIdx = Number(inlineTableMatch[1]);
+          const targetTable = tables[tableIdx];
+          if (!targetTable) return null;
+          onRenderTable?.(tableIdx);
+          return <ReportTableFigure key={`tbl-${idx}-${tableIdx}`} table={targetTable} />;
+        }
+
         if (/^(?:```|~~~)/.test(trimmed)) {
           return (
-            <pre key={idx} className="code-block">
+            <pre key={idx} className={`code-block ${measureClass}`}>
               <code>{stripFencedCodeDelimiters(paragraph)}</code>
             </pre>
           );
@@ -106,7 +120,7 @@ function ProseParagraphList({
           return (
             <h4
               key={idx}
-              className={`break-after-avoid font-sans text-[12.5px] font-bold text-[#143627] pt-1.5 tracking-tight ${measureClass}`}
+              className={`break-after-avoid font-sans text-[11pt] leading-[1.32] font-bold text-[#143627] pt-2.5 pb-0.5 border-b border-[#E7EEEA] ${measureClass}`}
             >
               {boldHeadingMatch[1].trim()}
             </h4>
@@ -134,7 +148,7 @@ function ProseParagraphList({
           <p
             key={idx}
             className={`dossier-prose ${measureClass} ${
-              leadFirst && idx === 0 ? 'text-[11pt] leading-[1.45] text-slate-900' : ''
+              leadFirst && idx === 0 ? 'text-[10.75pt] leading-[1.44] text-slate-900' : ''
             }`}
           >
             <InlineFormattedText text={paragraph} />
@@ -177,16 +191,22 @@ function BulletList({
 
 function ReportTableFigure({ table }: { table: ReportTable }) {
   const colWidths = computeTableColumnWidths(table.headers, table.rows);
+  const isDenseCols = table.headers.length >= 5;
+  const colNumericFlags = table.headers.map(
+    (_header, hIdx) =>
+      table.rows.some((r) => Boolean((r[hIdx] ?? '').trim())) &&
+      table.rows.every((r) => !(r[hIdx] ?? '').trim() || isNumericCell(r[hIdx] ?? '')),
+  );
   return (
     <figure
-      className={`${table.rows.length <= 3 ? 'avoid-break' : ''} min-w-0 max-w-full space-y-1.5 pt-1 clear-both`}
+      className={`${table.rows.length <= 3 ? 'avoid-break' : ''} min-w-0 max-w-full space-y-1.5 pt-1.5 pb-1 clear-both`}
     >
       {table.caption && (
         <figcaption className="break-after-avoid text-[11.5px] font-bold text-[#143627] [overflow-wrap:break-word]">
           <InlineFormattedText text={table.caption} />
         </figcaption>
       )}
-      <table className="tufte-table">
+      <table className={`tufte-table ${isDenseCols ? 'tufte-table-dense' : ''}`}>
         {colWidths.length > 0 && (
           <colgroup>
             {colWidths.map((width, cIdx) => (
@@ -196,25 +216,23 @@ function ReportTableFigure({ table }: { table: ReportTable }) {
         )}
         <thead>
           <tr>
-            {table.headers.map((header, hIdx) => {
-              const colIsNum = table.rows.some((r) => isNumericCell(r[hIdx] ?? ''));
-              return (
-                <th key={hIdx} className={colIsNum ? 'num' : ''}>
-                  <InlineFormattedText text={header} />
-                </th>
-              );
-            })}
+            {table.headers.map((header, hIdx) => (
+              <th key={hIdx} className={colNumericFlags[hIdx] ? 'num' : ''}>
+                <InlineFormattedText text={header} />
+              </th>
+            ))}
           </tr>
         </thead>
         <tbody>
           {table.rows.map((row, rIdx) => (
             <tr key={rIdx}>
               {row.map((cell, cIdx) => {
-                const cellClass = isNumericCell(cell)
-                  ? 'num'
-                  : hasLongUnbrokenToken(cell)
-                    ? 'break-url'
-                    : '';
+                const cellClass =
+                  colNumericFlags[cIdx] && isNumericCell(cell)
+                    ? 'num'
+                    : hasLongUnbrokenToken(cell)
+                      ? 'break-url'
+                      : '';
                 return (
                   <td key={cIdx} className={cellClass}>
                     <InlineFormattedText text={cell} />
@@ -577,6 +595,7 @@ export function A4Preview({ report, zoom, onPaginationMeasured }: A4PreviewProps
                     paragraphs={report.introduction.paragraphs}
                     measureClass="max-w-[135mm]"
                     leadFirst
+                    tables={report.introduction.tables ?? []}
                   />
 
                   {report.introduction.bullets && report.introduction.bullets.length > 0 && (
@@ -586,9 +605,16 @@ export function A4Preview({ report, zoom, onPaginationMeasured }: A4PreviewProps
                     />
                   )}
 
-                  {report.introduction.tables?.map((table, tIdx) => (
-                    <ReportTableFigure key={tIdx} table={table} />
-                  ))}
+                  {(report.introduction.tables ?? [])
+                    .filter(
+                      (_, tIdx) =>
+                        !report.introduction.paragraphs.some(
+                          (p) => p.trim() === `[[OS_TABLE_${tIdx}]]`,
+                        ),
+                    )
+                    .map((table, tIdx) => (
+                      <ReportTableFigure key={tIdx} table={table} />
+                    ))}
                 </div>
 
                 <RunningFooter
@@ -731,6 +757,7 @@ export function A4Preview({ report, zoom, onPaginationMeasured }: A4PreviewProps
                   <ProseParagraphList
                     paragraphs={report.conclusion.paragraphs}
                     measureClass="max-w-[135mm]"
+                    tables={report.conclusion.tables ?? []}
                   />
 
                   {report.conclusion.bullets && report.conclusion.bullets.length > 0 && (
@@ -740,9 +767,16 @@ export function A4Preview({ report, zoom, onPaginationMeasured }: A4PreviewProps
                     />
                   )}
 
-                  {report.conclusion.tables?.map((table, tIdx) => (
-                    <ReportTableFigure key={tIdx} table={table} />
-                  ))}
+                  {(report.conclusion.tables ?? [])
+                    .filter(
+                      (_, tIdx) =>
+                        !report.conclusion.paragraphs.some(
+                          (p) => p.trim() === `[[OS_TABLE_${tIdx}]]`,
+                        ),
+                    )
+                    .map((table, tIdx) => (
+                      <ReportTableFigure key={tIdx} table={table} />
+                    ))}
 
                   {report.conclusion.concreteAction && (
                     <ConcreteActionCard action={report.conclusion.concreteAction} />
@@ -842,9 +876,40 @@ function StandpuntContent({ item }: { item: ReportData['items'][number] }) {
 
   const hasMarginNotes = item.marginNotes.length > 0;
   const proseMeasureClass = hasMarginNotes ? '' : 'max-w-[135mm]';
+  const inlineRenderedTableIndices = new Set<number>();
+  for (const para of item.proseParagraphs) {
+    const m = para.trim().match(/^\[\[OS_TABLE_(\d+)\]\]$/);
+    if (m) {
+      const idx = Number(m[1]);
+      if (item.tables[idx]) inlineRenderedTableIndices.add(idx);
+    }
+  }
+  const trailingTables = item.tables.filter((_, idx) => !inlineRenderedTableIndices.has(idx));
+
+  // Split prose around inline [[OS_TABLE_N]] tokens when margin notes exist so tables get full 172mm width
+  const proseSegments: Array<
+    { kind: 'prose'; paragraphs: string[] } | { kind: 'table'; tableIdx: number }
+  > = [];
+  let currentParaBatch: string[] = [];
+  for (const para of item.proseParagraphs) {
+    const m = para.trim().match(/^\[\[OS_TABLE_(\d+)\]\]$/);
+    if (m && item.tables[Number(m[1])]) {
+      if (currentParaBatch.length > 0) {
+        proseSegments.push({ kind: 'prose', paragraphs: currentParaBatch });
+        currentParaBatch = [];
+      }
+      proseSegments.push({ kind: 'table', tableIdx: Number(m[1]) });
+    } else {
+      currentParaBatch.push(para);
+    }
+  }
+  if (currentParaBatch.length > 0) {
+    proseSegments.push({ kind: 'prose', paragraphs: currentParaBatch });
+  }
+  let marginNotesPlaced = false;
 
   return (
-    <article className="space-y-5">
+    <article className="space-y-4">
       {/* Genummerde Layer-Cake titel in bosgroen (#143627) */}
       <header className="break-after-avoid border-b-2 border-[#143627] pb-2.5 flex items-baseline gap-3">
         <span className="text-xl font-extrabold font-mono text-[#EAB308] tabular-nums shrink-0">
@@ -905,47 +970,62 @@ function StandpuntContent({ item }: { item: ReportData['items'][number] }) {
         </div>
       )}
 
-      {/* Asymmetrische analysekolom (114mm hoofdkolom + 50mm rechter margekolom), of optimale 135mm leesbreedte */}
-      {(item.proseParagraphs.length > 0 || item.analysisBullets.length > 0) && (
-        <div className={hasMarginNotes ? 'asym-flow clearfix' : ''}>
-          {hasMarginNotes &&
-            item.marginNotes.map((note, mIdx) => (
-              <aside
-                key={mIdx}
-                aria-label="Marge-annotatie"
-                className={`asym-margin-note ${note.kind === 'quote' ? 'note-quote' : ''}`}
-              >
-                <div className="text-[9px] font-bold tracking-wider uppercase text-[#A16207] mb-0.5 not-italic">
-                  {note.kind === 'quote'
-                    ? 'Kernuitspraak'
-                    : note.kind === 'begrip'
-                      ? 'Begrip'
-                      : 'Bronverwijzing'}
-                </div>
-                <p className={note.kind === 'quote' ? 'italic' : ''}>
-                  <InlineFormattedText text={note.text} />
-                </p>
-              </aside>
-            ))}
+      {/* Asymmetrische analysekolom (114mm hoofdkolom + 50mm rechter margekolom), met inline 172mm-tabellen op exacte brontekstpositie */}
+      {proseSegments.map((seg, segIdx) => {
+        if (seg.kind === 'table') {
+          return (
+            <ReportTableFigure
+              key={`inline-tbl-${seg.tableIdx}-${segIdx}`}
+              table={item.tables[seg.tableIdx]}
+            />
+          );
+        }
+        const attachMarginHere = hasMarginNotes && !marginNotesPlaced;
+        if (attachMarginHere) marginNotesPlaced = true;
+        return (
+          <div
+            key={`prose-seg-${segIdx}`}
+            className={attachMarginHere ? 'asym-flow clearfix' : ''}
+          >
+            {attachMarginHere &&
+              item.marginNotes.map((note, mIdx) => (
+                <aside
+                  key={mIdx}
+                  aria-label="Marge-annotatie"
+                  className={`asym-margin-note ${note.kind === 'quote' ? 'note-quote' : ''}`}
+                >
+                  <div className="text-[9px] font-bold tracking-wider uppercase text-[#A16207] mb-0.5 not-italic">
+                    {note.kind === 'quote'
+                      ? 'Kernuitspraak'
+                      : note.kind === 'begrip'
+                        ? 'Begrip'
+                        : 'Bronverwijzing'}
+                  </div>
+                  <p className={note.kind === 'quote' ? 'italic' : ''}>
+                    <InlineFormattedText text={note.text} />
+                  </p>
+                </aside>
+              ))}
 
-          <ProseParagraphList
-            paragraphs={item.proseParagraphs}
-            measureClass={proseMeasureClass}
-          />
+            <ProseParagraphList
+              paragraphs={seg.paragraphs}
+              measureClass={attachMarginHere ? '' : proseMeasureClass}
+            />
+          </div>
+        );
+      })}
 
-          {item.analysisBullets.length > 0 && (
-            <div className="space-y-2 mt-3">
-              <h3 className="break-after-avoid text-sm font-bold text-[#143627] tracking-tight">
-                Onderbouwing
-              </h3>
-              <BulletList bullets={item.analysisBullets} measureClass={proseMeasureClass} />
-            </div>
-          )}
+      {item.analysisBullets.length > 0 && (
+        <div className="space-y-2 mt-2">
+          <h3 className="break-after-avoid text-sm font-bold text-[#143627] tracking-tight">
+            Onderbouwing
+          </h3>
+          <BulletList bullets={item.analysisBullets} measureClass="max-w-[135mm]" />
         </div>
       )}
 
-      {/* Volle zetspiegel (172mm) voor rustig Tufte/Few tabelontwerp */}
-      {item.tables.map((table, tIdx) => (
+      {/* Overige tabellen (indien niet al inline geplaatst) op volle zetspiegel (172mm) */}
+      {trailingTables.map((table, tIdx) => (
         <ReportTableFigure key={tIdx} table={table} />
       ))}
 

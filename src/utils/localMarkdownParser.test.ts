@@ -194,6 +194,7 @@ Tweede alinea volgt direct eronder.
   assert.deepEqual(report.items[0].proseParagraphs, [
     'Eerste alinea eindigt met twee spaties.',
     'Tweede alinea volgt direct eronder.',
+    '[[OS_TABLE_0]]',
     '**Kaderstellende beslispunten:**',
     '1. **Onderbouwen van de behoefte:** Stuur op lokaal onderzoek.',
     '2. **Verruimen van de bouw:** Gebruik versnellingslocaties.',
@@ -237,22 +238,36 @@ test('end-to-end Beleidsopties Jongerenhuisvesting Google Docs Markdown renders 
 
   // 4. Google Docs glued footnotes & escapes cleanly stripped across entire output
   const serialized = JSON.stringify(report);
-  for (const badToken of ['B\\&W', '2027\\)', '2025\\)', 'Didam\\-', 'elkaar\\!', '20311', '203041', '202714', '325.0001', 'Natura 20005', 'dorp1', 'uitgeput3', 'Woningzoeker*37', 'RIGO54', 'BGL7']) {
+  for (const badToken of ['B\\&W', '2027\\)', '2025\\)', 'Didam\\-', 'elkaar\\!', '20311', '203041', '202714', '325.0001', '355.0001', 'Natura 20005', 'dorp1', 'uitgeput3', 'Woningzoeker*37', 'RIGO54', 'BGL7']) {
     assert.ok(!serialized.includes(badToken), `Leaked Docs token found in report: ${badToken}`);
   }
   // Legitimate numbers & units intact
   assert.ok(serialized.includes('18–30') || serialized.includes('18-30'));
   assert.ok(serialized.includes('47.500'));
   assert.ok(serialized.includes('€ 325.000'));
+  assert.ok(serialized.includes('€ 355.000'));
   assert.ok(serialized.includes('Natura 2000'));
 
-  // 5. Chapter 5 keeps table, has 3 separate Kaderstellende beslispunten clauses without literal `> `, and excludes Geciteerd werk
+  // 5. Chapter 1 & Chapter 5 keep inline table placeholders right under their introducing prose (before later subheadings/clauses)
+  const ch1 = report.items[0];
+  const ch1TablePlaceholderIdx = ch1.proseParagraphs.indexOf('[[OS_TABLE_0]]');
+  const ch1ToelichtingIdx = ch1.proseParagraphs.findIndex((p) => p.includes('Rekenkundige toelichting'));
+  assert.ok(ch1TablePlaceholderIdx > 0, 'Expected [[OS_TABLE_0]] in Chapter 1');
+  assert.ok(
+    ch1ToelichtingIdx > ch1TablePlaceholderIdx,
+    'Expected Table 1 before Rekenkundige toelichting in Chapter 1',
+  );
+
   const ch5 = report.items[4];
   assert.equal(ch5.tables.length, 1);
   assert.ok(!ch5.proseParagraphs.some((p) => p.includes('Geciteerd werk') || p.includes('Kabinetsaanpak')));
   const ch5NumberedClauses = ch5.proseParagraphs.filter((p) => /^[1-3]\.\s+\*\*/.test(p));
   assert.equal(ch5NumberedClauses.length, 3, `Expected 3 Kaderstellende beslispunten clauses, got: ${JSON.stringify(ch5.proseParagraphs)}`);
   assert.ok(ch5.proseParagraphs.every((p) => !p.trim().startsWith('>')));
+  const ch5IntroIdx = ch5.proseParagraphs.findIndex((p) => p.includes('Onderstaande tabel'));
+  const ch5TableIdx = ch5.proseParagraphs.indexOf('[[OS_TABLE_0]]');
+  const ch5KaderIdx = ch5.proseParagraphs.findIndex((p) => p.includes('Kaderstellende beslispunten'));
+  assert.ok(ch5IntroIdx >= 0 && ch5TableIdx > ch5IntroIdx && ch5KaderIdx > ch5TableIdx, 'Expected Chapter 5 table right after Onderstaande tabel and before Kaderstellende beslispunten');
 
   // 6. Bibliography has all 62 entries cleanly stripped of `> 1. ` prefixes while keeping `1.3.2` and `&regioncode=3`
   assert.equal(report.bibliography.length, 62);

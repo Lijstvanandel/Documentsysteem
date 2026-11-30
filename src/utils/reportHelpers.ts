@@ -110,6 +110,10 @@ export function renderProseParagraphHtml(paragraph: string): string {
     return `<div class="os-numbered-clause"><span class="os-clause-num">${escapeHtml(numberedClauseMatch[1])}.</span><div>${renderFormattedHtml(numberedClauseMatch[2])}</div></div>`;
   }
 
+  if (/^\[\[OS_TABLE_\d+\]\]$/.test(trimmed)) {
+    return '';
+  }
+
   return `<p>${renderFormattedHtml(paragraph)}</p>`;
 }
 
@@ -569,9 +573,24 @@ function deduplicateTablesAcrossSections(items: ReportItem[]): void {
   if (dropped.size === 0) return;
 
   for (let sIdx = 0; sIdx < items.length; sIdx++) {
-    items[sIdx].tables = items[sIdx].tables.filter(
-      (_, tIdx) => !dropped.has(`${sIdx}:${tIdx}`),
-    );
+    const oldTables = items[sIdx].tables;
+    const indexMap = new Map<number, number>();
+    const keptTables: ReportTable[] = [];
+    for (let tIdx = 0; tIdx < oldTables.length; tIdx++) {
+      if (!dropped.has(`${sIdx}:${tIdx}`)) {
+        indexMap.set(tIdx, keptTables.length);
+        keptTables.push(oldTables[tIdx]);
+      }
+    }
+    items[sIdx].tables = keptTables;
+    items[sIdx].proseParagraphs = items[sIdx].proseParagraphs
+      .map((para) => {
+        const m = para.trim().match(/^\[\[OS_TABLE_(\d+)\]\]$/);
+        if (!m) return para;
+        const nextIdx = indexMap.get(Number(m[1]));
+        return nextIdx === undefined ? null : `[[OS_TABLE_${nextIdx}]]`;
+      })
+      .filter((p): p is string => p !== null);
   }
 }
 
@@ -1023,23 +1042,24 @@ export function computeTableColumnWidths(headers: string[], rows: string[][]): s
       ] ?? header.length;
 
     const maxHeaderWord = getLongestWordLength(header);
-    const maxDataWord = Math.min(20, Math.max(0, ...cellValues.map(getLongestWordLength)));
+    const maxDataWord = Math.min(28, Math.max(0, ...cellValues.map(getLongestWordLength)));
     const allNumericOrShort =
       cellValues.every((v) => !v || (isNumericCell(v) && v.length <= 16)) &&
       header.length <= 18;
 
+    const maxColFloor = colCount >= 4 ? Math.min(24, Math.floor(100 / colCount) + 4) : Math.floor(92 / colCount);
     const minPct = Math.min(
-      Math.floor(85 / colCount),
+      maxColFloor,
       Math.max(
-        allNumericOrShort ? 9 : 13,
-        Math.round(Math.max(maxHeaderWord * 1.15, maxDataWord * 0.95)),
+        allNumericOrShort ? (header.length >= 10 ? 10 : 9) : 13,
+        Math.round(Math.max(maxHeaderWord * 1.15, maxDataWord * 0.90)),
       ),
     );
     floors.push(minPct);
 
     const rawWeight = allNumericOrShort
-      ? Math.max(minPct, Math.min(20, Math.max(p80 + 4, header.length * 0.95)))
-      : Math.max(minPct, Math.min(46, p80 + 6));
+      ? Math.max(minPct, Math.min(22, Math.max(p80 + 4, header.length * 0.95)))
+      : Math.max(minPct, Math.min(76, Math.round(p80 * 0.55 + maxDataWord * 0.9 + 4)));
     weights.push(rawWeight);
   }
 
@@ -1081,16 +1101,18 @@ function renderHtmlTable(table: ReportTable): string {
     colWidths.length > 0
       ? `<colgroup>${colWidths.map((w) => `<col style="width: ${w};" />`).join('')}</colgroup>`
       : '';
+  const colNumericFlags = table.headers.map(
+    (_h, hIdx) =>
+      table.rows.some((r) => Boolean((r[hIdx] ?? '').trim())) &&
+      table.rows.every((r) => !(r[hIdx] ?? '').trim() || isNumericCell(r[hIdx] ?? '')),
+  );
   return `<figure class="os-table-wrap">
       ${table.caption ? `<figcaption class="os-table-title">${renderFormattedHtml(table.caption)}</figcaption>` : ''}
       <table class="os-tufte-table">
         ${colgroupHtml}
         <thead>
           <tr>${table.headers
-            .map(
-              (h, hIdx) =>
-                `<th${table.rows.some((r) => isNumericCell(r[hIdx] ?? '')) ? ' class="num"' : ''}>${renderFormattedHtml(h)}</th>`,
-            )
+            .map((h, hIdx) => `<th${colNumericFlags[hIdx] ? ' class="num"' : ''}>${renderFormattedHtml(h)}</th>`)
             .join('')}</tr>
         </thead>
         <tbody>
@@ -1098,8 +1120,8 @@ function renderHtmlTable(table: ReportTable): string {
             .map(
               (row) =>
                 `<tr>${row
-                  .map((cell) => {
-                    const cls = isNumericCell(cell)
+                  .map((cell, cIdx) => {
+                    const cls = colNumericFlags[cIdx] && isNumericCell(cell)
                       ? 'num'
                       : hasLongUnbrokenToken(cell)
                         ? 'break-url'
@@ -1113,6 +1135,35 @@ function renderHtmlTable(table: ReportTable): string {
       </table>
       ${table.unitAndSource ? `<div class="os-table-source">${renderFormattedHtml(table.unitAndSource)}</div>` : ''}
     </figure>`;
+}
+
+function renderProseBlockWithInlineTablesHtml(
+  paragraphs: string[],
+  tables: ReportTable[],
+): { html: string; remainingTablesHtml: string } {
+  const renderedIndices = new Set<number>();
+  const parts: string[] = [];
+  for (const para of paragraphs) {
+    const tableMatch = para.trim().match(/^\[\[OS_TABLE_(\d+)\]\]$/);
+    if (tableMatch) {
+      const idx = Number(tableMatch[1]);
+      if (tables[idx] && !renderedIndices.has(idx)) {
+        renderedIndices.add(idx);
+        parts.push(renderHtmlTable(tables[idx]));
+      }
+      continue;
+    }
+    const rendered = renderProseParagraphHtml(para);
+    if (rendered) parts.push(rendered);
+  }
+  const remaining = tables
+    .map((tbl, idx) => (renderedIndices.has(idx) ? '' : renderHtmlTable(tbl)))
+    .filter(Boolean)
+    .join('\n    ');
+  return {
+    html: parts.join('\n      '),
+    remainingTablesHtml: remaining,
+  };
 }
 
 export function generateStandaloneWebHtml(report: ReportData): string {
@@ -1160,12 +1211,12 @@ export function generateStandaloneWebHtml(report: ReportData): string {
     </div>`
         : '';
 
-      const proseHtml =
-        item.proseParagraphs.length > 0
-          ? `<div class="os-prose">
-      ${item.proseParagraphs.map((p) => renderProseParagraphHtml(p)).filter(Boolean).join('\n      ')}
+      const renderedBody = renderProseBlockWithInlineTablesHtml(item.proseParagraphs, item.tables);
+      const proseHtml = renderedBody.html
+        ? `<div class="os-prose">
+      ${renderedBody.html}
     </div>`
-          : '';
+        : '';
 
       const bulletsHtml =
         item.analysisBullets.length > 0
@@ -1198,7 +1249,7 @@ export function generateStandaloneWebHtml(report: ReportData): string {
     </aside>`
           : '';
 
-      const tablesHtml = item.tables.map(renderHtmlTable).join('\n    ');
+      const tablesHtml = renderedBody.remainingTablesHtml;
 
       const evidenceHtml =
         item.evidenceQuotes.length > 0
@@ -1244,6 +1295,10 @@ export function generateStandaloneWebHtml(report: ReportData): string {
     })
     .join('\n\n  ');
 
+  const introRendered = renderProseBlockWithInlineTablesHtml(
+    report.introduction.paragraphs,
+    report.introduction.tables ?? [],
+  );
   const introBulletsHtml =
     (report.introduction.bullets?.length ?? 0) > 0
       ? `<ul class="os-bullets">
@@ -1256,8 +1311,12 @@ export function generateStandaloneWebHtml(report: ReportData): string {
       </ul>`
       : '';
 
-  const introTablesHtml = (report.introduction.tables ?? []).map(renderHtmlTable).join('\n    ');
+  const introTablesHtml = introRendered.remainingTablesHtml;
 
+  const conclusionRendered = renderProseBlockWithInlineTablesHtml(
+    report.conclusion.paragraphs,
+    report.conclusion.tables ?? [],
+  );
   const conclusionBulletsHtml =
     (report.conclusion.bullets?.length ?? 0) > 0
       ? `<ul class="os-bullets">
@@ -1270,7 +1329,7 @@ export function generateStandaloneWebHtml(report: ReportData): string {
       </ul>`
       : '';
 
-  const conclusionTablesHtml = (report.conclusion.tables ?? []).map(renderHtmlTable).join('\n    ');
+  const conclusionTablesHtml = conclusionRendered.remainingTablesHtml;
 
   const conclusionActionHtml = report.conclusion.concreteAction
     ? `<div class="os-action-box">
@@ -1558,8 +1617,10 @@ export function generateStandaloneWebHtml(report: ReportData): string {
     }
     .os-muted { color: var(--os-muted); }
     .os-prose h4 {
-      margin: 1.15rem 0 0.4rem;
-      font-size: 1.02rem;
+      margin: 1.3rem 0 0.45rem;
+      padding-bottom: 0.25rem;
+      border-bottom: 1px solid #E7EEEA;
+      font-size: 1.08rem;
       color: var(--os-green);
     }
     .os-code-block {
@@ -1633,7 +1694,7 @@ export function generateStandaloneWebHtml(report: ReportData): string {
       ${report.introduction.subtitle ? `<p class="os-subtitle">${escapeHtml(report.introduction.subtitle)}</p>` : ''}
       ${prioritiesHtml}
       <div class="os-prose">
-        ${report.introduction.paragraphs.map((p) => renderProseParagraphHtml(p)).filter(Boolean).join('\n        ')}
+        ${introRendered.html}
       </div>
       ${introBulletsHtml}
       ${introTablesHtml}
@@ -1651,7 +1712,7 @@ export function generateStandaloneWebHtml(report: ReportData): string {
     ${showConclusion ? `<section id="conclusie" class="os-conclusion">
       <h2>${escapeHtml(report.conclusion.title)}</h2>
       <div class="os-prose">
-        ${report.conclusion.paragraphs.map((p) => renderProseParagraphHtml(p)).filter(Boolean).join('\n        ')}
+        ${conclusionRendered.html}
       </div>
       ${conclusionBulletsHtml}
       ${conclusionTablesHtml}

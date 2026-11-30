@@ -67,13 +67,15 @@ export function buildLiteralVerifiedPriorities(
   }
 
   for (const para of report.introduction.paragraphs) {
+    if (/^\[\[OS_TABLE_\d+\]\]$/.test(para.trim())) continue;
     const firstSentence = para.split(/(?<=[.!?])\s+/)[0]?.trim();
     if (firstSentence) tryAdd(firstSentence);
   }
 
   for (const item of report.items) {
     if (candidates.length >= 3) break;
-    const firstSentence = item.proseParagraphs[0]?.split(/(?<=[.!?])\s+/)[0]?.trim();
+    const firstProse = item.proseParagraphs.find((p) => !/^\[\[OS_TABLE_\d+\]\]$/.test(p.trim()));
+    const firstSentence = firstProse?.split(/(?<=[.!?])\s+/)[0]?.trim();
     if (firstSentence) {
       tryAdd(`${item.title}: ${firstSentence}`);
     }

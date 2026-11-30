@@ -351,10 +351,10 @@ export function EditorPanel({
               >
                 <div className="min-w-0">
                   <p className="text-[11px] font-semibold text-[#143627]">
-                    PDF of grafiek-afbeelding meenemen
+                    Markdown (.md), PDF of afbeelding meenemen
                   </p>
                   <p className="text-[10.5px] text-slate-600 leading-snug">
-                    Leest tekst, tabellen én visuele statistieken uit naar het tekstvak hieronder.
+                    Laadt .md-exports direct zonder API-verbruik, of leest tabellen en grafieken uit PDF/foto.
                   </p>
                 </div>
                 <label
@@ -373,13 +373,13 @@ export function EditorPanel({
                   ) : (
                     <>
                       <Upload className="w-3.5 h-3.5 text-[#143627]" />
-                      <span>PDF / foto kiezen</span>
+                      <span>Bestand kiezen</span>
                     </>
                   )}
                   <input
                     id="pdf-import-input"
                     type="file"
-                    accept=".pdf,application/pdf,image/png,image/jpeg,image/webp"
+                    accept=".md,.markdown,.txt,.pdf,application/pdf,image/png,image/jpeg,image/webp"
                     disabled={isExtractingPdf || isGenerating}
                     onChange={(e) => {
                       const file = e.target.files?.[0];
