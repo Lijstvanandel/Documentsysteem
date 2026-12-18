@@ -230,12 +230,15 @@ export default function App() {
             issuer?: string;
             clientId?: string;
             redirectUri?: string;
+            explicitRedirectUri?: boolean;
           } | null,
         ) => {
           if (!mounted || !cfg) return;
           if (cfg.issuer) setSsoIssuer(cfg.issuer);
           if (cfg.clientId) setSsoClientId(cfg.clientId);
-          if (typeof window !== 'undefined' && window.location?.origin) {
+          if (cfg.explicitRedirectUri && cfg.redirectUri) {
+            setSsoRedirectUri(cfg.redirectUri);
+          } else if (typeof window !== 'undefined' && window.location?.origin) {
             setSsoRedirectUri(resolveOslRedirectUri());
           } else if (cfg.redirectUri) {
             setSsoRedirectUri(cfg.redirectUri);
@@ -376,8 +379,10 @@ export default function App() {
           setSsoClientId(activeClientId);
         }
 
-        const redirectUri = resolveOslRedirectUri();
-        setSsoRedirectUri(redirectUri);
+        const redirectUri = ssoRedirectUri || resolveOslRedirectUri();
+        if (!ssoRedirectUri) {
+          setSsoRedirectUri(redirectUri);
+        }
         savePendingPkceFlow({
           codeVerifier: pkce.codeVerifier,
           state: pkce.state,
@@ -435,7 +440,7 @@ export default function App() {
         );
       }
     },
-    [ssoClientId, ssoIssuer, stopPopupPolling],
+    [ssoClientId, ssoIssuer, ssoRedirectUri, stopPopupPolling],
   );
 
   const handleSsoLogout = useCallback(async () => {

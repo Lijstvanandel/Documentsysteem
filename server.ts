@@ -2414,6 +2414,7 @@ async function startServer() {
 
   app.get('/api/auth/config', (req, res) => {
     const appUrlEnv = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+    const explicitRedirectUri = (process.env.OSL_SSO_REDIRECT_URI || '').trim();
     const proto =
       (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim() ||
       req.protocol ||
@@ -2427,13 +2428,73 @@ async function startServer() {
       issuer: OSL_ISSUER,
       clientId: OSL_CLIENT_ID,
       scope: OSL_SSO_SCOPE,
-      redirectUri: `${detectedOrigin}/sso/callback`,
+      redirectUri: explicitRedirectUri || `${detectedOrigin}/sso/callback`,
+      explicitRedirectUri: Boolean(explicitRedirectUri),
       authorizeEndpoint: `${OSL_ISSUER}/authorize`,
       tokenEndpoint: `${OSL_ISSUER}/api/auth/token`,
       verifyEndpoint: `${OSL_ISSUER}/api/auth/verify`,
       userinfoEndpoint: `${OSL_ISSUER}/api/auth/userinfo`,
       logoutEndpoint: `${OSL_ISSUER}/sso/logout`,
     });
+  });
+
+  app.get('/api/auth/osl/preflight', async (req, res) => {
+    const redirectUri =
+      typeof req.query.redirect_uri === 'string' ? req.query.redirect_uri.trim() : '';
+    const clientId =
+      typeof req.query.client_id === 'string' && req.query.client_id.trim()
+        ? req.query.client_id.trim()
+        : OSL_CLIENT_ID;
+
+    if (!redirectUri) {
+      res.status(400).json({ allowed: false, error: 'Ontbrekende redirect_uri parameter.' });
+      return;
+    }
+
+    try {
+      const parsed = new URL(redirectUri);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        throw new Error('Invalid protocol');
+      }
+    } catch {
+      res.status(400).json({ allowed: false, error: 'Ongeldige redirect_uri parameter.' });
+      return;
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 6000);
+    try {
+      const params = new URLSearchParams({
+        client_id: clientId,
+        redirect_uri: redirectUri,
+      });
+      const upstream = await fetch(`${OSL_ISSUER}/api/sso/client-info?${params.toString()}`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      });
+      const data = (await upstream.json().catch(() => ({}))) as {
+        allowed?: boolean;
+        error?: string;
+        name?: string;
+      };
+      res.json({
+        allowed: Boolean(upstream.ok && data.allowed),
+        error: typeof data.error === 'string' ? data.error : null,
+        name: typeof data.name === 'string' ? data.name : null,
+        redirectUri,
+        clientId,
+      });
+    } catch {
+      res.json({
+        allowed: true,
+        error: null,
+        redirectUri,
+        clientId,
+      });
+    } finally {
+      clearTimeout(timeout);
+    }
   });
 
   // Standalone / popup OAuth callback route (/sso/callback) that posts code+state back to opener or SPA root

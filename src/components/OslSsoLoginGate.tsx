@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   Check,
   Code2,
   Copy,
@@ -6,9 +7,10 @@ import {
   KeyRound,
   Loader2,
   Lock,
+  RefreshCw,
   ShieldCheck,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   OSL_SSO_DEFAULT_CLIENT_ID,
   OSL_SSO_ISSUER,
@@ -35,6 +37,35 @@ export function OslSsoLoginGate({
   );
   const [showTechDetails, setShowTechDetails] = useState(false);
   const [copiedUri, setCopiedUri] = useState(false);
+  const [preflightStatus, setPreflightStatus] = useState<{
+    checked: boolean;
+    allowed: boolean;
+    error: string | null;
+  }>({ checked: false, allowed: true, error: null });
+
+  const runPreflightCheck = useCallback(async () => {
+    if (!redirectUri) return;
+    try {
+      const params = new URLSearchParams({
+        client_id: customClientId.trim() || OSL_SSO_DEFAULT_CLIENT_ID,
+        redirect_uri: redirectUri,
+      });
+      const res = await fetch(`/api/auth/osl/preflight?${params.toString()}`);
+      if (!res.ok) return;
+      const data = (await res.json()) as { allowed?: boolean; error?: string | null };
+      setPreflightStatus({
+        checked: true,
+        allowed: Boolean(data.allowed),
+        error: data.error ?? null,
+      });
+    } catch {
+      // Ignore network error during diagnostic preflight
+    }
+  }, [customClientId, redirectUri]);
+
+  useEffect(() => {
+    void runPreflightCheck();
+  }, [runPreflightCheck]);
 
   const handleCopyRedirectUri = async () => {
     try {
@@ -87,6 +118,60 @@ export function OslSsoLoginGate({
               .
             </p>
           </div>
+
+          {preflightStatus.checked && !preflightStatus.allowed && (
+            <div
+              role="status"
+              className="p-3.5 text-xs text-amber-950 bg-amber-50 border border-amber-300 rounded-md space-y-2 leading-relaxed"
+            >
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                <div className="space-y-1 min-w-0">
+                  <strong className="font-bold block">
+                    Domein nog niet vrijgegeven op de OSL SSO-server
+                  </strong>
+                  <p className="text-amber-900">
+                    De centrale SSO op <span className="font-semibold">onafhankelijksteenwijkerland.nl</span>{' '}
+                    accepteert deze terugkeer-URL nog niet op haar allowlist. Voeg onderstaande
+                    Redirect URI (of het bijbehorende subdomein) toe in de OSL SSO-configuratie,
+                    of open de app op een reeds vrijgegeven OSL-domein:
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <code className="flex-1 px-2 py-1 text-[11px] font-mono bg-white border border-amber-300 rounded text-slate-800 break-all">
+                  {redirectUri}
+                </code>
+                <button
+                  type="button"
+                  onClick={handleCopyRedirectUri}
+                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-amber-950 bg-white border border-amber-300 rounded hover:bg-amber-100 shrink-0 cursor-pointer"
+                >
+                  {copiedUri ? (
+                    <>
+                      <Check className="w-3 h-3 text-emerald-700" />
+                      <span>Gekopieerd</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3 h-3" />
+                      <span>Kopieer</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void runPreflightCheck();
+                  }}
+                  title="Controleer opnieuw bij onafhankelijksteenwijkerland.nl"
+                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-amber-950 bg-white border border-amber-300 rounded hover:bg-amber-100 shrink-0 cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                </button>
+              </div>
+            </div>
+          )}
 
           {errorMessage && (
             <div
