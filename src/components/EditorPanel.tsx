@@ -19,6 +19,7 @@ import type {
   ReportMetadata,
 } from '../types/report';
 import { normalizeConsensusPercentage, normalizeReportData } from '../utils/reportHelpers';
+import { ProseWithImagesEditor } from './ProseWithImagesEditor';
 import { QualityControlPanel } from './QualityControlPanel';
 
 interface EditorPanelProps {
@@ -650,29 +651,21 @@ export function EditorPanel({
                       className="w-full px-2.5 py-1.5 text-xs border border-[#D9E2DD] rounded bg-white leading-relaxed"
                     />
                   </div>
-                  <div>
-                    <label htmlFor="intro-paragraphs" className="block text-[11px] font-medium text-slate-600 mb-1">
-                      Alinea&apos;s (gescheiden door lege regel)
-                    </label>
-                    <textarea
-                      id="intro-paragraphs"
-                      rows={4}
-                      value={report.introduction.paragraphs.join('\n\n')}
-                      onChange={(e) =>
-                        onChangeReport((prev) => ({
-                          ...prev,
-                          introduction: {
-                            ...prev.introduction,
-                            paragraphs: e.target.value
-                              .split(/\n\s*\n/)
-                              .map((p) => p.trim())
-                              .filter(Boolean),
-                          },
-                        }))
-                      }
-                      className="w-full px-2.5 py-1.5 text-xs border border-[#D9E2DD] rounded bg-white leading-relaxed"
-                    />
-                  </div>
+                  <ProseWithImagesEditor
+                    id="intro-paragraphs"
+                    label="Alinea's (gescheiden door lege regel)"
+                    rows={4}
+                    paragraphs={report.introduction.paragraphs}
+                    onChangeParagraphs={(nextParagraphs) =>
+                      onChangeReport((prev) => ({
+                        ...prev,
+                        introduction: {
+                          ...prev.introduction,
+                          paragraphs: nextParagraphs,
+                        },
+                      }))
+                    }
+                  />
                 </div>
 
                 {/* Items accordion */}
@@ -882,30 +875,19 @@ export function EditorPanel({
                               />
                             </div>
 
-                            {/* Lopende analyseproza */}
-                            <div>
-                              <label
-                                htmlFor={`item-prose-${idx}`}
-                                className="block text-[11px] font-medium text-slate-600 mb-1"
-                              >
-                                Analyseproza (hoofdkolom, alinea&apos;s scheiden met lege regel)
-                              </label>
-                              <textarea
-                                id={`item-prose-${idx}`}
-                                rows={4}
-                                value={item.proseParagraphs.join('\n\n')}
-                                onChange={(e) =>
-                                  updateItem(idx, (prev) => ({
-                                    ...prev,
-                                    proseParagraphs: e.target.value
-                                      .split(/\n\s*\n/)
-                                      .map((p) => p.trim())
-                                      .filter(Boolean),
-                                  }))
-                                }
-                                className="w-full px-2 py-1.5 text-xs border border-[#D9E2DD] rounded leading-relaxed"
-                              />
-                            </div>
+                            {/* Lopende analyseproza met afbeelding-upload & plakken */}
+                            <ProseWithImagesEditor
+                              id={`item-prose-${idx}`}
+                              label="Analyseproza (hoofdkolom, alinea's scheiden met lege regel)"
+                              rows={5}
+                              paragraphs={item.proseParagraphs}
+                              onChangeParagraphs={(nextParagraphs) =>
+                                updateItem(idx, (prev) => ({
+                                  ...prev,
+                                  proseParagraphs: nextParagraphs,
+                                }))
+                              }
+                            />
 
                             {/* Marge-annotaties & Pull-quotes */}
                             {item.marginNotes.length > 0 && (
@@ -1006,23 +988,20 @@ export function EditorPanel({
                 {/* Conclusion & Action box quick edit */}
                 <div className="border border-[#D9E2DD] rounded-md p-3 space-y-2 bg-[#F8FAFC]">
                   <h3 className="text-xs font-bold text-[#143627]">Conclusie &amp; Actiekader</h3>
-                  <textarea
-                    aria-label="Conclusie alinea's"
+                  <ProseWithImagesEditor
+                    id="conclusion-paragraphs"
+                    label="Conclusie alinea's (gescheiden door lege regel)"
                     rows={4}
-                    value={report.conclusion.paragraphs.join('\n\n')}
-                    onChange={(e) =>
+                    paragraphs={report.conclusion.paragraphs}
+                    onChangeParagraphs={(nextParagraphs) =>
                       onChangeReport((prev) => ({
                         ...prev,
                         conclusion: {
                           ...prev.conclusion,
-                          paragraphs: e.target.value
-                            .split(/\n\s*\n/)
-                            .map((p) => p.trim())
-                            .filter(Boolean),
+                          paragraphs: nextParagraphs,
                         },
                       }))
                     }
-                    className="w-full px-2.5 py-1.5 text-xs border border-[#D9E2DD] rounded bg-white leading-relaxed"
                   />
                   {report.conclusion.concreteAction && (
                     <div className="space-y-1.5 pt-1">

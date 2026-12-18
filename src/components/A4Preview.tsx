@@ -194,7 +194,7 @@ function ProseParagraphList({
           const rawAlt = imageMatch[1].trim();
           const isMeaningfulCaption =
             rawAlt.length > 0 &&
-            rawAlt.length <= 100 &&
+            rawAlt.length <= 180 &&
             !/^(?:image\d*|afbeelding\s*\d*|illustratie(?:\s+bij\s+onderzoeksrapport)?|figuur\s*\d*)$/i.test(
               rawAlt,
             );

@@ -148,7 +148,7 @@ export function renderProseParagraphHtml(paragraph: string): string {
     const altText = imageMatch[1].trim();
     const isMeaningfulCaption =
       altText.length > 0 &&
-      altText.length <= 100 &&
+      altText.length <= 180 &&
       !/^(?:image\d*|afbeelding\s*\d*|illustratie(?:\s+bij\s+onderzoeksrapport)?|figuur\s*\d*)$/i.test(
         altText,
       );
