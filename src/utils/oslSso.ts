@@ -3,6 +3,8 @@ import type { ReportData } from '../types/report';
 export const OSL_SSO_ISSUER = 'https://onafhankelijksteenwijkerland.nl';
 export const OSL_SSO_DEFAULT_CLIENT_ID = 'rapportage-studio';
 export const OSL_SSO_SCOPE = 'openid profile email export:csv export:json';
+const PKCE_STORAGE_KEY = 'osl_sso_pending_pkce_v1';
+const PKCE_TTL_MS = 10 * 60 * 1000;
 
 export interface OslSsoUserClaims {
   sub: string;
@@ -28,6 +30,17 @@ export interface OslSsoTokenResponse {
 }
 
 export type PendingExportAction = 'csv' | 'json' | 'html' | 'pdf' | null;
+
+export interface PendingPkceFlow {
+  codeVerifier: string;
+  state: string;
+  redirectUri: string;
+  clientId: string;
+  pendingAction: PendingExportAction;
+  createdAt: number;
+}
+
+let inMemoryPkceFlow: PendingPkceFlow | null = null;
 
 function toBase64Url(bytes: Uint8Array): string {
   let binary = '';
@@ -76,6 +89,71 @@ export async function createPkcePair(): Promise<{
   return { codeVerifier, codeChallenge, state };
 }
 
+export function savePendingPkceFlow(flow: Omit<PendingPkceFlow, 'createdAt'>): PendingPkceFlow {
+  const entry: PendingPkceFlow = {
+    ...flow,
+    createdAt: Date.now(),
+  };
+  inMemoryPkceFlow = entry;
+  try {
+    if (typeof globalThis.sessionStorage !== 'undefined') {
+      globalThis.sessionStorage.setItem(PKCE_STORAGE_KEY, JSON.stringify(entry));
+    }
+  } catch {
+    // Ignore restricted storage in sandboxed iframes; in-memory fallback remains active
+  }
+  return entry;
+}
+
+export function readPendingPkceFlow(): PendingPkceFlow | null {
+  let candidate = inMemoryPkceFlow;
+  if (!candidate) {
+    try {
+      if (typeof globalThis.sessionStorage !== 'undefined') {
+        const raw = globalThis.sessionStorage.getItem(PKCE_STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw) as Partial<PendingPkceFlow>;
+          if (
+            typeof parsed.codeVerifier === 'string' &&
+            typeof parsed.state === 'string' &&
+            typeof parsed.redirectUri === 'string' &&
+            typeof parsed.clientId === 'string' &&
+            typeof parsed.createdAt === 'number'
+          ) {
+            candidate = {
+              codeVerifier: parsed.codeVerifier,
+              state: parsed.state,
+              redirectUri: parsed.redirectUri,
+              clientId: parsed.clientId,
+              pendingAction: parsed.pendingAction ?? null,
+              createdAt: parsed.createdAt,
+            };
+          }
+        }
+      }
+    } catch {
+      candidate = null;
+    }
+  }
+  if (!candidate) return null;
+  if (Date.now() - candidate.createdAt > PKCE_TTL_MS) {
+    clearPendingPkceFlow();
+    return null;
+  }
+  return candidate;
+}
+
+export function clearPendingPkceFlow(): void {
+  inMemoryPkceFlow = null;
+  try {
+    if (typeof globalThis.sessionStorage !== 'undefined') {
+      globalThis.sessionStorage.removeItem(PKCE_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage cleanup errors
+  }
+}
+
 export function isEmbeddedContext(): boolean {
   if (typeof window === 'undefined') return false;
   try {
@@ -85,6 +163,14 @@ export function isEmbeddedContext(): boolean {
   } catch {
     return true;
   }
+}
+
+export function resolveOslRedirectUri(fallbackOrigin?: string): string {
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    return `${window.location.origin.replace(/\/+$/, '')}/sso/callback`;
+  }
+  const base = (fallbackOrigin || OSL_SSO_ISSUER).replace(/\/+$/, '');
+  return `${base}/sso/callback`;
 }
 
 export function buildOslAuthorizeUrl(params: {
@@ -152,12 +238,12 @@ export function normalizeOslUserClaims(
   const src = { ...(fallbackUser ?? {}), ...(raw ?? {}) } as Record<string, unknown>;
   const scopeStr =
     typeof src.scope === 'string'
-      ? src.scope
+      ? src.scope.trim()
       : Array.isArray(src.scopes)
         ? src.scopes.filter((s): s is string => typeof s === 'string').join(' ')
-        : OSL_SSO_SCOPE;
+        : '';
   const scopesList = Array.isArray(src.scopes)
-    ? src.scopes.filter((s): s is string => typeof s === 'string')
+    ? src.scopes.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
     : scopeStr
         .split(/\s+/)
         .map((s) => s.trim())
@@ -179,13 +265,182 @@ export function normalizeOslUserClaims(
           : typeof src.email === 'string'
             ? src.email
             : 'OSL Gebruiker',
-    role: typeof src.role === 'string' ? src.role : 'member',
-    is_member: typeof src.is_member === 'boolean' ? src.is_member : true,
+    role: typeof src.role === 'string' ? src.role : undefined,
+    is_member: typeof src.is_member === 'boolean' ? src.is_member : undefined,
     membership_state:
-      typeof src.membership_state === 'string' ? src.membership_state : 'active',
+      typeof src.membership_state === 'string' ? src.membership_state : undefined,
     scope: scopeStr,
     scopes: scopesList,
   };
+}
+
+function shouldFallbackToDirectOslEndpoint(status: number): boolean {
+  return status === 404 || status === 405 || status >= 500;
+}
+
+async function postTokenPayloadWithFallback(
+  payload: Record<string, string>,
+  options?: {
+    issuer?: string;
+    proxyEndpoint?: string;
+    fetchImpl?: typeof fetch;
+  },
+): Promise<OslSsoTokenResponse> {
+  const fetchFn = options?.fetchImpl ?? fetch;
+  const baseIssuer = (options?.issuer || OSL_SSO_ISSUER).replace(/\/+$/, '');
+  const proxyUrl = options?.proxyEndpoint || '/api/auth/osl/token';
+  const directUrl = `${baseIssuer}/api/auth/token`;
+
+  const attempt = async (
+    url: string,
+  ): Promise<{
+    ok: boolean;
+    status: number;
+    data: Partial<OslSsoTokenResponse> & { error?: string; error_description?: string };
+    networkError?: Error;
+  }> => {
+    try {
+      const res = await fetchFn(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify(payload),
+      });
+      const rawText = await res.text();
+      let data: Partial<OslSsoTokenResponse> & { error?: string; error_description?: string } = {};
+      try {
+        data = rawText ? (JSON.parse(rawText) as typeof data) : {};
+      } catch {
+        data = { error: `OSL token-omwisseling mislukt (HTTP ${res.status})` };
+      }
+      return { ok: res.ok, status: res.status, data };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 0,
+        data: {},
+        networkError: err instanceof Error ? err : new Error('Netwerkfout bij token-omwisseling'),
+      };
+    }
+  };
+
+  const first = await attempt(proxyUrl);
+  if (first.ok && typeof first.data.access_token === 'string' && first.data.access_token) {
+    return first.data as OslSsoTokenResponse;
+  }
+
+  // Genuine 400/401/403 from OSL must not trigger a second attempt (prevents double-spending single-use code)
+  if (!first.networkError && !shouldFallbackToDirectOslEndpoint(first.status)) {
+    throw new Error(
+      first.data.error_description ||
+        first.data.error ||
+        `OSL token-omwisseling mislukt (HTTP ${first.status})`,
+    );
+  }
+
+  const fallback = await attempt(directUrl);
+  if (fallback.ok && typeof fallback.data.access_token === 'string' && fallback.data.access_token) {
+    return fallback.data as OslSsoTokenResponse;
+  }
+
+  if (fallback.networkError) {
+    throw new Error(
+      `Kon geen verbinding maken met het OSL token-endpoint (${fallback.networkError.message}).`,
+    );
+  }
+
+  throw new Error(
+    fallback.data.error_description ||
+      fallback.data.error ||
+      `OSL token-omwisseling mislukt (HTTP ${fallback.status})`,
+  );
+}
+
+export async function exchangeOslAuthorizationCode(params: {
+  code: string;
+  codeVerifier: string;
+  redirectUri: string;
+  clientId: string;
+  issuer?: string;
+  proxyEndpoint?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<OslSsoTokenResponse> {
+  return postTokenPayloadWithFallback(
+    {
+      grant_type: 'authorization_code',
+      code: params.code,
+      code_verifier: params.codeVerifier,
+      redirect_uri: params.redirectUri,
+      client_id: params.clientId,
+    },
+    {
+      issuer: params.issuer,
+      proxyEndpoint: params.proxyEndpoint,
+      fetchImpl: params.fetchImpl,
+    },
+  );
+}
+
+export async function refreshOslAccessToken(params: {
+  refreshToken: string;
+  clientId: string;
+  issuer?: string;
+  proxyEndpoint?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<OslSsoTokenResponse> {
+  return postTokenPayloadWithFallback(
+    {
+      grant_type: 'refresh_token',
+      refresh_token: params.refreshToken,
+      client_id: params.clientId,
+    },
+    {
+      issuer: params.issuer,
+      proxyEndpoint: params.proxyEndpoint,
+      fetchImpl: params.fetchImpl,
+    },
+  );
+}
+
+export async function revokeOslSession(params: {
+  accessToken: string;
+  issuer?: string;
+  proxyEndpoint?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<void> {
+  const fetchFn = params.fetchImpl ?? fetch;
+  const baseIssuer = (params.issuer || OSL_SSO_ISSUER).replace(/\/+$/, '');
+  const proxyUrl = params.proxyEndpoint || '/api/auth/osl/logout';
+  const directUrl = `${baseIssuer}/api/auth/logout`;
+
+  try {
+    const res = await fetchFn(proxyUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${params.accessToken}`,
+        Accept: 'application/json',
+      },
+    });
+    if (res.ok || !shouldFallbackToDirectOslEndpoint(res.status)) {
+      return;
+    }
+  } catch {
+    // Fallback to direct OSL logout endpoint
+  }
+
+  try {
+    await fetchFn(directUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${params.accessToken}`,
+        Accept: 'application/json',
+      },
+    });
+  } catch {
+    // Best-effort upstream logout
+  }
 }
 
 function escapeCsvField(value: string): string {

@@ -4,11 +4,16 @@ import { DEMO_REPORT_DATA } from '../data/demoReport';
 import {
   buildOslAuthorizeUrl,
   buildOslLogoutUrl,
+  clearPendingPkceFlow,
   computePkceS256Challenge,
   createPkcePair,
+  exchangeOslAuthorizationCode,
   normalizeOslUserClaims,
   OSL_SSO_ISSUER,
   OSL_SSO_SCOPE,
+  readPendingPkceFlow,
+  refreshOslAccessToken,
+  savePendingPkceFlow,
   serializeReportDatasetToCsv,
 } from './oslSso';
 
@@ -62,7 +67,7 @@ test('createPkcePair and buildOslAuthorizeUrl generate valid OSL SSO PKCE S256 U
   );
 });
 
-test('normalizeOslUserClaims extracts OSL token claims and export scopes', () => {
+test('normalizeOslUserClaims extracts OSL token claims and fails closed when scopes are absent', () => {
   const claims = normalizeOslUserClaims({
     sub: 'user-42',
     id: 42,
@@ -80,6 +85,121 @@ test('normalizeOslUserClaims extracts OSL token claims and export scopes', () =>
   assert.equal(claims.is_member, true);
   assert.ok(claims.scopes?.includes('export:csv'));
   assert.ok(claims.scopes?.includes('export:json'));
+
+  const minimalClaims = normalizeOslUserClaims({
+    sub: 'guest-1',
+    name: 'Gast',
+  });
+  assert.deepEqual(minimalClaims.scopes, []);
+  assert.equal(minimalClaims.scope, '');
+  assert.equal(minimalClaims.is_member, undefined);
+});
+
+test('exchangeOslAuthorizationCode falls back to direct OSL token endpoint on 404/5xx without losing code', async () => {
+  const calledUrls: string[] = [];
+  const mockFetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    calledUrls.push(url);
+    if (url === '/api/auth/osl/token') {
+      return new Response('Not Found', { status: 404 });
+    }
+    if (url === `${OSL_SSO_ISSUER}/api/auth/token`) {
+      return new Response(
+        JSON.stringify({
+          access_token: 'direct-access-token',
+          token_type: 'Bearer',
+          expires_in: 3600,
+          scope: OSL_SSO_SCOPE,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  }) as typeof fetch;
+
+  const result = await exchangeOslAuthorizationCode({
+    code: 'auth-code-123',
+    codeVerifier: 'verifier-xyz',
+    redirectUri: 'https://rapportage.onafhankelijksteenwijkerland.nl/sso/callback',
+    clientId: 'rapportage-studio',
+    fetchImpl: mockFetch,
+  });
+
+  assert.equal(result.access_token, 'direct-access-token');
+  assert.deepEqual(calledUrls, ['/api/auth/osl/token', `${OSL_SSO_ISSUER}/api/auth/token`]);
+});
+
+test('exchangeOslAuthorizationCode does NOT retry on genuine OSL 400/401 error', async () => {
+  const calledUrls: string[] = [];
+  const mockFetch = (async (input: string | URL | Request) => {
+    calledUrls.push(String(input));
+    return new Response(
+      JSON.stringify({ error: 'invalid_grant', error_description: 'Code verlopen' }),
+      { status: 400, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  await assert.rejects(
+    () =>
+      exchangeOslAuthorizationCode({
+        code: 'expired-code',
+        codeVerifier: 'verifier-xyz',
+        redirectUri: 'https://rapportage.onafhankelijksteenwijkerland.nl/sso/callback',
+        clientId: 'rapportage-studio',
+        fetchImpl: mockFetch,
+      }),
+    /Code verlopen/,
+  );
+
+  assert.deepEqual(calledUrls, ['/api/auth/osl/token']);
+});
+
+test('refreshOslAccessToken falls back to direct OSL token endpoint on 404', async () => {
+  const calledUrls: string[] = [];
+  const mockFetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    calledUrls.push(url);
+    if (url === '/api/auth/osl/token') {
+      return new Response('Not Found', { status: 404 });
+    }
+    return new Response(
+      JSON.stringify({
+        access_token: 'refreshed-access-token',
+        token_type: 'Bearer',
+        refresh_token: 'next-refresh-token',
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }) as typeof fetch;
+
+  const refreshed = await refreshOslAccessToken({
+    refreshToken: 'old-refresh-token',
+    clientId: 'rapportage-studio',
+    fetchImpl: mockFetch,
+  });
+
+  assert.equal(refreshed.access_token, 'refreshed-access-token');
+  assert.deepEqual(calledUrls, ['/api/auth/osl/token', `${OSL_SSO_ISSUER}/api/auth/token`]);
+});
+
+test('pending PKCE flow can be saved, read, and cleared cleanly', () => {
+  clearPendingPkceFlow();
+  assert.equal(readPendingPkceFlow(), null);
+
+  savePendingPkceFlow({
+    codeVerifier: 'verifier-1',
+    state: 'state-1',
+    redirectUri: 'https://rapportage.onafhankelijksteenwijkerland.nl/sso/callback',
+    clientId: 'rapportage-studio',
+    pendingAction: 'csv',
+  });
+
+  const restored = readPendingPkceFlow();
+  assert.equal(restored?.state, 'state-1');
+  assert.equal(restored?.pendingAction, 'csv');
+
+  clearPendingPkceFlow();
+  assert.equal(readPendingPkceFlow(), null);
 });
 
 test('serializeReportDatasetToCsv serializes report tables into semicolon-separated CSV', () => {

@@ -29,13 +29,21 @@ import {
 import { parseMarkdownLocally } from './utils/localMarkdownParser';
 import {
   buildOslAuthorizeUrl,
+  buildOslLogoutUrl,
+  clearPendingPkceFlow,
   createPkcePair,
+  decodeJwtPayloadUnsafe,
+  exchangeOslAuthorizationCode,
   isEmbeddedContext,
   normalizeOslUserClaims,
   OSL_SSO_DEFAULT_CLIENT_ID,
   OSL_SSO_ISSUER,
   OSL_SSO_SCOPE,
-  type OslSsoTokenResponse,
+  readPendingPkceFlow,
+  refreshOslAccessToken,
+  resolveOslRedirectUri,
+  revokeOslSession,
+  savePendingPkceFlow,
   type OslSsoUserClaims,
   type PendingExportAction,
 } from './utils/oslSso';
@@ -61,28 +69,27 @@ export default function App() {
     { totalPages: number; overflowDetected: boolean } | undefined
   >(undefined);
 
-  // Centrale OSL SSO state (Bearer token kept strictly in React memory)
+  // Centrale OSL SSO state (Bearer & refresh tokens kept strictly in React memory)
   const [ssoAccessToken, setSsoAccessToken] = useState<string | null>(null);
   const [ssoUser, setSsoUser] = useState<OslSsoUserClaims | null>(null);
   const [ssoIssuer, setSsoIssuer] = useState<string>(OSL_SSO_ISSUER);
   const [ssoClientId, setSsoClientId] = useState<string>(OSL_SSO_DEFAULT_CLIENT_ID);
-  const [ssoRedirectUri, setSsoRedirectUri] = useState<string>(() =>
-    typeof window !== 'undefined'
-      ? `${window.location.origin}/sso/callback`
-      : 'https://onafhankelijksteenwijkerland.nl/sso/callback',
-  );
+  const [ssoRedirectUri, setSsoRedirectUri] = useState<string>(() => resolveOslRedirectUri());
   const [isSsoLoggingIn, setIsSsoLoggingIn] = useState<boolean>(false);
   const [ssoErrorMessage, setSsoErrorMessage] = useState<string | null>(null);
 
-  // PKCE verifier + state + pending export action held in memory ref
-  const pkceFlowRef = useRef<{
-    codeVerifier: string;
-    state: string;
-    redirectUri: string;
-    clientId: string;
-    pendingAction: PendingExportAction;
-  } | null>(null);
+  const ssoRefreshTokenRef = useRef<string | null>(null);
+  const popupRef = useRef<Window | null>(null);
+  const popupPollTimerRef = useRef<number | null>(null);
+  const handledUrlCallbackRef = useRef<boolean>(false);
   const pendingExportAfterAuthRef = useRef<PendingExportAction>(null);
+
+  const stopPopupPolling = useCallback(() => {
+    if (popupPollTimerRef.current !== null) {
+      window.clearInterval(popupPollTimerRef.current);
+      popupPollTimerRef.current = null;
+    }
+  }, []);
 
   const handlePaginationMeasured = useCallback(
     (sync: { totalPages: number; overflowDetected: boolean }) => {
@@ -105,32 +112,75 @@ export default function App() {
   const blockingIssuesCount = getBlockingIssuesCount(integrityCheck, pipelineMode);
 
   const getAuthHeaders = useCallback(
-    (extraHeaders?: Record<string, string>): Record<string, string> => {
+    (extraHeaders?: Record<string, string>, tokenOverride?: string): Record<string, string> => {
       const headers: Record<string, string> = { ...(extraHeaders ?? {}) };
-      if (ssoAccessToken) {
-        headers.Authorization = `Bearer ${ssoAccessToken}`;
+      const token = tokenOverride ?? ssoAccessToken;
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
       }
       return headers;
     },
     [ssoAccessToken],
   );
 
+  const applyTokenResponse = useCallback(
+    (data: {
+      access_token: string;
+      refresh_token?: string;
+      scope?: string;
+      user?: Partial<OslSsoUserClaims>;
+    }) => {
+      const jwtClaims = decodeJwtPayloadUnsafe(data.access_token);
+      const mergedRaw: Record<string, unknown> = {
+        ...(jwtClaims ?? {}),
+        ...(typeof data.scope === 'string' ? { scope: data.scope } : {}),
+        ...(data.user && typeof data.user === 'object' ? data.user : {}),
+      };
+      const claims = normalizeOslUserClaims(mergedRaw);
+      setSsoAccessToken(data.access_token);
+      setSsoUser(claims);
+      if (typeof data.refresh_token === 'string' && data.refresh_token.trim()) {
+        ssoRefreshTokenRef.current = data.refresh_token.trim();
+      }
+      setSsoErrorMessage(null);
+      return claims;
+    },
+    [],
+  );
+
+  const tryRefreshOslSession = useCallback(async (): Promise<string | null> => {
+    const refreshToken = ssoRefreshTokenRef.current;
+    if (!refreshToken) return null;
+    try {
+      const refreshed = await refreshOslAccessToken({
+        refreshToken,
+        clientId: ssoClientId || OSL_SSO_DEFAULT_CLIENT_ID,
+        issuer: ssoIssuer,
+      });
+      applyTokenResponse(refreshed);
+      return refreshed.access_token;
+    } catch {
+      ssoRefreshTokenRef.current = null;
+      return null;
+    }
+  }, [applyTokenResponse, ssoClientId, ssoIssuer]);
+
   const exchangeAuthorizationCode = useCallback(
     async (params: {
       code: string;
       state: string;
-      expectedState?: string;
-      codeVerifier?: string;
-      redirectUri?: string;
-      clientId?: string;
     }) => {
-      const activeFlow = pkceFlowRef.current;
-      const expectedState = params.expectedState ?? activeFlow?.state;
-      const codeVerifier = params.codeVerifier ?? activeFlow?.codeVerifier;
-      const redirectUri = params.redirectUri ?? activeFlow?.redirectUri ?? ssoRedirectUri;
-      const clientId = params.clientId ?? activeFlow?.clientId ?? ssoClientId;
+      const activeFlow = readPendingPkceFlow();
+      if (!activeFlow) {
+        setSsoErrorMessage(
+          'PKCE-sessie ontbreekt of is verlopen. Klik opnieuw op "Inloggen met OSL SSO-account".',
+        );
+        setIsSsoLoggingIn(false);
+        return;
+      }
 
-      if (expectedState && params.state !== expectedState) {
+      if (params.state !== activeFlow.state) {
+        clearPendingPkceFlow();
         setSsoErrorMessage(
           'Ongeldige OAuth state-parameter ontvangen. Start het inloggen opnieuw.',
         );
@@ -138,65 +188,35 @@ export default function App() {
         return;
       }
 
-      if (!codeVerifier) {
-        setSsoErrorMessage(
-          'PKCE code_verifier ontbreekt voor deze sessie. Klik opnieuw op "Inloggen met OSL SSO-account".',
-        );
-        setIsSsoLoggingIn(false);
-        return;
-      }
-
+      // Single-use PKCE handshake consumption before exchanging code
+      clearPendingPkceFlow();
       setIsSsoLoggingIn(true);
       setSsoErrorMessage(null);
+
       try {
-        const res = await fetch('/api/auth/token', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            grant_type: 'authorization_code',
-            code: params.code,
-            code_verifier: codeVerifier,
-            redirect_uri: redirectUri,
-            client_id: clientId,
-          }),
+        const tokenData = await exchangeOslAuthorizationCode({
+          code: params.code,
+          codeVerifier: activeFlow.codeVerifier,
+          redirectUri: activeFlow.redirectUri || ssoRedirectUri,
+          clientId: activeFlow.clientId || ssoClientId,
+          issuer: ssoIssuer,
         });
-        const rawText = await res.text();
-        let data: Partial<OslSsoTokenResponse> & { error?: string } = {};
-        try {
-          data = rawText ? (JSON.parse(rawText) as typeof data) : {};
-        } catch {
-          data = { error: `Ongeldig antwoord bij token-inwisseling (HTTP ${res.status}).` };
-        }
 
-        if (!res.ok || !data.access_token) {
-          setSsoErrorMessage(
-            data.error || 'Inloggen bij OSL SSO is niet gelukt. Controleer uw rechten.',
-          );
-          return;
-        }
-
-        const pendingAction = activeFlow?.pendingAction ?? null;
-        pkceFlowRef.current = null;
-        const claims = normalizeOslUserClaims(
-          data.user as Record<string, unknown> | undefined,
-        );
-        setSsoAccessToken(data.access_token);
-        setSsoUser(claims);
-        setSsoErrorMessage(null);
-        if (pendingAction) {
-          pendingExportAfterAuthRef.current = pendingAction;
+        applyTokenResponse(tokenData);
+        if (activeFlow.pendingAction) {
+          pendingExportAfterAuthRef.current = activeFlow.pendingAction;
         }
       } catch (err) {
         setSsoErrorMessage(
           err instanceof Error
-            ? `Kon autorisatiecode niet inwisselen: ${err.message}`
+            ? err.message
             : 'Verbinding met OSL SSO token-endpoint mislukt.',
         );
       } finally {
         setIsSsoLoggingIn(false);
       }
     },
-    [ssoClientId, ssoRedirectUri],
+    [applyTokenResponse, ssoClientId, ssoIssuer, ssoRedirectUri],
   );
 
   // Load runtime OSL SSO config from server
@@ -215,7 +235,11 @@ export default function App() {
           if (!mounted || !cfg) return;
           if (cfg.issuer) setSsoIssuer(cfg.issuer);
           if (cfg.clientId) setSsoClientId(cfg.clientId);
-          if (cfg.redirectUri) setSsoRedirectUri(cfg.redirectUri);
+          if (typeof window !== 'undefined' && window.location?.origin) {
+            setSsoRedirectUri(resolveOslRedirectUri());
+          } else if (cfg.redirectUri) {
+            setSsoRedirectUri(cfg.redirectUri);
+          }
         },
       )
       .catch(() => {
@@ -226,12 +250,59 @@ export default function App() {
     };
   }, []);
 
+  // Process standalone redirect callback (?code=...&state=... on /sso/callback or /)
+  useEffect(() => {
+    if (handledUrlCallbackRef.current || typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get('code');
+    const state = params.get('state');
+    const ssoError = params.get('sso_error') || params.get('error');
+    const ssoErrorDesc =
+      params.get('sso_error_description') || params.get('error_description');
+
+    if (!code && !ssoError) return;
+    handledUrlCallbackRef.current = true;
+
+    // Strip OAuth callback parameters from the browser address bar immediately
+    const cleanParams = new URLSearchParams(window.location.search);
+    for (const key of [
+      'code',
+      'state',
+      'iss',
+      'error',
+      'error_description',
+      'sso_error',
+      'sso_error_description',
+    ]) {
+      cleanParams.delete(key);
+    }
+    const cleanPath = window.location.pathname.startsWith('/sso/callback')
+      ? '/'
+      : window.location.pathname;
+    const cleanQuery = cleanParams.toString();
+    window.history.replaceState({}, '', cleanQuery ? `${cleanPath}?${cleanQuery}` : cleanPath);
+
+    if (ssoError) {
+      clearPendingPkceFlow();
+      setSsoErrorMessage(ssoErrorDesc || `OSL SSO fout: ${ssoError}`);
+      setIsSsoLoggingIn(false);
+      return;
+    }
+
+    if (code && state) {
+      void exchangeAuthorizationCode({ code, state });
+    }
+  }, [exchangeAuthorizationCode]);
+
   // Listen for web_message / popup postMessage callback from https://onafhankelijksteenwijkerland.nl or own callback route
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
       const expectedIssuerOrigin = ssoIssuer.replace(/\/+$/, '');
       const ownOrigin = window.location.origin;
       if (event.origin !== expectedIssuerOrigin && event.origin !== ownOrigin) {
+        return;
+      }
+      if (popupRef.current && event.source && event.source !== popupRef.current) {
         return;
       }
 
@@ -248,13 +319,25 @@ export default function App() {
         return;
       }
 
+      stopPopupPolling();
+      if (popupRef.current && !popupRef.current.closed) {
+        try {
+          popupRef.current.close();
+        } catch {
+          // Ignore cross-origin close restrictions
+        }
+      }
+      popupRef.current = null;
+
       if (payload.iss && payload.iss.replace(/\/+$/, '') !== expectedIssuerOrigin) {
+        clearPendingPkceFlow();
         setSsoErrorMessage(`Onbekende OSL SSO issuer ontvangen (${payload.iss}).`);
         setIsSsoLoggingIn(false);
         return;
       }
 
       if (payload.error) {
+        clearPendingPkceFlow();
         setSsoErrorMessage(
           payload.error_description || `OSL SSO fout: ${payload.error}`,
         );
@@ -271,13 +354,17 @@ export default function App() {
     };
 
     window.addEventListener('message', handleMessage);
-    return () => window.removeEventListener('message', handleMessage);
-  }, [exchangeAuthorizationCode, ssoIssuer]);
+    return () => {
+      window.removeEventListener('message', handleMessage);
+      stopPopupPolling();
+    };
+  }, [exchangeAuthorizationCode, ssoIssuer, stopPopupPolling]);
 
   const startOslSsoLogin = useCallback(
     async (options?: {
       pendingAction?: PendingExportAction;
       clientIdOverride?: string;
+      forcePopup?: boolean;
     }) => {
       setSsoErrorMessage(null);
       setIsSsoLoggingIn(true);
@@ -289,16 +376,17 @@ export default function App() {
           setSsoClientId(activeClientId);
         }
 
-        const redirectUri = `${window.location.origin}/sso/callback`;
-        pkceFlowRef.current = {
+        const redirectUri = resolveOslRedirectUri();
+        setSsoRedirectUri(redirectUri);
+        savePendingPkceFlow({
           codeVerifier: pkce.codeVerifier,
           state: pkce.state,
           redirectUri,
           clientId: activeClientId,
           pendingAction: options?.pendingAction ?? null,
-        };
+        });
 
-        const embedded = isEmbeddedContext();
+        const usePopup = Boolean(options?.forcePopup || isEmbeddedContext());
         const authorizeUrl = buildOslAuthorizeUrl({
           issuer: ssoIssuer,
           clientId: activeClientId,
@@ -306,8 +394,13 @@ export default function App() {
           state: pkce.state,
           codeChallenge: pkce.codeChallenge,
           scope: OSL_SSO_SCOPE,
-          useWebMessageMode: embedded,
+          useWebMessageMode: usePopup,
         });
+
+        if (!usePopup) {
+          window.location.assign(authorizeUrl);
+          return;
+        }
 
         const popup = window.open(
           authorizeUrl,
@@ -316,12 +409,24 @@ export default function App() {
         );
 
         if (!popup) {
+          clearPendingPkceFlow();
           setIsSsoLoggingIn(false);
           setSsoErrorMessage(
             'Het inlogvenster werd geblokkeerd door de browser. Sta pop-ups toe voor deze pagina en probeer het opnieuw.',
           );
+          return;
         }
+
+        popupRef.current = popup;
+        stopPopupPolling();
+        popupPollTimerRef.current = window.setInterval(() => {
+          if (!popup.closed) return;
+          stopPopupPolling();
+          popupRef.current = null;
+          setIsSsoLoggingIn(false);
+        }, 500);
       } catch (err) {
+        clearPendingPkceFlow();
         setIsSsoLoggingIn(false);
         setSsoErrorMessage(
           err instanceof Error
@@ -330,27 +435,39 @@ export default function App() {
         );
       }
     },
-    [ssoClientId, ssoIssuer],
+    [ssoClientId, ssoIssuer, stopPopupPolling],
   );
 
   const handleSsoLogout = useCallback(async () => {
     const tokenToRevoke = ssoAccessToken;
+    stopPopupPolling();
+    popupRef.current = null;
+    ssoRefreshTokenRef.current = null;
+    clearPendingPkceFlow();
     setSsoAccessToken(null);
     setSsoUser(null);
-    pkceFlowRef.current = null;
     if (tokenToRevoke) {
-      try {
-        await fetch('/api/auth/logout', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${tokenToRevoke}`,
-          },
-        });
-      } catch {
-        // Ignore network error on logout cleanup
-      }
+      await revokeOslSession({
+        accessToken: tokenToRevoke,
+        issuer: ssoIssuer,
+      });
     }
-  }, [ssoAccessToken]);
+  }, [ssoAccessToken, ssoIssuer, stopPopupPolling]);
+
+  const handleCentralSsoLogout = useCallback(async () => {
+    await handleSsoLogout();
+    if (typeof window === 'undefined') return;
+    const returnUrl = `${window.location.origin}/`;
+    const logoutUrl = buildOslLogoutUrl({
+      issuer: ssoIssuer,
+      redirectUri: returnUrl,
+    });
+    if (isEmbeddedContext()) {
+      window.open(logoutUrl, 'osl_sso_logout', 'width=560,height=640,noopener');
+    } else {
+      window.location.assign(logoutUrl);
+    }
+  }, [handleSsoLogout, ssoIssuer]);
 
   const handleExportDataset = useCallback(
     async (format: 'csv' | 'json') => {
@@ -364,11 +481,22 @@ export default function App() {
 
       setIsExportingDataset(format);
       try {
-        const res = await fetch(`/api/export/${format}`, {
+        let res = await fetch(`/api/export/${format}`, {
           method: 'POST',
           headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({ report }),
         });
+
+        if (res.status === 401) {
+          const refreshedToken = await tryRefreshOslSession();
+          if (refreshedToken) {
+            res = await fetch(`/api/export/${format}`, {
+              method: 'POST',
+              headers: getAuthHeaders({ 'Content-Type': 'application/json' }, refreshedToken),
+              body: JSON.stringify({ report }),
+            });
+          }
+        }
 
         if (res.status === 401) {
           setSsoAccessToken(null);
@@ -419,7 +547,7 @@ export default function App() {
         setIsExportingDataset(null);
       }
     },
-    [getAuthHeaders, report, ssoAccessToken, startOslSsoLogin],
+    [getAuthHeaders, report, ssoAccessToken, startOslSsoLogin, tryRefreshOslSession],
   );
 
   // Resume pending export action right after OSL SSO callback completes
@@ -1074,6 +1202,9 @@ export default function App() {
         ssoUser={ssoUser}
         onLogout={() => {
           void handleSsoLogout();
+        }}
+        onCentralLogout={() => {
+          void handleCentralSsoLogout();
         }}
       />
 

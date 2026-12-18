@@ -2,6 +2,7 @@ import {
   Check,
   Code2,
   Database,
+  ExternalLink,
   FileJson,
   Loader2,
   LogOut,
@@ -26,6 +27,7 @@ interface StudioHeaderProps {
   qualityIssueCount?: number;
   ssoUser?: OslSsoUserClaims | null;
   onLogout?: () => void;
+  onCentralLogout?: () => void;
 }
 
 const ZOOM_OPTIONS = [0.5, 0.65, 0.75, 0.85, 1];
@@ -44,6 +46,7 @@ export function StudioHeader({
   qualityIssueCount = 0,
   ssoUser,
   onLogout,
+  onCentralLogout,
 }: StudioHeaderProps) {
   return (
     <header className="print:hidden h-14 bg-white border-b border-[#D9E2DD] px-3 lg:px-5 flex items-center justify-between gap-2 shrink-0 z-20">
@@ -177,26 +180,43 @@ export function StudioHeader({
         </button>
 
         {ssoUser && (
-          <div className="hidden md:flex items-center gap-1.5 pl-2 ml-1 border-l border-[#D9E2DD]">
+          <div className="flex items-center gap-1.5 pl-2 ml-1 border-l border-[#D9E2DD]">
             <span
-              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-[#143627] bg-[#F2F6F4] border border-[#D9E2DD] rounded"
-              title={`Ingelogd via OSL SSO (${ssoUser.email || ssoUser.sub}) · Rol: ${ssoUser.role || 'member'}`}
+              className="hidden md:inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-[#143627] bg-[#F2F6F4] border border-[#D9E2DD] rounded"
+              title={`Ingelogd via OSL SSO (${ssoUser.email || ssoUser.sub})${ssoUser.role ? ` · Rol: ${ssoUser.role}` : ''}`}
             >
               <ShieldCheck className="w-3.5 h-3.5 text-[#EAB308] shrink-0" />
-              <span className="max-w-[120px] truncate">
+              <span className="max-w-[115px] truncate">
                 {ssoUser.name || ssoUser.username || ssoUser.email}
               </span>
+              {ssoUser.role && (
+                <span className="hidden 2xl:inline text-[10px] font-medium text-slate-600 pl-1 border-l border-[#D9E2DD]">
+                  {ssoUser.role}
+                </span>
+              )}
             </span>
             {onLogout && (
               <button
                 type="button"
                 onClick={onLogout}
-                title="Uitloggen bij OSL SSO"
-                aria-label="Uitloggen bij OSL SSO"
-                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-600 hover:text-red-700 hover:bg-red-50 border border-transparent hover:border-red-200 rounded transition-colors cursor-pointer"
+                title="Lokale sessie beëindigen (POST /api/auth/logout)"
+                aria-label="Uitloggen"
+                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-600 hover:text-red-700 hover:bg-red-50 border border-transparent hover:border-red-200 rounded transition-colors cursor-pointer whitespace-nowrap"
               >
                 <LogOut className="w-3.5 h-3.5" />
                 <span className="hidden xl:inline">Uitloggen</span>
+              </button>
+            )}
+            {onCentralLogout && (
+              <button
+                type="button"
+                onClick={onCentralLogout}
+                title="Centrale OSL SSO-uitlog via onafhankelijksteenwijkerland.nl/sso/logout"
+                aria-label="Centrale uitlog"
+                className="hidden lg:inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-600 hover:text-[#143627] hover:bg-[#F2F6F4] border border-transparent hover:border-[#D9E2DD] rounded transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <ExternalLink className="w-3 h-3" />
+                <span className="hidden 2xl:inline">Centrale uitlog</span>
               </button>
             )}
           </div>

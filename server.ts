@@ -2248,7 +2248,10 @@ async function verifyRs256JwtOffline(token: string): Promise<OslSsoUserClaims | 
   if (iss !== OSL_ISSUER) return null;
 
   const nowSec = Math.floor(Date.now() / 1000);
-  if (typeof payload.exp === 'number' && payload.exp < nowSec - 30) {
+  if (typeof payload.exp !== 'number' || payload.exp < nowSec - 30) {
+    return null;
+  }
+  if (typeof payload.nbf === 'number' && payload.nbf > nowSec + 30) {
     return null;
   }
 
@@ -2311,7 +2314,11 @@ async function verifyTokenViaOslEndpoint(token: string): Promise<OslSsoUserClaim
         if (body.valid === false || body.active === false) return null;
         const userObj =
           body.user && typeof body.user === 'object'
-            ? (body.user as Record<string, unknown>)
+            ? {
+                ...(typeof body.scope === 'string' ? { scope: body.scope } : {}),
+                ...(Array.isArray(body.scopes) ? { scopes: body.scopes } : {}),
+                ...(body.user as Record<string, unknown>),
+              }
             : body.claims && typeof body.claims === 'object'
               ? (body.claims as Record<string, unknown>)
               : body;
@@ -2342,7 +2349,6 @@ async function verifyOslBearerToken(token: string): Promise<OslSsoUserClaims | n
 
 function hasRequiredScope(claims: OslSsoUserClaims, requiredScope: string): boolean {
   const scopes = claims.scopes ?? [];
-  if (scopes.length === 0) return true;
   return scopes.includes(requiredScope);
 }
 
@@ -2397,6 +2403,7 @@ async function requireOslAuth(
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   const jobStore = new AsyncJobStore();
   app.use(express.json({ limit: '35mb' }));
   app.use(express.urlencoded({ extended: false }));
@@ -2486,38 +2493,73 @@ async function startServer() {
 </html>`);
   });
 
-  // Backend PKCE authorization_code exchange proxy -> POST https://onafhankelijksteenwijkerland.nl/api/auth/token
-  app.post('/api/auth/token', async (req, res) => {
+  // Backend PKCE authorization_code & refresh_token exchange proxy -> POST https://onafhankelijksteenwijkerland.nl/api/auth/token
+  app.post(['/api/auth/token', '/api/auth/osl/token'], async (req, res) => {
     try {
       const body = (req.body ?? {}) as Record<string, unknown>;
-      const code = typeof body.code === 'string' ? body.code.trim() : '';
-      const codeVerifier =
-        typeof body.code_verifier === 'string' ? body.code_verifier.trim() : '';
-      const redirectUri =
-        typeof body.redirect_uri === 'string' ? body.redirect_uri.trim() : '';
-      const clientId =
-        typeof body.client_id === 'string' && body.client_id.trim()
-          ? body.client_id.trim()
-          : OSL_CLIENT_ID;
       const grantType =
         typeof body.grant_type === 'string' && body.grant_type.trim()
           ? body.grant_type.trim()
           : 'authorization_code';
+      const clientId =
+        typeof body.client_id === 'string' && body.client_id.trim()
+          ? body.client_id.trim()
+          : OSL_CLIENT_ID;
 
-      if (!code || !codeVerifier || !redirectUri) {
+      let tokenPayload: Record<string, string>;
+
+      if (grantType === 'refresh_token') {
+        const refreshToken =
+          typeof body.refresh_token === 'string' ? body.refresh_token.trim() : '';
+        if (!refreshToken) {
+          res.status(400).json({
+            error: 'Ontbrekende refresh_token parameter voor OSL token-vernieuwing.',
+          });
+          return;
+        }
+        tokenPayload = {
+          grant_type: 'refresh_token',
+          refresh_token: refreshToken,
+          client_id: clientId,
+        };
+      } else if (grantType === 'authorization_code') {
+        const code = typeof body.code === 'string' ? body.code.trim() : '';
+        const codeVerifier =
+          typeof body.code_verifier === 'string' ? body.code_verifier.trim() : '';
+        const redirectUri =
+          typeof body.redirect_uri === 'string' ? body.redirect_uri.trim() : '';
+
+        if (!code || !codeVerifier || !redirectUri) {
+          res.status(400).json({
+            error:
+              'Ontbrekende OAuth 2.0 PKCE parameters (code, code_verifier of redirect_uri).',
+          });
+          return;
+        }
+
+        try {
+          const parsedRedirect = new URL(redirectUri);
+          if (parsedRedirect.protocol !== 'https:' && parsedRedirect.protocol !== 'http:') {
+            throw new Error('Invalid protocol');
+          }
+        } catch {
+          res.status(400).json({ error: 'Ongeldige redirect_uri parameter.' });
+          return;
+        }
+
+        tokenPayload = {
+          grant_type: 'authorization_code',
+          code,
+          code_verifier: codeVerifier,
+          redirect_uri: redirectUri,
+          client_id: clientId,
+        };
+      } else {
         res.status(400).json({
-          error: 'Ontbrekende OAuth 2.0 PKCE parameters (code, code_verifier of redirect_uri).',
+          error: `Niet-ondersteunde OAuth 2.0 grant_type (${grantType}).`,
         });
         return;
       }
-
-      const tokenPayload = {
-        grant_type: grantType,
-        code,
-        code_verifier: codeVerifier,
-        redirect_uri: redirectUri,
-        client_id: clientId,
-      };
 
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 10_000);
@@ -2558,7 +2600,10 @@ async function startServer() {
         (await verifyOslBearerToken(parsed.access_token)) ??
         normalizeOslUserClaims(
           parsed.user && typeof parsed.user === 'object'
-            ? (parsed.user as Record<string, unknown>)
+            ? {
+                ...(typeof parsed.scope === 'string' ? { scope: parsed.scope } : {}),
+                ...(parsed.user as Record<string, unknown>),
+              }
             : parsed,
         );
 
@@ -2568,13 +2613,13 @@ async function startServer() {
       });
     } catch (err) {
       console.error('OSL SSO token exchange error:', err);
-      res.status(502).json({
+      res.status(500).json({
         error: 'Kon geen verbinding maken met de centrale OSL SSO Identity Provider.',
       });
     }
   });
 
-  app.get('/api/auth/verify', async (req, res) => {
+  app.get(['/api/auth/verify', '/api/auth/osl/me'], async (req, res) => {
     const claims = await requireOslAuth(req, res);
     if (!claims) return;
     res.json({
@@ -2600,7 +2645,7 @@ async function startServer() {
     res.json(claims);
   });
 
-  app.post('/api/auth/logout', async (req, res) => {
+  app.post(['/api/auth/logout', '/api/auth/osl/logout'], async (req, res) => {
     const token = extractBearerToken(req);
     if (token) {
       const controller = new AbortController();
